@@ -3133,7 +3133,7 @@ main(int argc, char **argv)
        * A shorter grace for publishers that are NOT the display was considered and REJECTED on
        * measurement (bd remora-1dz): only the chosen publisher's entries are ever touched, so a
        * loser does hold its buffers for the full minute — but a live 4K session was measured
-       * pinning exactly ONE dma_buf, so the term is noise, and this path carries two beads' worth
+       * pinning exactly ONE dma_buf, so the term is noise, and this path carries two rounds
        * of warnings about eager dropping causing blackouts. The report below is what would make
        * that case visible if it ever arrives. */
       {

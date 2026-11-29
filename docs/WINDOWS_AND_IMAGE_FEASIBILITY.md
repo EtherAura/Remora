@@ -289,7 +289,7 @@ and compatibility need their own review; do not promise a certified equivalent.
 
 ## Follow-up work and scope
 
-Implementation and validation are tracked in Beads:
+Implementation and validation still open:
 
 - `remora-phvx`: redistributable variant, assembly gates, truthful ABIs and complete content audit.
 - `remora-qksj`: verified hosting/import metadata; depends on the image audit.

@@ -64,6 +64,7 @@ add_library(remora_core STATIC
     src/core/Backend.cpp
     src/core/Resolver.cpp
     src/core/Builders.cpp
+    src/core/CapturePath.cpp
     src/core/DesktopEntries.cpp
     src/core/Features.cpp
     src/core/Gating.cpp

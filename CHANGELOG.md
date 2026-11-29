@@ -7,8 +7,15 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.11.11] - 2026-11-28
+
 ### Fixed
 
+- In the phone app preview, the *Light* session size no longer flickers on a computer whose screen
+  is drawn by an NVIDIA GPU. One frame in three reached the phone black: of the three buffers KWin
+  hands over for a small screen, one stayed black. A session smaller than 1600 pixels on its long
+  side on such a computer now takes its frames through shared memory instead, which costs a copy
+  of each frame; larger sessions, and other GPUs, are unchanged.
 - In the phone app preview, an app whose window names no desktop file of its own, such as a
   program Wine runs, opens on the phone. It opened on the computer's own screen and stayed there,
   in front of whoever was working at it: `remora-host-agent` knew the app's windows only by the
@@ -883,7 +890,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.11.10...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.11.11...HEAD
+[2026.11.11]: https://github.com/EtherAura/Remora/compare/v2026.11.10...v2026.11.11
 [2026.11.10]: https://github.com/EtherAura/Remora/compare/v2026.11.9...v2026.11.10
 [2026.11.9]: https://github.com/EtherAura/Remora/compare/v2026.11.8...v2026.11.9
 [2026.11.8]: https://github.com/EtherAura/Remora/compare/v2026.11.6...v2026.11.8

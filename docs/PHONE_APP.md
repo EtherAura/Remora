@@ -154,6 +154,13 @@ the compressed layouts NVIDIA's Vulkan refuses, and the implicit modifier. It ho
 frame rather than handing it straight back, so KWin cannot draw into a buffer the encoder may
 still be reading, and so the encoder can be served that frame again at once if it asks.
 
+One exception: an output smaller than 1600 pixels on its long side, drawn by NVIDIA, takes its
+frames through shared memory, which KWin reads back and the encoder copies (`core/CapturePath`).
+Through DMA-BUF such an output came with one of KWin's three buffers solid black every time it came
+round, a black frame in every three: the phone app's *Light* size (1280 pixels) flickered.
+Measured on KWin 6.8.3 and NVIDIA 620.73, black at 574x1280 and 576x1280 at every density tried,
+clean from 720x1600 up; nothing KWin drew reached that buffer. The copy costs little at that size.
+
 A session's video connection may go and come back. The phone lets its picture go while it is
 away, with the screen off or another app in front, keeps the session and its sound, and attaches
 a new video connection on its return; the encoder opens every new one with a keyframe. The phone

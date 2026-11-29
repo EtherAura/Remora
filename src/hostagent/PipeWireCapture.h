@@ -45,8 +45,10 @@ public:
     ~PipeWireCapture() override;
 
     // `serial` is the stream node's object serial (VirtualOutput::ready); `frameSocket` the
-    // encoder's --frame-socket, already listening. Asynchronous: streaming() or failed() follows.
-    bool start(quint64 serial, const QString &frameSocket, QString *error);
+    // encoder's --frame-socket, already listening; `pixels` the output's size, which decides
+    // whether its frames may come as DMA-BUFs (core/CapturePath). Asynchronous: streaming() or
+    // failed() follows.
+    bool start(quint64 serial, const QString &frameSocket, QSize pixels, QString *error);
     void stop();
 
 signals:
@@ -78,6 +80,7 @@ private:
              *streamHook_ = nullptr;
 
     quint64 serial_ = 0;
+    QSize pixels_;
     int enumSeq_ = -1;
     bool connected_ = false;
     int sock_ = -1;

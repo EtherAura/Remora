@@ -134,7 +134,7 @@ int runProbe(const QCommandLineParser &args) {
             wait->stop();
             wait->deleteLater();
             QString e;
-            if (!capture.start(streamSerial, frameSocket, &e)) {
+            if (!capture.start(streamSerial, frameSocket, pixels, &e)) {
                 err << "remora-host-agent: " << e << "\n";
                 finish(1);
             }

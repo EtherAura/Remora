@@ -5,6 +5,7 @@
 
 #include <cmath>
 
+#include "core/CapturePath.h"
 #include "core/DesktopEntries.h"
 #include "core/GpuMemory.h"
 #include "core/HostInput.h"
@@ -749,6 +750,30 @@ private slots:
                                  R"({"index": 2, "client": "999", "properties": {}})",
                                  R"({"index": 3, "properties": {}})"})
             QVERIFY2(sessionaudio::streamProcess(input(json), pids) == 0, json);
+    }
+
+    // Which way a session's frames come out of KWin (remora-7h0s). NVIDIA's layout as KWin offered
+    // it on the desk; Intel's and AMD's for the GPUs where nothing was seen wrong.
+    void capturePathAvoidsNvidiaDmaBufOnSmallOutputs() {
+        using capture::sharedMemoryCapture;
+        const QList<quint64> nvidia{0x0300000000606010ull, 0x0300000000606014ull};
+        const QList<quint64> intel{0x0100000000000002ull};
+        const QList<quint64> amd{0x0200000000000001ull};
+        // The flickering sizes: the phone app's Light size, either way round.
+        QVERIFY(sharedMemoryCapture(QSize(576, 1280), nvidia));
+        QVERIFY(sharedMemoryCapture(QSize(1280, 574), nvidia));
+        // Up to the bound, not past it: clean measured from 1600.
+        QVERIFY(sharedMemoryCapture(QSize(720, 1599), nvidia));
+        QVERIFY(!sharedMemoryCapture(QSize(720, 1600), nvidia));
+        QVERIFY(!sharedMemoryCapture(QSize(1344, 2992), nvidia));
+        // Linear offered beside NVIDIA's layouts: still NVIDIA drawing it.
+        QVERIFY(sharedMemoryCapture(QSize(576, 1280), QList<quint64>{0, 0x0300000000606014ull}));
+        // Other GPUs, and nothing to go on, stay on DMA-BUF.
+        QVERIFY(!sharedMemoryCapture(QSize(576, 1280), intel));
+        QVERIFY(!sharedMemoryCapture(QSize(576, 1280), amd));
+        QVERIFY(!sharedMemoryCapture(QSize(576, 1280), {}));
+        QVERIFY(!sharedMemoryCapture(QSize(576, 1280), QList<quint64>{0}));
+        QVERIFY(!sharedMemoryCapture(QSize(), nvidia));
     }
 
     // Which desktop file a window's process was launched from, by the unit KIO started it in. The

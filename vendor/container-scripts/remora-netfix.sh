@@ -105,6 +105,6 @@ fi
 # Mode" is left ON: netd's fw_restricted chain drops every packet from uids lacking
 # CONNECTIVITY_USE_RESTRICTED_NETWORKS, so only system/shell/root get out. Host adb still works,
 # but WebView/Chromium shows net::ERR_INTERNET_DISCONNECTED and Play Store / GMS sign-in can't
-# connect. Force it to the platform default (OFF). See beads a17-webview-network-offline.
+# connect. Force it to the platform default (OFF).
 settings put global restricted_networking_mode 0 2>/dev/null
 echo "remora-netfix: rp_filter=$(cat /proc/sys/net/ipv4/conf/eth0/rp_filter) legacy routes set, forwarder up, restricted-net off"

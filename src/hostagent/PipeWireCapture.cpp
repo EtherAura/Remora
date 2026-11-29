@@ -1,5 +1,7 @@
 #include "PipeWireCapture.h"
 
+#include "core/CapturePath.h"
+
 #include <QMetaObject>
 
 #include <pipewire/pipewire.h>
@@ -231,10 +233,12 @@ PipeWireCapture::~PipeWireCapture() {
     delete streamHook_;
 }
 
-bool PipeWireCapture::start(quint64 serial, const QString &frameSocket, QString *error) {
+bool PipeWireCapture::start(quint64 serial, const QString &frameSocket, QSize pixels,
+                            QString *error) {
     static const bool initialized = (pw_init(nullptr, nullptr), true);
     Q_UNUSED(initialized);
     serial_ = serial;
+    pixels_ = pixels;
 
     sock_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
@@ -297,13 +301,20 @@ void PipeWireCapture::connectStream() {
     }
     qInfo("capture: KWin offers DMA-BUF layouts per format (spa format:count) %s",
           qUtf8Printable(offered.join(QLatin1Char(' '))));
+    QList<quint64> allMods;
+    for (const QList<quint64> &mods : std::as_const(offer_)) allMods << mods;
+    const bool sharedMemory = capture::sharedMemoryCapture(pixels_, allMods);
+    if (sharedMemory)
+        qInfo("capture: a %dx%d output drawn by NVIDIA comes through shared memory: its DMA-BUFs "
+              "deliver a black frame in every three (remora-7h0s)",
+              pixels_.width(), pixels_.height());
     uint8_t buf[4096];
     spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
     std::vector<const spa_pod *> params;
     // DMA-BUF first, one EnumFormat per format, each naming every layout KWin offered for it.
     for (const uint32_t f : kFormats) {
         const QList<quint64> mods = offer_.value(f);
-        if (mods.isEmpty()) continue;
+        if (mods.isEmpty() || sharedMemory) continue;
         spa_pod_frame obj, choice;
         spa_pod_builder_push_object(&b, &obj, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
         spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),

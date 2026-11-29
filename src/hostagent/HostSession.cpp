@@ -240,7 +240,7 @@ void HostSession::startCapture() {
     connect(capture_, &PipeWireCapture::failed, this, &HostSession::fail);
     connect(capture_, &PipeWireCapture::streaming, this, [this](QSize, bool) { launchApp(); });
     QString error;
-    if (!capture_->start(serial_, frameSocket_, &error)) fail(error);
+    if (!capture_->start(serial_, frameSocket_, params_.pixels, &error)) fail(error);
 }
 
 void HostSession::launchApp() {
@@ -395,7 +395,7 @@ void HostSession::onReflowSettled() {
     connect(nextCapture_, &PipeWireCapture::streaming, this, &HostSession::finishReflow);
     connect(nextCapture_, &PipeWireCapture::failed, this, &HostSession::abandonReflow);
     QString error;
-    if (!nextCapture_->start(nextSerial_, frameSocket_, &error)) abandonReflow(error);
+    if (!nextCapture_->start(nextSerial_, frameSocket_, nextPixels_, &error)) abandonReflow(error);
 }
 
 void HostSession::finishReflow() {
