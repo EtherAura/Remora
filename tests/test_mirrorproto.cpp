@@ -239,6 +239,23 @@ private slots:
         QVERIFY(text.size() > int(kControlRecordMax) - 16);
     }
 
+    void agentWritersGolden() {
+        // The writers an agent uses for a stream it produces itself, and for the device's own
+        // control records. A separate reader parses these, so they are pinned here rather than
+        // only round-tripped through this codebase's readers.
+        QCOMPARE(streamStartRecord(kCodecOpus), hex("00000002" "01" "81"));
+        QCOMPARE(streamConfigRecord(hex("4f707573")), hex("00000005" "03" "4f707573"));
+        QCOMPARE(streamFrameRecord(20000, true, hex("aa")),
+                 hex("0000000b" "04" "0000000000004e20" "01" "aa"));
+        QCOMPARE(streamFrameRecord(1, false, hex("bb")),
+                 hex("0000000b" "04" "0000000000000001" "00" "bb"));
+        QCOMPARE(streamEndRecord(kEndUnavailable, QStringLiteral("no dev")),
+                 hex("00000008" "05" "00" "6e6f20646576"));
+        QCOMPARE(streamEndRecord(kEndFailed, QString()), hex("00000002" "05" "01"));
+        QCOMPARE(deviceClipboardRecord(QStringLiteral("ab")), hex("00000003" "01" "6162"));
+        QCOMPARE(clipboardAckRecord(7), hex("00000009" "02" "0000000000000007"));
+    }
+
     void framePointMapping() {
         const FramePoint mid = framePoint({960, 540}, {1920, 1080});
         QCOMPARE(mid.x, 0.5f);
