@@ -127,6 +127,85 @@ static DeviceCandidates decoderDeviceCandidates(const QByteArray &bytes) {
     return c;
 }
 
+// The source with its comments blanked to spaces (offsets kept) and its string and character
+// literals left alone, so a comment selects nothing and a "//" inside a string hides nothing.
+static QString withoutComments(const QString &src) {
+    static const QRegularExpression token(
+        QStringLiteral("\"(?:[^\"\\\\\\n]|\\\\.)*\"|(?<!\\w)'(?:[^'\\\\\\n]|\\\\.)*'|//[^\\n]*|/\\*.*?(?:\\*/|$)"),
+        QRegularExpression::DotMatchesEverythingOption);
+    QString out = src;
+    for (auto it = token.globalMatch(src); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        if (m.captured(0).startsWith(QLatin1Char('/')))
+            out.replace(m.capturedStart(), m.capturedLength(), QString(m.capturedLength(), QLatin1Char(' ')));
+    }
+    return out;
+}
+
+// The hardware device types the desktop mirror's decoder (src/mirror/Decoder.cpp) can select,
+// read from the source itself. Its devices are created in one funnel, Decoder::tryHwDevice(int
+// type, ...), from the type it is handed, so the candidates are the AV_HWDEVICE_TYPE_ constant at
+// each call into it, plus any device created directly with a literal type. A call or a creation
+// whose type is not such a constant, a funnel that is missing or creates nothing, VDPAU as a
+// candidate, and a source that selects nothing are each a fault, so an absence never reads clean.
+static DeviceCandidates mirrorDecoderDeviceCandidates(const QByteArray &bytes) {
+    const QString src = withoutComments(QString::fromUtf8(bytes));
+    if (src.trimmed().isEmpty()) return {{}, {QStringLiteral("the source is missing, unreadable or empty")}};
+    DeviceCandidates c;
+    const QRegularExpression literalType(QStringLiteral("^\\s*AV_HWDEVICE_TYPE_(\\w+)\\s*$"));
+
+    // the funnel's definition, its type parameter, and its body up to the closing brace at column 0
+    const QRegularExpressionMatch def =
+        QRegularExpression(QStringLiteral("\\bDecoder::(tryHwDevice)\\s*\\(\\s*int\\s+(\\w+)\\s*,")).match(src);
+    const qsizetype bodyTo = def.hasMatch() ? src.indexOf(QLatin1String("\n}"), def.capturedEnd()) : -1;
+    if (bodyTo < 0) c.faults << QStringLiteral("Decoder::tryHwDevice(int type, ...) was not found");
+
+    // every device creation; the type is every variant's second argument
+    bool funnelCreates = false;
+    const QRegularExpression create(QStringLiteral("\\bav_hwdevice_ctx_create\\w*\\s*\\("));
+    const QRegularExpression createArgs(QStringLiteral("[^,;]*,([^,;]*),"));
+    for (auto it = create.globalMatch(src); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        const QRegularExpressionMatch a =
+            createArgs.match(src, m.capturedEnd(), QRegularExpression::NormalMatch,
+                             QRegularExpression::AnchorAtOffsetMatchOption);
+        const QString type = a.hasMatch() ? a.captured(1) : QString();
+        if (const QRegularExpressionMatch t = literalType.match(type); t.hasMatch())
+            c.types << t.captured(1).toUpper();
+        else if (bodyTo >= 0 && m.capturedStart() > def.capturedEnd() && m.capturedStart() < bodyTo &&
+                 type.simplified().remove(QLatin1Char(' ')) ==
+                     QStringLiteral("AVHWDeviceType(%1)").arg(def.captured(2)))
+            funnelCreates = true;
+        else
+            c.faults << QStringLiteral("a device is created with a type chosen elsewhere: ") +
+                            src.mid(m.capturedStart(), 80).simplified();
+    }
+    if (def.hasMatch() && !funnelCreates)
+        c.faults << QStringLiteral("tryHwDevice does not create the device it is handed");
+
+    // every other mention of the funnel is a call whose first argument is a literal type
+    const QRegularExpression funnel(QStringLiteral("\\btryHwDevice\\b"));
+    const QRegularExpression firstArg(QStringLiteral("\\s*\\(([^,()]*)[,)]"));
+    for (auto it = funnel.globalMatch(src); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        if (def.hasMatch() && m.capturedStart() == def.capturedStart(1)) continue;  // the definition
+        const QRegularExpressionMatch a =
+            firstArg.match(src, m.capturedEnd(), QRegularExpression::NormalMatch,
+                           QRegularExpression::AnchorAtOffsetMatchOption);
+        const QRegularExpressionMatch t = literalType.match(a.hasMatch() ? a.captured(1) : QString());
+        if (t.hasMatch())
+            c.types << t.captured(1).toUpper();
+        else
+            c.faults << QStringLiteral("tryHwDevice is used without a literal device type: ") +
+                            src.mid(m.capturedStart(), 80).simplified();
+    }
+
+    if (c.types.isEmpty()) c.faults << QStringLiteral("it selects no hardware device at all");
+    if (c.types.contains(QStringLiteral("VDPAU")))
+        c.faults << QStringLiteral("VDPAU is a device candidate");
+    return c;
+}
+
 static bool writeFile(const QString &path, const QByteArray &bytes) {
     QFile f(path);
     return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
@@ -1484,6 +1563,109 @@ private slots:
                  qPrintable(path + QStringLiteral(" creates ") + real.types.join(QStringLiteral(", "))));
         // what it supports today, in order: the VA-API device, with no other candidate before it
         QCOMPARE(real.types.first(), QStringLiteral("VAAPI"));
+    }
+
+    // The desktop mirror's decoder never selects FFmpeg's VDPAU hwaccel either: its hardware device
+    // candidates, read from src/mirror/Decoder.cpp as the checkout carries it (not a copy), never
+    // include AV_HWDEVICE_TYPE_VDPAU. Nothing is built, opened or initialised. Which candidates it
+    // has, and their order, are not this test's business; a missing or empty source, or one whose
+    // candidates cannot be read, fails rather than passing.
+    void mirrorDecoderDeviceCandidatesExcludeVdpau() {
+        // a sample of the decoder's shape: the funnel, and the per-API list that calls into it
+        const QByteArray funnel(
+            "bool Decoder::tryHwDevice(int deviceType, const QByteArray &node) {\n"
+            "    AVBufferRef *dev = nullptr;\n"
+            "    if (av_hwdevice_ctx_create(&dev, AVHWDeviceType(deviceType),\n"
+            "                               node.isEmpty() ? nullptr : node.constData(), nullptr, 0) < 0)\n"
+            "        return false;\n"
+            "    switch (deviceType) { case AV_HWDEVICE_TYPE_CUDA: f = 1; break; default: f = 2; }\n"
+            "    return true;\n"
+            "}\n");
+        const QByteArray cuda("                if (tryHwDevice(AV_HWDEVICE_TYPE_CUDA, {})) return;\n");
+        const auto list = [&cuda](const QByteArray &afterCuda) {
+            return QByteArray("void Decoder::setupHw(const QString &hwdec) {\n"
+                              "    for (const HwDecodeAttempt &a : attempts) {\n"
+                              "        switch (a.api) {\n"
+                              "            case HwDecodeApi::Cuda:\n") +
+                   cuda + afterCuda +
+                   "                break;\n"
+                   "            case HwDecodeApi::Vaapi:\n"
+                   "                if (tryHwDevice(AV_HWDEVICE_TYPE_VAAPI, a.node.toLocal8Bit())) return;\n"
+                   "                break;\n"
+                   "        }\n"
+                   "    }\n"
+                   "}\n";
+        };
+
+        // the reading finds what it looks for, so the real source's clean result means something
+        const DeviceCandidates sample = mirrorDecoderDeviceCandidates(
+            funnel + list({}) + "// never VDPAU\n/* tryHwDevice(AV_HWDEVICE_TYPE_VDPAU, {}); */\n");
+        QVERIFY2(sample.faults.isEmpty(), qPrintable(sample.faults.join(QStringLiteral("; "))));
+        QCOMPARE(sample.types, (QStringList{QStringLiteral("CUDA"), QStringLiteral("VAAPI")}));
+
+        // the same list with the disallowed type added is rejected as a candidate, not only by name
+        const DeviceCandidates added = mirrorDecoderDeviceCandidates(
+            funnel + list("                if (tryHwDevice(AV_HWDEVICE_TYPE_VDPAU, {})) return;\n"));
+        QVERIFY(added.types.contains(QStringLiteral("VDPAU")));
+        QVERIFY2(added.faults.contains(QStringLiteral("VDPAU is a device candidate")),
+                 qPrintable(added.faults.join(QStringLiteral("; "))));
+
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("src/mirror/no-such-file.cpp")))},
+            {"empty", QByteArray()},
+            {"only comments", "// if (tryHwDevice(AV_HWDEVICE_TYPE_CUDA, {})) return;\n/* " + funnel + " */\n"},
+            {"the funnel, never called", funnel},
+            {"calls, with no funnel", list({})},
+            {"a funnel that creates nothing",
+             "bool Decoder::tryHwDevice(int deviceType, const QByteArray &node) {\n    return true;\n}\n" +
+                 list({})},
+            {"a device created from another function's type",
+             funnel + list({}) +
+                 "bool Decoder::other(int deviceType) {\n"
+                 "    return av_hwdevice_ctx_create(&d, AVHWDeviceType(deviceType), nullptr, nullptr, 0) >= 0;\n}\n"},
+            {"a type held in a variable", funnel + list("                if (tryHwDevice(t, {})) return;\n")},
+            {"the funnel taken by address", funnel + list({}) + "auto p = &Decoder::tryHwDevice;\n"},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!mirrorDecoderDeviceCandidates(src).faults.isEmpty(), what);
+        // VDPAU at a selection site in the other shapes real code takes is read as a candidate
+        const QList<std::pair<const char *, QByteArray>> vdpau = {
+            {"a call split over lines",
+             funnel + list("                if (tryHwDevice(\n"
+                           "                        AV_HWDEVICE_TYPE_VDPAU, {})) return;\n")},
+            {"a call after a string holding //",
+             funnel + list("                const char *u = \"a//b\"; tryHwDevice(AV_HWDEVICE_TYPE_VDPAU, {});\n")},
+            {"a device created directly",
+             funnel + list({}) + "void g() { av_hwdevice_ctx_create(&d, AV_HWDEVICE_TYPE_VDPAU, nullptr, nullptr, 0); }\n"},
+        };
+        for (const auto &[what, src] : vdpau)
+            QVERIFY2(mirrorDecoderDeviceCandidates(src).faults.contains(QStringLiteral("VDPAU is a device candidate")),
+                     what);
+
+        const QString path = sourcePath(QStringLiteral("src/mirror/Decoder.cpp"));
+        const QByteArray bytes = readSource(path);
+        const DeviceCandidates real = mirrorDecoderDeviceCandidates(bytes);
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QVERIFY2(!real.types.isEmpty(), qPrintable(path));
+        QVERIFY2(!real.types.contains(QStringLiteral("VDPAU")),
+                 qPrintable(path + QStringLiteral(" selects ") + real.types.join(QStringLiteral(", "))));
+
+        // the real source, in memory only, with one of its own selection sites repeated for VDPAU
+        const QString text = QString::fromUtf8(bytes);
+        const QRegularExpressionMatch site =
+            QRegularExpression(QStringLiteral("\\btryHwDevice\\s*\\(\\s*AV_HWDEVICE_TYPE_(\\w+)")).match(text);
+        QVERIFY2(site.hasMatch(), qPrintable(path));
+        const qsizetype lineFrom = text.lastIndexOf(QLatin1Char('\n'), site.capturedStart()) + 1;
+        const qsizetype lineTo = text.indexOf(QLatin1Char('\n'), site.capturedEnd()) + 1;
+        QVERIFY(lineTo > 0);
+        QString line = text.mid(lineFrom, lineTo - lineFrom);
+        line.replace(site.capturedStart(1) - lineFrom, site.capturedLength(1), QStringLiteral("VDPAU"));
+        const DeviceCandidates realAdded =
+            mirrorDecoderDeviceCandidates(QString(text).insert(lineTo, line).toUtf8());
+        QVERIFY2(realAdded.types.contains(QStringLiteral("VDPAU")), qPrintable(line));
+        QVERIFY2(realAdded.faults.contains(QStringLiteral("VDPAU is a device candidate")),
+                 qPrintable(realAdded.faults.join(QStringLiteral("; "))));
     }
 
     // Whatever a profile's video_codec says, the argv Remora builds for the encoder names a codec

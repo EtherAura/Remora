@@ -1128,6 +1128,43 @@ private slots:
         QVERIFY(!buildBootArgs(c).contains(mirrorOnly));
     }
 
+    // The Codec2 pipeline allocates from the host's DMA-BUF system heap (/dev/dma_heap/system).
+    // The deploy argv names no mapping for it: the heap reaches the container ONLY because the
+    // container runs --privileged, which exposes the host's /dev. Pinned so that dropping the
+    // privileged flag cannot pass unnoticed: it would take the heap with it, and an explicit
+    // --device for the heap would have to arrive in the same change. Local and remote run the
+    // same argv (the remote arm only joins it into the ssh command line), so both are pinned here.
+    void codec2DmaHeapReachesContainerThroughPrivilegedOnly() {
+        ResolvedConfig c = bareCfg();
+        c.gpuMode = GpuMode::Host;
+        c.gpuNode = QString("/dev/dri/renderD128");
+        c.vaDriver = QString("iHD");
+        c.useCodec2 = true;
+        const QStringList local = buildDockerRunArgv(c);
+
+        // the mechanism: --privileged, in the run prefix, ahead of the image and its boot args
+        QCOMPARE(local.mid(0, 4), (QStringList{"docker", "run", "-d", "--privileged"}));
+        QCOMPARE(local.count(QStringLiteral("--privileged")), 1);
+        QVERIFY(local.indexOf(QStringLiteral("--privileged")) < local.indexOf(c.imageTag));
+        QVERIFY(local.contains(QStringLiteral("androidboot.use_remora_c2=1")));
+
+        // …and no explicit mapping: no argument mentions the heap, and the only --device is the
+        // resolved GPU node.
+        for (const QString &a : local)
+            QVERIFY2(!a.contains(QStringLiteral("dma_heap")), qPrintable(a));
+        QStringList devices;
+        for (int i = 0; i + 1 < local.size(); ++i)
+            if (local.at(i) == QLatin1String("--device")) devices << local.at(i + 1);
+        QCOMPARE(devices, (QStringList{"/dev/dri/renderD128:/dev/dri/renderD128"}));
+
+        // remote: the very same argv, so the same privileged route on the docker host
+        ResolvedConfig r = c;
+        r.backend = Backend::Remote;
+        QCOMPARE(buildDockerRunArgv(r), local);
+        QVERIFY(buildDockerRunArgv(r).join(QLatin1Char(' '))
+                    .startsWith(QStringLiteral("docker run -d --privileged ")));
+    }
+
     void bareVaDriverReachesBootArgs() {
         ResolvedConfig c = bareCfg();
         c.gpuMode = GpuMode::Host;

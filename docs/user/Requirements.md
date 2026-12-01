@@ -27,8 +27,17 @@ Two things depend on the Android release:
   IBT-enabled kernel. Remora does not ship that module. `remora check` reports whether it is loaded
   when the profile needs it.
 
-`remora check` probes all of this read-only and names what is missing, with the fix for each row.
-It installs nothing. See [Deploy Targets](Deploy-Targets.md#checking-readiness).
+Hardware video inside Android (the Codec2 pipeline, `use_codec2`, which is on by default, and with
+it the mirror's hardware H.265 encoding) also needs DMA-BUF heaps in the kernel of the Linux host
+that runs the container: `CONFIG_DMABUF_HEAPS` and `CONFIG_DMABUF_HEAPS_SYSTEM`, which provide
+`/dev/dma_heap/system`. The container reaches that device because it runs privileged; Remora adds
+no separate device mapping for it. `remora check` does not probe this. See
+[GPU Acceleration](GPU-Acceleration.md#hardware-video-inside-android).
+
+`remora check` probes the rest of this read-only and names what is missing, with the fix for each
+row. It installs nothing. It does not probe binder or the DMA-BUF heaps, so a passing check does
+not mean Codec2 and hardware H.265 will work: on a host without `/dev/dma_heap/system` they do
+not work even when every row passes. See [Deploy Targets](Deploy-Targets.md#checking-readiness).
 
 ### A GPU is optional
 
@@ -42,7 +51,8 @@ Details are in [GPU Acceleration](GPU-Acceleration.md).
 
 ### A remote target
 
-A `remote` target needs the same things on the docker host (Docker, binder, the GPU pieces), plus
+A `remote` target needs the same things on the docker host (Docker, binder, the DMA-BUF heaps,
+the GPU pieces), plus
 key-based ssh from your machine to it. Your machine still needs `adb`, because the client connects
 from there. FreeBSD 15 amd64 uses this target and supplies the client and ADB through its
 [package](Installation.md#freebsd-15-amd64).

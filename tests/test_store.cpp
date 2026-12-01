@@ -1057,6 +1057,69 @@ private slots:
         QCOMPARE(s.childGroups(), QStringList{QStringLiteral("Source-inert")});
     }
 
+    void imageSourceNamesRoundTripAndRemoveExactMatch() {
+        // Names are typed freely and the INI backend escapes group names: a space, non-ASCII, '%',
+        // '=' and ';' must come back unchanged, and removing "a" must not touch its prefix "ab".
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QHash<QString, QString> tagOf{
+            {QStringLiteral("my mirror"), QStringLiteral("t:space")},
+            {QString::fromUtf8("caf\xc3\xa9"), QStringLiteral("t:accent")},
+            {QStringLiteral("50%"), QStringLiteral("t:percent")},
+            {QStringLiteral("k=v;x"), QStringLiteral("t:separators")},
+            {QStringLiteral("a"), QStringLiteral("t:short")},
+            {QStringLiteral("ab"), QStringLiteral("t:prefixed")},
+        };
+        QList<ImageSource> sources;
+        for (auto it = tagOf.cbegin(); it != tagOf.cend(); ++it) {
+            ImageSource src;
+            src.name = it.key();
+            src.enabled = true;
+            src.tags = {it.value()};
+            sources << src;
+        }
+        saveImageSources(path, sources);
+
+        QList<ImageSource> loaded = loadImageSources(path);
+        QCOMPARE(loaded.size(), 6);
+        QHash<QString, QStringList> loadedTags;
+        for (const ImageSource &src : loaded) loadedTags.insert(src.name, src.tags);
+        QCOMPARE(loadedTags.size(), 6);
+        for (auto it = tagOf.cbegin(); it != tagOf.cend(); ++it) {
+            QVERIFY2(loadedTags.contains(it.key()), qPrintable(it.key()));
+            QCOMPARE(loadedTags[it.key()], QStringList{it.value()});
+        }
+
+        // Remove only "a" and save the rest back over the same file.
+        const qsizetype removed = loaded.removeIf([](const ImageSource &src) {
+            return src.name == QLatin1String("a");
+        });
+        QCOMPARE(removed, qsizetype(1));
+        saveImageSources(path, loaded);
+
+        QHash<QString, QStringList> reloadedTags;
+        const QList<ImageSource> reloaded = loadImageSources(path);
+        QCOMPARE(reloaded.size(), 5);
+        for (const ImageSource &src : reloaded) {
+            QVERIFY(src.enabled);
+            reloadedTags.insert(src.name, src.tags);
+        }
+        QCOMPARE(reloadedTags.size(), 5);
+        QVERIFY(!reloadedTags.contains(QStringLiteral("a")));
+        for (auto it = tagOf.cbegin(); it != tagOf.cend(); ++it) {
+            if (it.key() == QLatin1String("a")) continue;
+            QVERIFY2(reloadedTags.contains(it.key()), qPrintable(it.key()));
+            QCOMPARE(reloadedTags[it.key()], QStringList{it.value()});
+        }
+
+        QSettings s(path, QSettings::IniFormat);
+        const QStringList groups = s.childGroups();
+        QVERIFY(!groups.contains(QStringLiteral("Source-a")));
+        QVERIFY(groups.contains(QStringLiteral("Source-ab")));
+        QCOMPARE(groups.size(), 5);
+    }
+
     void saveDeploymentsPreservesUnknownKeysAndDeletes() {
         QTemporaryDir dir;
         const QString path = rc(dir);
