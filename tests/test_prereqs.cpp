@@ -86,6 +86,47 @@ static QStringList qsvSourceFaults(const QByteArray &bytes) {
     return faults;
 }
 
+// The hardware device types the host decoder's source can create, read from the source itself:
+// the type named in each av_hwdevice_ctx_create* call, in source order. Anything that would let a
+// device type escape that reading is a fault — a call whose type is not a literal
+// AV_HWDEVICE_TYPE_ constant, a type looked up or iterated at run time, VDPAU named anywhere in
+// the code — and so is a source with no device creation at all, so that absence never reads as
+// clean. Comments are dropped first: they create nothing.
+struct DeviceCandidates {
+    QStringList types;
+    QStringList faults;
+};
+
+static DeviceCandidates decoderDeviceCandidates(const QByteArray &bytes) {
+    QString src = QString::fromUtf8(bytes);
+    if (src.trimmed().isEmpty()) return {{}, {QStringLiteral("the source is missing, unreadable or empty")}};
+    src.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"),
+                                  QRegularExpression::DotMatchesEverythingOption));
+    src.remove(QRegularExpression(QStringLiteral("//[^\n]*")));
+
+    DeviceCandidates c;
+    const QRegularExpression type(QStringLiteral("\\bAV_HWDEVICE_TYPE_(\\w+)"));
+    const QRegularExpression create(QStringLiteral("\\bav_hwdevice_ctx_create\\w*\\s*\\("));
+    for (auto it = create.globalMatch(src); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        const qsizetype end = src.indexOf(QLatin1Char(';'), m.capturedEnd());
+        const QString call = src.mid(m.capturedStart(), end < 0 ? -1 : end - m.capturedStart());
+        const QRegularExpressionMatch t = type.match(call);
+        if (t.hasMatch())
+            c.types << t.captured(1).toUpper();
+        else
+            c.faults << QStringLiteral("a device is created without a literal type: ") + call.simplified();
+    }
+    if (c.types.isEmpty() && c.faults.isEmpty())
+        c.faults << QStringLiteral("it creates no hardware device at all");
+    for (const char *dynamic : {"av_hwdevice_find_type_by_name", "av_hwdevice_iterate_types"})
+        if (src.contains(QLatin1String(dynamic)))
+            c.faults << QStringLiteral("it chooses a device type at run time: ") + QLatin1String(dynamic);
+    if (src.contains(QLatin1String("vdpau"), Qt::CaseInsensitive))
+        c.faults << QStringLiteral("it names VDPAU");
+    return c;
+}
+
 static bool writeFile(const QString &path, const QByteArray &bytes) {
     QFile f(path);
     return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
@@ -1395,6 +1436,54 @@ private slots:
         const QStringList faults = qsvSourceFaults(readSource(path));
         QVERIFY2(faults.isEmpty(),
                  qPrintable(path + QStringLiteral(": ") + faults.join(QStringLiteral("; "))));
+    }
+
+    // FFmpeg's VDPAU hwaccel is a backend the host decoder never selects: pin that its hardware
+    // device candidates, read from remora-frame-decoder.c as the checkout carries it (not a copy),
+    // never include AV_HWDEVICE_TYPE_VDPAU. Nothing is built, opened or initialised. The candidates
+    // it has today stay, in order, and a missing or empty source fails rather than passing.
+    void nativeFrameDecoderDeviceCandidatesExcludeVdpau() {
+        // the reading finds what it looks for, so the real source's clean result means something
+        const QByteArray vaapi("int open(void) {\n"
+                               "   return av_hwdevice_ctx_create(&d, AV_HWDEVICE_TYPE_VAAPI, n, NULL, 0);\n"
+                               "}\n");
+        const DeviceCandidates fixture = decoderDeviceCandidates(vaapi + "/* never VDPAU */\n");
+        QVERIFY2(fixture.faults.isEmpty(), qPrintable(fixture.faults.join(QStringLiteral("; "))));
+        QCOMPARE(fixture.types, QStringList{QStringLiteral("VAAPI")});
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("vendor/native/no-such-file.c")))},
+            {"empty", QByteArray()},
+            {"blank", QByteArray(" \n\t\n")},
+            {"no device created", QByteArray("int main(void) { return 0; }\n")},
+            {"a VDPAU device",
+             "int d(void) {\n   return av_hwdevice_ctx_create(&d, AV_HWDEVICE_TYPE_VDPAU,\n"
+             "                                 NULL, NULL, 0);\n}\n"},
+            {"a VDPAU fallback after VAAPI",
+             vaapi + "int f(void) { return av_hwdevice_ctx_create(&d, AV_HWDEVICE_TYPE_VDPAU, n, NULL, 0); }\n"},
+            {"a derived VDPAU device",
+             vaapi + "int f(void) { return av_hwdevice_ctx_create_derived(&d, AV_HWDEVICE_TYPE_VDPAU, s, 0); }\n"},
+            {"a type held in a variable",
+             vaapi + "int f(enum AVHWDeviceType t) { return av_hwdevice_ctx_create(&d, t, n, NULL, 0); }\n"},
+            {"a type looked up by name",
+             vaapi + "enum AVHWDeviceType t(void) { return av_hwdevice_find_type_by_name(\"cuda\"); }\n"},
+            {"every type iterated",
+             vaapi + "enum AVHWDeviceType t(enum AVHWDeviceType p) { return av_hwdevice_iterate_types(p); }\n"},
+            {"VDPAU named as a string", vaapi + "static const char *n = \"Vdpau\";\n"},
+            {"VDPAU's hwcontext header", "#include <libavutil/hwcontext_vdpau.h>\n" + vaapi},
+            {"VDPAU after a comment", vaapi + "/* */ static const char *n = \"vdpau\";\n"},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!decoderDeviceCandidates(src).faults.isEmpty(), what);
+
+        const QString path = sourcePath(QStringLiteral("vendor/native/remora-frame-decoder.c"));
+        const DeviceCandidates real = decoderDeviceCandidates(readSource(path));
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QVERIFY2(!real.types.isEmpty(), qPrintable(path));
+        QVERIFY2(!real.types.contains(QStringLiteral("VDPAU")),
+                 qPrintable(path + QStringLiteral(" creates ") + real.types.join(QStringLiteral(", "))));
+        // what it supports today, in order: the VA-API device, with no other candidate before it
+        QCOMPARE(real.types.first(), QStringLiteral("VAAPI"));
     }
 
     // Whatever a profile's video_codec says, the argv Remora builds for the encoder names a codec
