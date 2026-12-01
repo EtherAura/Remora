@@ -358,6 +358,64 @@ private slots:
             QCOMPARE(k.alphabetic, k.node == QStringLiteral("event22"));
     }
 
+    // The keyboard chooser exists to pick between keyboards and labels each row with its name and
+    // vendor:product, so two ordinary keyboards in one dump must come back as two entries, each
+    // with only its own identity. Synthetic records; the KEY bitmap is the fixture keyboard's.
+    void inputDevicesKeyboardsKeepsTwoKeyboardsDistinct() {
+        const QString key = QStringLiteral(
+            "B: KEY=3f00733fff 0 0 483ffff17aff32d bfd4444600000000 1 130ff38b17d007 "
+            "ffff7bfad9415fff ffbeffdfffefffff fffffffffffffffe\n");
+        const QString dump =
+            QStringLiteral("I: Bus=0003 Vendor=046d Product=c31c Version=0110\n"
+                           "N: Name=\"Office USB Keyboard\"\n"
+                           "P: Phys=usb-0000:00:14.0-1/input0\n"
+                           "S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3\n"
+                           "U: Uniq=\n"
+                           "H: Handlers=sysrq kbd leds event3\n"
+                           "B: PROP=0\n"
+                           "B: EV=120013\n") +
+            key +
+            QStringLiteral("\n"
+                           "I: Bus=0005 Vendor=05ac Product=024f Version=0001\n"
+                           "N: Name=\"Travel BT Keyboard\"\n"
+                           "P: Phys=00:1a:7d:da:71:10\n"
+                           "S: Sysfs=/devices/virtual/misc/uhid/0005:05AC:024F.0007/input/input9\n"
+                           "U: Uniq=\n"
+                           "H: Handlers=kbd event9\n"
+                           "B: PROP=0\n"
+                           "B: EV=120013\n") +
+            key;
+
+        const QList<KbdIdentity> ks = parseInputDevicesKeyboards(dump);
+        QCOMPARE(ks.size(), 2);
+        QHash<QString, KbdIdentity> byNode;
+        for (const KbdIdentity &k : ks) byNode.insert(k.node, k);
+        QVERIFY(byNode.contains(QStringLiteral("event3")));
+        QVERIFY(byNode.contains(QStringLiteral("event9")));
+
+        const KbdIdentity a = byNode.value(QStringLiteral("event3"));
+        QCOMPARE(a.name, QStringLiteral("Office USB Keyboard"));
+        QCOMPARE(a.bus, 0x0003u);
+        QCOMPARE(a.vendor, 0x046du);
+        QCOMPARE(a.product, 0xc31cu);
+        QCOMPARE(a.version, 0x0110u);
+        QCOMPARE(a.phys, QStringLiteral("usb-0000:00:14.0-1/input0"));
+        QCOMPARE(a.sysfs,
+                 QStringLiteral("/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3"));
+        QVERIFY(a.alphabetic);
+
+        const KbdIdentity b = byNode.value(QStringLiteral("event9"));
+        QCOMPARE(b.name, QStringLiteral("Travel BT Keyboard"));
+        QCOMPARE(b.bus, 0x0005u);
+        QCOMPARE(b.vendor, 0x05acu);
+        QCOMPARE(b.product, 0x024fu);
+        QCOMPARE(b.version, 0x0001u);
+        QCOMPARE(b.phys, QStringLiteral("00:1a:7d:da:71:10"));
+        QCOMPARE(b.sysfs,
+                 QStringLiteral("/devices/virtual/misc/uhid/0005:05AC:024F.0007/input/input9"));
+        QVERIFY(b.alphabetic);
+    }
+
     void inputDevicesKeyboardsHandlesEmptyAndGarbage() {
         QVERIFY(parseInputDevicesKeyboards(QString()).isEmpty());
         QVERIFY(parseInputDevicesKeyboards(QStringLiteral("not a device dump")).isEmpty());
