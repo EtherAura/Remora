@@ -937,6 +937,42 @@ private slots:
         QVERIFY(!s.childGroups().contains(QStringLiteral("Source-Self-built")));
     }
 
+    void saveEmptyImageSourcesClearsSourcesOnly() {
+        // Removing the last source saves an empty list: every Source- group must go, and nothing
+        // else in the file may, including a group that only looks like one ([Sources-x]).
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-p/width", 1080);
+            s.setValue("Defaults/fps", 60);
+            s.setValue("Deployment-d/profile", QStringLiteral("p"));
+            s.setValue("Remora/active_instance", QStringLiteral("p"));
+            s.setValue("Sources-x/k", QStringLiteral("v"));
+            s.setValue("Source-one/enabled", true);
+            s.setValue("Source-one/tags", QStringLiteral("a:1"));
+            s.setValue("Source-two/enabled", false);
+            s.setValue("Source-two/location", QStringLiteral("https://two.example"));
+            s.sync();
+        }
+        QCOMPARE(loadImageSources(path).size(), 2);
+
+        saveImageSources(path, {});
+
+        QSettings s(path, QSettings::IniFormat);
+        QCOMPARE(s.value("Instance-p/width").toInt(), 1080);
+        QCOMPARE(s.value("Defaults/fps").toInt(), 60);
+        QCOMPARE(s.value("Deployment-d/profile").toString(), QStringLiteral("p"));
+        QCOMPARE(s.value("Remora/active_instance").toString(), QStringLiteral("p"));
+        QCOMPARE(s.value("Sources-x/k").toString(), QStringLiteral("v"));
+        const QStringList groups = s.childGroups();
+        for (const QString &g : groups)
+            QVERIFY2(!g.startsWith(QLatin1String("Source-")), qPrintable(g));
+        QVERIFY(groups.contains(QStringLiteral("Sources-x")));
+        QVERIFY(loadImageSources(path).isEmpty());
+    }
+
     void imageSourcesRoundTripFields() {
         QTemporaryDir dir;
         const QString path = rc(dir);
