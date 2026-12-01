@@ -1121,6 +1121,50 @@ private slots:
         QCOMPARE(s.childGroups(), QStringList{QStringLiteral("Source-inert")});
     }
 
+    void imageSourcesLocationOnlySurvivesSaveAndReload() {
+        // A mirror is a location and no tags, and save writes it with tags= empty. Load must keep
+        // it as a source that describes something, through a save of the loaded list as well.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString location = QStringLiteral("https://m.example");
+        ImageSource mirror;
+        mirror.name = QStringLiteral("mirror");
+        mirror.enabled = false;
+        mirror.location = location;
+        QVERIFY(mirror.tags.isEmpty());
+        saveImageSources(path, {mirror});
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.childGroups(), QStringList{QStringLiteral("Source-mirror")});
+            QVERIFY(s.contains(QStringLiteral("Source-mirror/tags")));
+            QVERIFY(s.value("Source-mirror/tags").toString().isEmpty());
+            QCOMPARE(s.value("Source-mirror/location").toString(), location);
+        }
+
+        const QList<ImageSource> loaded = loadImageSources(path);
+        QCOMPARE(loaded.size(), 1);
+        QCOMPARE(loaded.first().name, QStringLiteral("mirror"));
+        QVERIFY(loaded.first().tags.isEmpty());
+        QCOMPARE(loaded.first().location, location);
+        QCOMPARE(loaded.first().enabled, false);
+
+        saveImageSources(path, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.childGroups(), QStringList{QStringLiteral("Source-mirror")});
+            QVERIFY(s.value("Source-mirror/tags").toString().isEmpty());
+            QCOMPARE(s.value("Source-mirror/location").toString(), location);
+        }
+
+        const QList<ImageSource> reloaded = loadImageSources(path);
+        QCOMPARE(reloaded.size(), 1);
+        QCOMPARE(reloaded.first().name, QStringLiteral("mirror"));
+        QVERIFY(reloaded.first().tags.isEmpty());
+        QCOMPARE(reloaded.first().location, location);
+        QCOMPARE(reloaded.first().enabled, false);
+    }
+
     void imageSourceNamesRoundTripAndRemoveExactMatch() {
         // Names are typed freely and the INI backend escapes group names: a space, non-ASCII, '%',
         // '=' and ';' must come back unchanged, and removing "a" must not touch its prefix "ab".
