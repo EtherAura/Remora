@@ -1015,6 +1015,34 @@ private slots:
         QCOMPARE(byName[QStringLiteral("d")].location, QStringLiteral("https://pad.example"));
     }
 
+    void imageSourcesHandEditedTagSpacingNormalises() {
+        // A hand-edited tags= with leading, trailing and doubled spaces must load without blank
+        // tags (they would show up as empty pinned tags) and resave single-spaced.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString spaced = QStringLiteral("  x:1   y:2 ");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Source-t/tags", spaced);
+            s.sync();
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Source-t/tags").toString(), spaced);
+        }
+
+        const QList<ImageSource> loaded = loadImageSources(path);
+        QCOMPARE(loaded.size(), 1);
+        QCOMPARE(loaded[0].name, QStringLiteral("t"));
+        QCOMPARE(loaded[0].tags, (QStringList{QStringLiteral("x:1"), QStringLiteral("y:2")}));
+
+        saveImageSources(path, loaded);
+
+        QSettings s(path, QSettings::IniFormat);
+        QCOMPARE(s.value("Source-t/tags").toString(), QStringLiteral("x:1 y:2"));
+    }
+
     void imageSourcesEditOneKeepsNamesDistinct() {
         QTemporaryDir dir;
         const QString path = rc(dir);
