@@ -416,6 +416,51 @@ private slots:
         QVERIFY(b.alphabetic);
     }
 
+    // The chooser labels a row "virtual" when its phys is empty or its sysfs is under
+    // /devices/virtual/input. A virtual keyboard has no P: line at all, so when it follows a real
+    // keyboard it must come back with empty phys and its own sysfs, not the previous record's.
+    void inputDevicesKeyboardsVirtualBesideRealKeepsOwnPhysAndSysfs() {
+        const QString key = QStringLiteral(
+            "B: KEY=3f00733fff 0 0 483ffff17aff32d bfd4444600000000 1 130ff38b17d007 "
+            "ffff7bfad9415fff ffbeffdfffefffff fffffffffffffffe\n");
+        const QString dump =
+            QStringLiteral("I: Bus=0003 Vendor=046d Product=c31c Version=0110\n"
+                           "N: Name=\"Office USB Keyboard\"\n"
+                           "P: Phys=usb-0000:00:14.0-1/input0\n"
+                           "S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3\n"
+                           "H: Handlers=kbd event3\n") +
+            key +
+            QStringLiteral("\n"
+                           "I: Bus=0006 Vendor=0001 Product=0001 Version=0001\n"
+                           "N: Name=\"Virtual Keyboard\"\n"
+                           "S: Sysfs=/devices/virtual/input/input9\n"
+                           "H: Handlers=kbd event9\n") +
+            key;
+
+        const QList<KbdIdentity> ks = parseInputDevicesKeyboards(dump);
+        QCOMPARE(ks.size(), 2);
+        QHash<QString, KbdIdentity> byNode;
+        for (const KbdIdentity &k : ks) byNode.insert(k.node, k);
+        QVERIFY(byNode.contains(QStringLiteral("event3")));
+        QVERIFY(byNode.contains(QStringLiteral("event9")));
+
+        const KbdIdentity real = byNode.value(QStringLiteral("event3"));
+        QCOMPARE(real.name, QStringLiteral("Office USB Keyboard"));
+        QCOMPARE(real.phys, QStringLiteral("usb-0000:00:14.0-1/input0"));
+        QCOMPARE(real.sysfs,
+                 QStringLiteral("/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3"));
+        QVERIFY(!real.sysfs.startsWith(QStringLiteral("/devices/virtual/input")));
+
+        const KbdIdentity virt = byNode.value(QStringLiteral("event9"));
+        QCOMPARE(virt.name, QStringLiteral("Virtual Keyboard"));
+        QCOMPARE(virt.bus, 0x0006u);
+        QCOMPARE(virt.vendor, 0x0001u);
+        QCOMPARE(virt.product, 0x0001u);
+        QCOMPARE(virt.version, 0x0001u);
+        QVERIFY(virt.phys.isEmpty());
+        QCOMPARE(virt.sysfs, QStringLiteral("/devices/virtual/input/input9"));
+    }
+
     void inputDevicesKeyboardsHandlesEmptyAndGarbage() {
         QVERIFY(parseInputDevicesKeyboards(QString()).isEmpty());
         QVERIFY(parseInputDevicesKeyboards(QStringLiteral("not a device dump")).isEmpty());
