@@ -627,6 +627,30 @@ private slots:
         QCOMPARE(s.value("Defaults/fps").toInt(), 60);
     }
 
+    void editingAudioPreservesOtherSavedInstance() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-a/audio", true);
+            s.setValue("Instance-b/audio", true);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig c = loadInstance(path, QStringLiteral("a"));
+        QCOMPARE(c.mirror.audio, std::optional<bool>(true));
+        c.mirror.audio = false;
+        saveInstance(path, QStringLiteral("a"), c);
+
+        QCOMPARE(loadInstance(path, QStringLiteral("a")).mirror.audio, std::optional<bool>(false));
+        QCOMPARE(loadInstance(path, QStringLiteral("b")).mirror.audio, std::optional<bool>(true));
+        QSettings s(path, QSettings::IniFormat);
+        QVERIFY(s.contains(QStringLiteral("Instance-b/audio")));
+        QCOMPARE(s.value("Instance-b/audio").toBool(), true);
+    }
+
     // The profile-copy paths (app, transfer-apps, the GUI's transfer worker) load a destination
     // profile, change only its app modes and save it back, so a pinned container_name that is
     // neither the [Defaults] value nor the derived remora-<slug> must be written back exactly.
