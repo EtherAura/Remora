@@ -138,9 +138,13 @@ and place them in the FreeBSD checkout's `vendor/native` directory before instal
 package with `python3 tools/freebsd-package.py build`. Start from a clean public source checkout.
 
 ```sh
-pkg install cmake-core ninja pkgconf qt6-base qt6-multimedia qt6-webengine \
+pkg install cmake-core ninja pkgconf qt6-base qt6-multimedia \
     qt6-base_sqldriver-sqlite qt6-svg ffmpeg ffnvcodec-headers gmake python3 android-tools
 ```
+
+Install `qt6-webengine` before building if it is available and you want the embedded Reddit sign-in
+window. FreeBSD builds without it can use the manual sign-in flow. See
+[CLI Reference](CLI-Reference.md) for `remora reddit-login --user <username> --cookie -`.
 
 For Linux, install the build dependencies for your distribution first: see
 [Requirements](Requirements.md#to-build-remora-itself). Then:

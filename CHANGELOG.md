@@ -14,6 +14,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - On Windows, local runners query Remora's bundled Linux guest over its configured SSH connection.
   Before the guest starts, the runner shows **guest stopped**. Connect explains how to install
   OpenSSH Client if Windows cannot find it.
+- FreeBSD packages can build while `qt6-webengine` is missing from the package catalog. These
+  builds use manual Reddit sign-in.
 
 ## [2026.11.11] - 2026-11-28
 

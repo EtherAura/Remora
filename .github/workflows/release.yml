@@ -122,9 +122,15 @@ jobs:
           release: '15.1'
           arch: x86_64
           prepare: |
-            pkg install -y cmake-core ninja pkgconf qt6-base qt6-multimedia qt6-webengine \
+            set -eu
+            pkg install -y cmake-core ninja pkgconf qt6-base qt6-multimedia \
               qt6-base_sqldriver-sqlite qt6-svg ffmpeg ffnvcodec-headers gmake python3 \
               android-tools git xorg-vfbserver xdotool
+            if pkg search -U -e qt6-webengine >/dev/null; then
+              pkg install -Uy qt6-webengine
+            else
+              echo 'qt6-webengine is unavailable. The package will use manual Reddit sign-in.'
+            fi
           run: |
             set -eu
             export LC_ALL=C.UTF-8

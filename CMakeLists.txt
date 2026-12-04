@@ -28,10 +28,13 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Core Widgets Test Network Sql OpenGLWid
 # inode/directory mime lookup that any media player can win (see showFolder in MainWindow.cpp).
 # A freedesktop session bus is a Linux desktop's, so the Windows client (bd remora-7oih) asks
 # Explorer instead and needs no DBus. WebEngine is required on Linux, where every package carries
-# it; Qt ships it for Windows only in the MSVC flavour, so an llvm-mingw build has no Reddit
-# sign-in window and says so when asked for one.
+# it. Qt ships it for Windows only in the MSVC flavour, and the FreeBSD package can temporarily
+# be absent from the official catalog. Both builds can use manual Reddit sign-in in that case.
 if(WIN32)
     find_package(Qt6 6.4 QUIET COMPONENTS WebEngineWidgets)
+    set(REMORA_HAVE_WEBENGINE ${Qt6WebEngineWidgets_FOUND})
+elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    find_package(Qt6 6.4 REQUIRED COMPONENTS DBus OPTIONAL_COMPONENTS WebEngineWidgets)
     set(REMORA_HAVE_WEBENGINE ${Qt6WebEngineWidgets_FOUND})
 else()
     find_package(Qt6 6.4 REQUIRED COMPONENTS DBus WebEngineWidgets)
