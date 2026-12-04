@@ -7,6 +7,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-04
+
+### Fixed
+
+- On Windows, local runners query Remora's bundled Linux guest over its configured SSH connection.
+  Before the guest starts, the runner shows **guest stopped**. Connect explains how to install
+  OpenSSH Client if Windows cannot find it.
+
 ## [2026.11.11] - 2026-11-28
 
 ### Fixed
@@ -890,7 +898,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.11.11...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.0...HEAD
+[2026.12.0]: https://github.com/EtherAura/Remora/compare/v2026.11.11...v2026.12.0
 [2026.11.11]: https://github.com/EtherAura/Remora/compare/v2026.11.10...v2026.11.11
 [2026.11.10]: https://github.com/EtherAura/Remora/compare/v2026.11.9...v2026.11.10
 [2026.11.9]: https://github.com/EtherAura/Remora/compare/v2026.11.8...v2026.11.9

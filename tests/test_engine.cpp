@@ -8534,6 +8534,46 @@ private slots:
 #endif
     }
 
+    void hostShellUsesTheManagedGuestEndpoint() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeExec(dir.filePath(QStringLiteral("ssh")),
+                  "#!/bin/sh\nprintf '%s\\n' \"$@\"\nIFS= read -r command\nprintf '%s\\n' \"$command\"\n");
+        ManagedHost guest;
+        guest.alias = guestAlias();
+        guest.user = QStringLiteral("remora");
+        guest.sshPort = 47122;
+        guest.identityFile = QStringLiteral("C:/Test User/client");
+        guest.knownHostsFile = QStringLiteral("C:/Test User/known_hosts");
+        const auto original = managedHost(guest.alias);
+        registerManagedHost(guest);
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", dir.path().toLocal8Bit());
+        const QString command = QStringLiteral("docker ps --format '{{.Names}} {{.State}}' 2>&1");
+        const ShellResult managed = runShellRc(guest.alias, command);
+        const ShellResult remote = runShellRc(QStringLiteral("user@host.invalid"), command);
+        qputenv("PATH", path);
+        if (original) registerManagedHost(*original);
+        else forgetManagedHost(guest.alias);
+
+        QCOMPARE(managed.rc, 0);
+        QCOMPARE(managed.out.trimmed().split(QLatin1Char('\n')),
+                 (QStringList{QStringLiteral("-o"), QStringLiteral("ConnectTimeout=6"),
+                              QStringLiteral("-p"), QStringLiteral("47122"), QStringLiteral("-i"),
+                              guest.identityFile, QStringLiteral("-o"),
+                              QStringLiteral("IdentitiesOnly=yes"), QStringLiteral("-o"),
+                              QStringLiteral("BatchMode=yes"), QStringLiteral("-o"),
+                              QStringLiteral("StrictHostKeyChecking=yes"), QStringLiteral("-o"),
+                              QStringLiteral("UserKnownHostsFile=") + guest.knownHostsFile,
+                              QStringLiteral("remora@127.0.0.1"), QStringLiteral("sh"), command}));
+        QCOMPARE(remote.rc, 0);
+        QCOMPARE(remote.out.trimmed().split(QLatin1Char('\n')),
+                 (QStringList{QStringLiteral("-o"), QStringLiteral("ConnectTimeout=6"),
+                              QStringLiteral("-o"), QStringLiteral("BatchMode=yes"),
+                              QStringLiteral("user@host.invalid"), QStringLiteral("sh"), command}));
+    }
+
     // The push/fetch pipe, without a local sh: two processes joined by Qt. The data arrives
     // intact, and the exit code follows pipefail — a producer that died is not a successful load,
     // and a consumer that refused the stream is named rather than the producer's EPIPE.

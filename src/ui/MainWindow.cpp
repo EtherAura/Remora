@@ -4,6 +4,7 @@
 #include "engine/Addons.h"
 #include "engine/PublicImages.h"
 #include "engine/HostShell.h"
+#include "engine/GuestVm.h"
 #include <algorithm>
 #ifdef Q_OS_UNIX
 #include <csignal>   // ::killpg
@@ -6657,14 +6658,13 @@ void MainWindow::probeRunStatuses() {
     const QList<Deployment> deps = loadDeployments(path_);
     const QString settingsPath = path_;
     auto *thread = QThread::create([this, deps, settingsPath] {
-        // Three answers, not two: up, down, and "docker could not be asked" — which used to be
-        // reported as ○ stopped, on the reasoning that an empty `docker ps` has no such container.
-        // A daemon that is down, a socket that is gone or a host that dropped off ssh all produced
-        // that empty output, and the row said the device was stopped while it ran.
-        // A fourth since remora-dbrv: asleep. docker ps lists a paused container as well, so a
-        // device Sleep had frozen read as running.
-        struct RowState { bool up = false; bool asleep = false; QString dockerError; };
+        struct RowState {
+            PsState container = PsState::Absent;
+            bool guestStopped = false;
+            QString dockerError;
+        };
         QHash<QString, RowState> states;
+        std::optional<bool> guestRunning;
         for (const Deployment &d : deps) {
             RemoraConfig cfg = loadInstance(settingsPath, d.profile);
             // the row's host decides the target, exactly as runProfile applies it — empty
@@ -6674,8 +6674,21 @@ void MainWindow::probeRunStatuses() {
                                       : std::optional<QString>(d.host.trimmed());
             const Backend backend = inferBackend(cfg);
             const ResolvedConfig rc = resolve(cfg, backend);
-            const QString host =
-                backend == Backend::Bare ? QString() : dockerHostOf(cfg.backend.sshHost.value_or(QString()));
+            const QString host = rc.sshHost.value_or(QString());
+            if (managedHost(host)) {
+                if (!guestRunning.has_value()) {
+                    RealSpawner sp;
+                    guestRunning = GuestVm(sp).status().running;
+                    // A guest begun by the CLI may be using a new block of loopback ports.
+                    if (*guestRunning) GuestVm::registerFromState();
+                }
+                if (!*guestRunning) {
+                    RowState st;
+                    st.guestStopped = true;
+                    states.insert(d.name, st);
+                    continue;
+                }
+            }
             const ShellResult ps = runShellRc(
                 host,
                 QStringLiteral("docker ps --filter name=^%1$ --format '{{.Names}} {{.State}}' 2>&1")
@@ -6687,9 +6700,7 @@ void MainWindow::probeRunStatuses() {
                 if (st.dockerError.isEmpty())
                     st.dockerError = QStringLiteral("docker ps exited %1").arg(ps.rc);
             } else {
-                const PsState state = parseDockerPsState(ps.out, rc.containerName);
-                st.up = state == PsState::Running;
-                st.asleep = state == PsState::Paused;
+                st.container = parseDockerPsState(ps.out, rc.containerName);
             }
             states.insert(d.name, st);
         }
@@ -6704,16 +6715,21 @@ void MainWindow::probeRunStatuses() {
                     const QString n = it->data(0, Qt::UserRole).toString();
                     if (!states.contains(n)) continue;
                     const RowState st = states.value(n);
-                    if (!st.dockerError.isEmpty())
+                    if (st.guestStopped)
+                        setRunPill(it, QStringLiteral("○ guest stopped"), QStringLiteral("down"),
+                                   QStringLiteral("Connect starts Remora's Linux guest. If it "
+                                                  "fails to start, open the Log pane for details."));
+                    else if (!st.dockerError.isEmpty())
                         setRunPill(it, QStringLiteral("? docker unreachable"),
                                    QStringLiteral("unknown"), st.dockerError);
-                    else if (st.asleep)
+                    else if (st.container == PsState::Paused)
                         setRunPill(it, QStringLiteral("◐ asleep"), QStringLiteral("asleep"),
                                    QStringLiteral("Frozen: no CPU, its session kept. ▶ wakes it."));
-                    else
-                        setRunPill(it, st.up ? QStringLiteral("● running")
-                                             : QStringLiteral("○ stopped"),
-                                   st.up ? QStringLiteral("up") : QStringLiteral("down"));
+                    else {
+                        const bool up = st.container == PsState::Running;
+                        setRunPill(it, up ? QStringLiteral("● running") : QStringLiteral("○ stopped"),
+                                   up ? QStringLiteral("up") : QStringLiteral("down"));
+                    }
                 }
             },
             Qt::QueuedConnection);

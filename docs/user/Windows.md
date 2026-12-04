@@ -29,6 +29,7 @@ to any docker host over ssh. A profile with `ssh_host=user@host` still deploys t
 | Windows | 64-bit Windows 10 or 11 |
 | Windows Hypervisor Platform | turned on (below) |
 | CPU virtualization | Intel VT-x or AMD-V, enabled in the PC's firmware settings |
+| OpenSSH Client | installed from Windows **Optional features** so Remora can reach its guest |
 | Memory | the guest takes 6 GB while it runs (`guest_memory_mb`) |
 | Disk | the guest's data disk grows with what you store, up to 256 GB |
 
@@ -64,6 +65,22 @@ console window. `remora.exe` is the same program for a terminal: every command o
 [CLI Reference](CLI-Reference.md) works there.
 
 ## The guest
+
+Leave the runner's **Host** field blank to use this PC. In **Runners**, click **Connect** (▶) to
+start the guest and launch Android once the profile's image is available. If Connect fails, the
+error dialog and the **Log** pane show where it stopped.
+
+For a fresh install, start the guest and fetch the ready-made Android 17 image. Run these from
+the Remora install directory in PowerShell:
+
+```powershell
+.\remora.exe guest start
+.\remora.exe images fetch --tag remora24:x86_64-public
+```
+
+Create an Android 17 profile and select `remora24:x86_64-public` in the runner's **Image** field,
+then click **Connect**. The default image selection may resolve to a different tag. To use Android
+16 or a different Android 17 image, load the image that profile needs into the guest first.
 
 ```sh
 remora guest status           # running or stopped, its image, where its files are

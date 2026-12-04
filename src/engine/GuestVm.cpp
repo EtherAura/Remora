@@ -276,6 +276,13 @@ GuestVm::Status GuestVm::status() const {
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log) {
+#ifdef Q_OS_WIN
+    if (QStandardPaths::findExecutable(QStringLiteral("ssh")).isEmpty()) {
+        return StepResult::fail(QStringLiteral(
+            "Remora needs the OpenSSH Client to connect to its Linux guest. Install OpenSSH "
+            "Client in Windows Settings > Optional features, then reopen Remora."));
+    }
+#endif
     State s = readState();
     Detached qemuProcess{s.pid};
     // Unlogged: while the guest boots, every probe fails with ssh's own "connection refused" or

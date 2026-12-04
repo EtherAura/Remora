@@ -627,6 +627,46 @@ private slots:
         QCOMPARE(s.value("Defaults/fps").toInt(), 60);
     }
 
+    void resavingDisplayPreservesOtherSavedInstance() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-a/width", 1600);
+            s.setValue("Instance-a/height", 900);
+            s.setValue("Instance-a/fps", 50);
+            s.setValue("Instance-b/width", 1366);
+            s.setValue("Instance-b/height", 768);
+            s.setValue("Instance-b/fps", 75);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig a = loadInstance(path, QStringLiteral("a"));
+        QCOMPARE(a.display.width, std::optional<int>(1600));
+        QCOMPARE(a.display.height, std::optional<int>(900));
+        QCOMPARE(a.display.fps, std::optional<int>(50));
+
+        const RemoraConfig b = loadInstance(path, QStringLiteral("b"));
+        QCOMPARE(b.display.width, std::optional<int>(1366));
+        QCOMPARE(b.display.height, std::optional<int>(768));
+        QCOMPARE(b.display.fps, std::optional<int>(75));
+
+        a.display.fps = 40;
+        saveInstance(path, QStringLiteral("a"), a);
+
+        const RemoraConfig reloadedB = loadInstance(path, QStringLiteral("b"));
+        QCOMPARE(reloadedB.display.width, std::optional<int>(1366));
+        QCOMPARE(reloadedB.display.height, std::optional<int>(768));
+        QCOMPARE(reloadedB.display.fps, std::optional<int>(75));
+
+        const RemoraConfig reloadedA = loadInstance(path, QStringLiteral("a"));
+        QCOMPARE(reloadedA.display.width, std::optional<int>(1600));
+        QCOMPARE(reloadedA.display.height, std::optional<int>(900));
+        QCOMPARE(reloadedA.display.fps, std::optional<int>(40));
+    }
+
     void editingAudioPreservesOtherSavedInstance() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());

@@ -14,6 +14,7 @@
 #include <QUrl>
 #include <optional>
 
+#include "core/ManagedHost.h"
 #include "engine/Engine.h"       // Spawner::sshArgv
 #include "engine/SourceBuild.h"  // shellQuote
 
@@ -75,9 +76,16 @@ static bool startShell(QProcess &p, const QString &host, const QString &cmd, QSt
         p.start(QStringLiteral("sh"), {QStringLiteral("-c"), cmd});
 #endif
     } else {
-        p.start(QStringLiteral("ssh"),
-                {QStringLiteral("-o"), QStringLiteral("BatchMode=yes"), QStringLiteral("-o"),
-                 QStringLiteral("ConnectTimeout=6"), host, QStringLiteral("sh")});
+        QStringList args{QStringLiteral("-o"), QStringLiteral("ConnectTimeout=6")};
+        QString destination = host;
+        if (const auto managed = managedHost(host)) {
+            args << managedSshOptions(*managed, false);
+            destination = managedSshDestination(*managed);
+        } else {
+            args << QStringLiteral("-o") << QStringLiteral("BatchMode=yes");
+        }
+        args << destination << QStringLiteral("sh");
+        p.start(QStringLiteral("ssh"), args);
     }
     if (!p.waitForStarted(15000)) {
         *why = QStringLiteral("could not start %1: %2").arg(p.program(), p.errorString());
