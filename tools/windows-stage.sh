@@ -14,8 +14,7 @@
 #     runs it, in guest/ and qemu/ (bd remora-7oih.5);
 #   - vendor/: the scripts and container files a deploy pushes to the docker host, as tracked in
 #     git, less source-build/ (source builds need a Linux machine), plus fwd and uinput-kbd, the
-#     two Linux helpers the container runs, compiled here statically: a Windows tree has no
-#     compiler that makes Linux binaries.
+#     two Linux helpers the container runs from guest/build.sh's output.
 #
 # remora.exe (the CLI) and remora-gui.exe (the same program as a Windows-subsystem app: what a
 # shortcut starts), plus every DLL they need, found by walking PE import tables recursively through the SDK
@@ -49,6 +48,9 @@ if ((TESTS)); then
 else
     [[ -f "$BUILD/remora.exe" ]] || { echo "windows-stage: $BUILD/remora.exe not built" >&2; exit 1; }
     [[ -f "$GUEST/system.qcow2" ]] || { echo "windows-stage: no guest image in $GUEST — run guest/build.sh" >&2; exit 1; }
+    [[ -x "$GUEST/helpers/fwd" && -x "$GUEST/helpers/uinput-kbd" ]] || {
+        echo "windows-stage: no Linux helpers in $GUEST — rerun guest/build.sh" >&2; exit 1;
+    }
 fi
 
 rm -rf "$OUT"
@@ -78,9 +80,7 @@ else
 
     (cd "$ROOT" && git ls-files -z vendor) | grep -zv '^vendor/source-build/' |
         (cd "$ROOT" && xargs -0 cp --parents -t "$OUT")
-    for helper in fwd uinput-kbd; do
-        cc -static -O2 "$ROOT/vendor/native/$helper.c" -o "$OUT/vendor/native/$helper"
-    done
+    cp "$GUEST/helpers"/{fwd,uinput-kbd} "$OUT/vendor/native/"
 fi
 
 # Breadth-first over import tables. A DLL found in none of the SDK dirs is the system's (KERNEL32,

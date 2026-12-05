@@ -4656,6 +4656,27 @@ private slots:
         QCOMPARE(video.value(video.indexOf(QStringLiteral("-append")) + 1),
                  "root=/dev/vda rw clearcpuid=xsavec");
         QVERIFY(video.contains(QStringLiteral("virtio-gpu-gl-pci,blob=on,hostmem=4G,venus=on,romfile=")));
+
+        g.videoDisplay.clear();
+        g.disableXsave = true;
+        const QStringList compatibility = buildGuestQemuArgv(g);
+        QCOMPARE(compatibility.value(compatibility.indexOf(QStringLiteral("-append")) + 1),
+                 "root=/dev/vda rw clearcpuid=xsave");
+        g.accel = QStringLiteral("tcg");
+        const QStringList tcg = buildGuestQemuArgv(g);
+        QCOMPARE(tcg.value(tcg.indexOf(QStringLiteral("-append")) + 1), "root=/dev/vda rw");
+    }
+
+    void detectsAnEarlyXsavePanicInTheGuestConsole() {
+        const QString trace = QStringLiteral(
+            "RIP: 0010:fpstate_reset+0x1a/0xa0\r\n"
+            "Call Trace:\r\n"
+            " fpu__init_system_xstate+0x1507/0x1630\r\n");
+        const QString panic = QStringLiteral("Kernel panic - not syncing: Attempted to kill the idle task!\r\n");
+        QVERIFY(guestXsaveInitPanicked(trace + panic));
+        QVERIFY(!guestXsaveInitPanicked(trace));
+        QVERIFY(!guestXsaveInitPanicked(panic));
+        QVERIFY(!guestXsaveInitPanicked(trace + panic + panic));
     }
 
     // Where this machine's docker is the guest (Windows), a profile with no ssh_host is the guest:

@@ -7,6 +7,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.1] - 2026-12-05
+
+### Fixed
+
+- On Windows, retry a WHPX guest boot with XSAVE disabled when Linux panics during early CPU
+  initialization. The startup log explains the retry. Packaged Linux helpers use baseline x86-64
+  instructions so Android can still connect in that boot ([#7](https://github.com/EtherAura/Remora/issues/7)).
+
 ## [2026.12.0] - 2026-12-04
 
 ### Fixed
@@ -900,7 +908,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.0...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.1...HEAD
+[2026.12.1]: https://github.com/EtherAura/Remora/compare/v2026.12.0...v2026.12.1
 [2026.12.0]: https://github.com/EtherAura/Remora/compare/v2026.11.11...v2026.12.0
 [2026.11.11]: https://github.com/EtherAura/Remora/compare/v2026.11.10...v2026.11.11
 [2026.11.10]: https://github.com/EtherAura/Remora/compare/v2026.11.9...v2026.11.10

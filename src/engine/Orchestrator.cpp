@@ -159,7 +159,7 @@ QHash<QString, QString> stepTitles(const QVector<Step> &steps) {
 // A guest that is already up is no step at all: smartRun starts it and then runs connectRun, which
 // asks again, and "guest running" twice in one step list read as two starts.
 static bool guestUp(Spawner &sp, const RunContext &ctx, LogSink &sink) {
-    if (GuestVm(sp).status().running && GuestVm(sp).ensureRunning(ctx.rc, {}).ok) return true;
+    if (GuestVm(sp).isReady()) return true;
     const QVector<Step> steps{{QStringLiteral("guest"), QStringLiteral("Start Remora's Linux guest"),
                                [&sp, &ctx](LogSink &s) {
                                    const LineSink log = [&s](const QString &stream,

@@ -1,5 +1,7 @@
 #include "core/Guest.h"
 
+#include <QStringView>
+
 #include "core/ManagedHost.h"
 
 namespace remora {
@@ -46,7 +48,10 @@ QStringList buildGuestQemuArgv(const GuestLaunch &g) {
     QString cmdline = g.cmdline;
     // Under nested WHPX on AMD, WINQ advertises XSAVEC with a zero-sized compacted state area.
     // Mask XSAVEC in Linux; WINQ's WHPX CPUID passthrough leaves -cpu feature masks ineffective.
-    if (winqWhpx) cmdline += QStringLiteral(" clearcpuid=xsavec");
+    if (g.accel == QLatin1String("whpx") && g.disableXsave)
+        cmdline += QStringLiteral(" clearcpuid=xsave");
+    else if (winqWhpx)
+        cmdline += QStringLiteral(" clearcpuid=xsavec");
     a << QStringLiteral("-append") << cmdline;
     a << QStringLiteral("-drive")
       << QStringLiteral("file=%1,if=virtio,format=qcow2").arg(qemuPath(g.systemDisk))
@@ -73,6 +78,16 @@ QStringList buildGuestQemuArgv(const GuestLaunch &g) {
       << QStringLiteral("-qmp")
       << QStringLiteral("tcp:127.0.0.1:%1,server=on,wait=off").arg(g.qmpPort);
     return a;
+}
+
+bool guestXsaveInitPanicked(const QString &console) {
+    const QLatin1String marker("Kernel panic - not syncing:");
+    const qsizetype panic = console.lastIndexOf(marker);
+    if (panic < 0) return false;
+    const QStringView beforePanic = QStringView(console).left(panic);
+    const QStringView trace = beforePanic.sliced(beforePanic.lastIndexOf(marker) + 1);
+    return trace.contains(QLatin1String("fpstate_reset+")) &&
+           trace.contains(QLatin1String("fpu__init_system_xstate+"));
 }
 
 }  // namespace remora

@@ -20,6 +20,7 @@
 #   cmdline              the kernel command line those three need
 #   manifest.txt         Alpine release, kernel, every installed package with its version, and
 #                        the SHA-256 of each file above
+#   helpers/             Baseline x86-64 static Linux helpers staged in the Windows package
 #
 # Built rootless: everything happens in a pinned Alpine container, and the ext4 image is made
 # with `mkfs.ext4 -d`, which fills a filesystem from a directory without mounting anything.
@@ -46,6 +47,6 @@ CACHE="${REMORA_GUEST_CACHE:-$HOME/.cache/remora-guest-build}"
 mkdir -p "$CACHE"
 docker run --rm -e OWNER="$(id -u):$(id -g)" -e VIDEO_PROTOTYPE="$VIDEO_PROTOTYPE" \
     -e KEEP_TREE="${REMORA_GUEST_KEEP_TREE:-0}" \
-    -v "$ROOT/guest:/guest:ro" -v "$OUT:/out" \
+    -v "$ROOT/guest:/guest:ro" -v "$ROOT/vendor/native:/native:ro" -v "$OUT:/out" \
     -v "$CACHE:/cache" "$IMAGE" sh /guest/assemble.sh
 echo "guest: $(cat "$OUT/manifest.txt" | sed -n 1p) -> $OUT"
