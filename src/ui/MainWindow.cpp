@@ -6660,6 +6660,7 @@ void MainWindow::probeRunStatuses() {
     auto *thread = QThread::create([this, deps, settingsPath] {
         struct RowState {
             PsState container = PsState::Absent;
+            bool managedGuest = false;
             bool guestStopped = false;
             QString dockerError;
         };
@@ -6675,7 +6676,9 @@ void MainWindow::probeRunStatuses() {
             const Backend backend = inferBackend(cfg);
             const ResolvedConfig rc = resolve(cfg, backend);
             const QString host = rc.sshHost.value_or(QString());
-            if (managedHost(host)) {
+            RowState st;
+            st.managedGuest = managedHost(host).has_value();
+            if (st.managedGuest) {
                 if (!guestRunning.has_value()) {
                     RealSpawner sp;
                     guestRunning = GuestVm(sp).status().running;
@@ -6683,7 +6686,6 @@ void MainWindow::probeRunStatuses() {
                     if (*guestRunning) GuestVm::registerFromState();
                 }
                 if (!*guestRunning) {
-                    RowState st;
                     st.guestStopped = true;
                     states.insert(d.name, st);
                     continue;
@@ -6694,7 +6696,6 @@ void MainWindow::probeRunStatuses() {
                 QStringLiteral("docker ps --filter name=^%1$ --format '{{.Names}} {{.State}}' 2>&1")
                     .arg(rc.containerName),
                 12000);
-            RowState st;
             if (ps.rc != 0) {
                 st.dockerError = ps.out.trimmed().section(QLatin1Char('\n'), 0, 0);
                 if (st.dockerError.isEmpty())
@@ -6720,7 +6721,8 @@ void MainWindow::probeRunStatuses() {
                                    QStringLiteral("Connect starts Remora's Linux guest. If it "
                                                   "fails to start, open the Log pane for details."));
                     else if (!st.dockerError.isEmpty())
-                        setRunPill(it, QStringLiteral("? docker unreachable"),
+                        setRunPill(it, st.managedGuest ? QStringLiteral("? guest unavailable")
+                                                      : QStringLiteral("? docker unreachable"),
                                    QStringLiteral("unknown"), st.dockerError);
                     else if (st.container == PsState::Paused)
                         setRunPill(it, QStringLiteral("◐ asleep"), QStringLiteral("asleep"),

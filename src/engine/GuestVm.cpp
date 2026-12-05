@@ -1,12 +1,14 @@
 #include "engine/GuestVm.h"
 
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -32,6 +34,7 @@ constexpr int kDefaultQmpPort = 47021;
 constexpr int kDefaultSshPort = 47022;
 constexpr int kDefaultAdbFirst = 47555;
 constexpr int kAdbCount = 20;
+constexpr int kGuestProbeTimeoutMs = 8000;
 const QString kUser = QStringLiteral("remora");
 
 bool videoPrototype() { return qEnvironmentVariableIntValue("REMORA_GUEST_VIDEO_PROTOTYPE") == 1; }
@@ -49,6 +52,7 @@ struct State {
     QString accel;
     QString imageSha;  // system.qcow2's, from the manifest the overlay was made against
     QString imageDir;
+    QString qemuLog;
 };
 
 QString path(const QString &name) { return GuestVm::stateDir() + QLatin1Char('/') + name; }
@@ -66,6 +70,7 @@ State readState() {
     s.accel = o.value(QStringLiteral("accel")).toString();
     s.imageSha = o.value(QStringLiteral("imageSha")).toString();
     s.imageDir = o.value(QStringLiteral("imageDir")).toString();
+    s.qemuLog = o.value(QStringLiteral("qemuLog")).toString();
     return s;
 }
 
@@ -79,9 +84,10 @@ bool writeState(const State &s) {
     o.insert(QStringLiteral("accel"), s.accel);
     o.insert(QStringLiteral("imageSha"), s.imageSha);
     o.insert(QStringLiteral("imageDir"), s.imageDir);
-    QFile f(path(QStringLiteral("state.json")));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    return f.write(QJsonDocument(o).toJson()) > 0;
+    o.insert(QStringLiteral("qemuLog"), s.qemuLog);
+    QSaveFile f(path(QStringLiteral("state.json")));
+    const QByteArray json = QJsonDocument(o).toJson();
+    return f.open(QIODevice::WriteOnly) && f.write(json) == json.size() && f.commit();
 }
 
 void registerEndpoint(const State &s) {
@@ -95,6 +101,11 @@ void registerEndpoint(const State &s) {
     h.adbCount = s.adbCount;
     h.accelerator = s.accel;
     registerManagedHost(h);
+}
+
+ProcResult probeGuestDocker(Spawner &sp, int timeoutMs) {
+    return sp.runTimed(Spawner::sshArgv(guestAlias(), QStringLiteral("docker info >/dev/null")),
+                       timeoutMs);
 }
 
 // One QMP exchange: greeting, capabilities, then `cmd` if requested. A reply establishes
@@ -143,13 +154,6 @@ QString manifestLine(const QString &dir, const QString &file) {
     for (const QString &l : lines)
         if (l.endsWith(QStringLiteral("  ") + file)) return l.section(QLatin1Char(' '), 0, 0);
     return {};
-}
-
-QString tail(const QString &file, int lines) {
-    QFile f(file);
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    QStringList l = QString::fromUtf8(f.readAll()).trimmed().split(QLatin1Char('\n'));
-    return l.mid(qMax(0, int(l.size()) - lines)).join(QLatin1Char('\n'));
 }
 
 void say(const LineSink &log, const QString &text) {
@@ -275,7 +279,18 @@ GuestVm::Status GuestVm::status() const {
     return st;
 }
 
+bool GuestVm::isReady() {
+    const State s = readState();
+    if (!qmp(s.qmpPort, nullptr, 1000)) return false;
+    registerEndpoint(s);
+    return probeGuestDocker(sp_, kGuestProbeTimeoutMs).rc == 0;
+}
+
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log) {
+    return ensureRunning(rc, log, false);
+}
+
+StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
 #ifdef Q_OS_WIN
     if (QStandardPaths::findExecutable(QStringLiteral("ssh")).isEmpty()) {
         return StepResult::fail(QStringLiteral(
@@ -284,18 +299,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
     }
 #endif
     State s = readState();
-    Detached qemuProcess{s.pid};
-    // Unlogged: while the guest boots, every probe fails with ssh's own "connection refused" or
-    // "timed out during banner exchange", which says nothing a user can act on.
-    const auto ready = [&] {
-        return sp_.run(Spawner::sshArgv(guestAlias(), QStringLiteral(
-                                            "docker info >/dev/null 2>&1 && echo ok")))
-                   .out.trimmed() == QLatin1String("ok");
-    };
+    Detached qemuProcess{s.pid, s.qemuLog};
     if (qmp(s.qmpPort, nullptr, 1000)) {
         registerEndpoint(s);
-        if (ready()) return StepResult::good(QStringLiteral("guest running (%1)").arg(s.accel));
-        // Up but not answering yet: a start another process began moments ago. Wait below.
     } else {
         const QString img = imageDir();
         if (videoPrototype() &&
@@ -412,6 +418,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
         g.qemu = qemuProgram();
         g.firmwareDir = firmwareDir();
         g.accel = accel;
+        g.disableXsave = disableXsave;
         QMap<QString, QString> qemuEnv;
         if (videoPrototype()) {
 #ifdef Q_OS_WIN
@@ -449,14 +456,16 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
             return StepResult::fail(QStringLiteral("could not start %1").arg(g.qemu));
         s.pid = qemuProcess.pid;
         s.accel = accel;
-        writeState(s);
+        s.qemuLog = qemuProcess.log;
+        if (!writeState(s))
+            say(log, QStringLiteral("could not save the Linux guest state in %1").arg(stateDir()));
         registerEndpoint(s);
 
         // A missing accelerator fails within a second or two, before the guest exists at all;
         // catch it by name so the user reads what to turn on rather than QEMU's own words.
         sp_.waitMs(3000);
         if (!sp_.detachedAlive(qemuProcess)) {
-            const QString why = tail(qemuProcess.log, 6);
+            const QString why = sp_.readTail(qemuProcess.log, 6).trimmed();
             if (why.contains(QLatin1String("No accelerator found")) ||
                 why.contains(QLatin1String("failed to initialize whpx")))
                 return StepResult::fail(kWhpxMissing, why);
@@ -471,26 +480,54 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
 #endif
     }
 
+    say(log, QStringLiteral("checking SSH and Docker in Remora's Linux guest"));
+    ProcResult probe;
     const auto bootLogs = [&] {
         QStringList logs;
-        if (!qemuProcess.log.isEmpty()) logs.append(tail(qemuProcess.log, 8));
-        logs.append(tail(path(QStringLiteral("console.log")), 12));
-        logs.removeAll(QString());
+        if (probe.rc == 124)
+            logs.append(QStringLiteral("The SSH and Docker readiness check timed out."));
+        if (!probe.stderrTail.isEmpty())
+            logs.append(QStringLiteral("SSH/Docker: %1").arg(probe.stderrTail));
+        else if (probe.rc != 124)
+            logs.append(QStringLiteral("The SSH and Docker readiness check returned exit code %1.")
+                            .arg(probe.rc));
+        if (!qemuProcess.log.isEmpty()) {
+            const QString qemuLog = sp_.readTail(qemuProcess.log, 8).trimmed();
+            if (!qemuLog.isEmpty()) logs.append(QStringLiteral("QEMU:\n%1").arg(qemuLog));
+        }
+        const QString console = sp_.readTail(path(QStringLiteral("console.log")), 12).trimmed();
+        if (!console.isEmpty()) logs.append(QStringLiteral("Linux console:\n%1").arg(console));
         return logs.join(QLatin1Char('\n'));
     };
     // Boot to ssh is ~10 s on a hypervisor; TCG is an order of magnitude slower.
     const int budgetMs = (s.accel == QLatin1String("tcg") ? 900 : 180) * 1000;
-    for (int waited = 0; waited < budgetMs; waited += 2000) {
-        if (ready())
+    QDeadlineTimer deadline(budgetMs, Qt::PreciseTimer);
+    while (!deadline.hasExpired()) {
+        const int timeoutMs = qBound(1, int(deadline.remainingTime()), kGuestProbeTimeoutMs);
+        probe = probeGuestDocker(sp_, timeoutMs);
+        if (probe.rc == 0)
             return StepResult::good(QStringLiteral("guest running (%1)").arg(s.accel));
+        if (s.accel == QLatin1String("whpx") &&
+            guestXsaveInitPanicked(sp_.readTail(path(QStringLiteral("console.log")), 120))) {
+            if (disableXsave)
+                return StepResult::fail(QStringLiteral("the Linux guest still panicked during CPU "
+                                                       "initialization with XSAVE disabled"),
+                                        bootLogs());
+            say(log, QStringLiteral("The Linux guest panicked during XSAVE initialization. "
+                                    "Retrying WHPX with XSAVE disabled."));
+            // This panic occurs before the guest mounts its disks or starts the ACPI service.
+            const StepResult stopped = stop({}, 1000);
+            if (!stopped.ok) return stopped;
+            return ensureRunning(rc, log, true);
+        }
         // A live QEMU can take longer to open or answer its monitor during startup.
         if (!sp_.detachedAlive(qemuProcess) && !qmp(s.qmpPort, nullptr, 1000))
             return StepResult::fail(QStringLiteral("the guest stopped while booting"),
                                     bootLogs());
-        sp_.waitMs(2000);
+        sp_.waitMs(qMin(2000, int(deadline.remainingTime())));
     }
-    return StepResult::fail(QStringLiteral("the guest did not answer over ssh within %1 s")
-                                .arg(budgetMs / 1000),
+    return StepResult::fail(QStringLiteral("SSH and Docker did not become ready in the Linux guest "
+                                           "within %1 s").arg(budgetMs / 1000),
                             bootLogs());
 }
 

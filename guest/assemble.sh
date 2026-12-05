@@ -28,7 +28,7 @@ PKGS="alpine-base kmod e2fsprogs \
       bash coreutils procps-ng iproute2 findutils grep sed gawk util-linux tar gzip xz \
       python3 openssl sqlite curl ca-certificates"
 
-apk add --no-cache e2fsprogs e2fsprogs-extra qemu-img curl >/dev/null
+apk add --no-cache e2fsprogs e2fsprogs-extra qemu-img curl build-base linux-headers >/dev/null
 
 VARIANT=
 if [ "${VIDEO_PROTOTYPE:-0}" = 1 ]; then
@@ -47,8 +47,8 @@ fi
 KKEY="$KERNEL-$(sha256sum /guest/kernel/config | cut -c1-16)$VARIANT"
 KOUT="/cache/kernel-$KKEY"
 if [ ! -f "$KOUT/vmlinuz" ]; then
-    apk add --no-cache build-base bc bison flex perl openssl openssl-dev elfutils-dev \
-        linux-headers diffutils findutils xz ncurses-dev gmp-dev mpc1-dev mpfr-dev gawk >/dev/null
+    apk add --no-cache bc bison flex perl openssl openssl-dev elfutils-dev \
+        diffutils findutils xz ncurses-dev gmp-dev mpc1-dev mpfr-dev gawk >/dev/null
     TAR="/cache/linux-$KERNEL.tar.xz"
     if ! echo "$KERNEL_SHA256  $TAR" | sha256sum -c -s 2>/dev/null; then
         curl -fL -o "$TAR" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KERNEL.tar.xz"
@@ -179,6 +179,15 @@ echo "root=/dev/vda rootfstype=ext4 rw console=ttyS0 quiet panic=10 psi=1" \
         (cd "$R" && sha256sum usr/lib/dri/virtio_gpu_drv_video.so)
     fi
 } >/out/manifest.txt
+# The WHPX recovery boot can disable AVX. Use Alpine's static libc and baseline x86-64 so
+# these helpers can run even if the host system's static libc was built for a newer CPU.
+mkdir -p /out/helpers
+for helper in fwd uinput-kbd; do
+    cc -march=x86-64 -static -O2 "/native/$helper.c" -o "/out/helpers/$helper.new"
+    mv -f "/out/helpers/$helper.new" "/out/helpers/$helper"
+done
+
 # The container runs as root; the files belong to whoever ran guest/build.sh.
-chmod 644 /out/*
-chown "${OWNER:-0:0}" /out/*
+chmod 644 /out/vmlinuz /out/system.qcow2 /out/cmdline /out/manifest.txt
+chown "${OWNER:-0:0}" /out/vmlinuz /out/system.qcow2 /out/cmdline /out/manifest.txt \
+    /out/helpers /out/helpers/fwd /out/helpers/uinput-kbd

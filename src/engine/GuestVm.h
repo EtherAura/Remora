@@ -44,6 +44,9 @@ public:
     };
     Status status() const;
 
+    // Quick check for a guest that already answers both QMP and Docker, without starting it.
+    bool isReady();
+
     // Provision if needed, start if stopped, and wait until ssh and docker answer. Idempotent:
     // a running guest costs one control-port probe and one ssh round trip.
     StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log);
@@ -59,6 +62,7 @@ public:
     StepResult resetSystem(const LineSink &log);
 
 private:
+    StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave);
     Spawner &sp_;
 };
 

@@ -27,7 +27,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # bsdtar: the host Qt's archive has symlink chains 7-Zip refuses (see tools/windows-sdk.sh).
-      # build-essential's static libc builds the two Linux helpers the package carries.
       - name: Install dependencies
         run: |
           sudo apt-get update

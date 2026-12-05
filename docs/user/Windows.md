@@ -68,7 +68,11 @@ console window. `remora.exe` is the same program for a terminal: every command o
 
 Leave the runner's **Host** field blank to use this PC. In **Runners**, click **Connect** (▶) to
 start the guest and launch Android once the profile's image is available. If Connect fails, the
-error dialog and the **Log** pane show where it stopped.
+error dialog and the **Log** pane show where it stopped. Remora shows **guest unavailable** when
+the VM responds and the Docker check over SSH fails. `remora.exe guest start` also reports the
+latest SSH or Docker error and the available QEMU and Linux console output on failure.
+If Linux panics during early XSAVE initialization, Remora retries WHPX once with XSAVE disabled.
+AVX is unavailable in that guest boot.
 
 For a fresh install, start the guest and fetch the ready-made Android 17 image. Run these from
 the Remora install directory in PowerShell:
