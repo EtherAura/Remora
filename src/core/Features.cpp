@@ -1,4 +1,5 @@
 #include "core/Features.h"
+#include "core/PublicImage.h"
 
 #include <QHash>
 
@@ -436,7 +437,7 @@ const QVector<ImageTag> &imageTags() {
         // official download imports, so a fresh install resolves to it without any source build.
         // One name whatever the media/hw features: the profile, not the feature ladder, is what a
         // downloader chooses, and the signed catalog pins exactly what this build carries.
-        v.append({"remora24:x86_64-public", 17, "x86_64",
+        v.append({kPublicImageTag, kPublicImageAndroidVersion, "x86_64",
                   {"public_release", "lineage_frameworks", "container_compat_patches",
                    "mirror_agent", "mesa_source", "hw_video_decode", "sensors", "camera_v4l2",
                    "usb_audio", "system_updater"},

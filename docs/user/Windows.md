@@ -74,17 +74,21 @@ latest SSH or Docker error and the available QEMU and Linux console output on fa
 If Linux panics during early XSAVE initialization, Remora retries WHPX once with XSAVE disabled.
 AVX is unavailable in that guest boot.
 
-For a fresh install, start the guest and fetch the ready-made Android 17 image. Run these from
-the Remora install directory in PowerShell:
+On a fresh install, open **Runners** and click **Connect** for the default profile. Remora starts
+the guest, downloads and verifies the official Android 17 image, and launches Android. The first
+connection can take several minutes. Later connections reuse the guest's installed image.
+
+If you prefer to download the image in advance, run these from the Remora install directory in
+PowerShell:
 
 ```powershell
 .\remora.exe guest start
 .\remora.exe images fetch --tag remora24:x86_64-public
 ```
 
-Create an Android 17 profile and select `remora24:x86_64-public` in the runner's **Image** field,
-then click **Connect**. The default image selection may resolve to a different tag. To use Android
-16 or a different Android 17 image, load the image that profile needs into the guest first.
+New Windows profiles default to Android 17 and `remora24:x86_64-public`. Saved profiles keep their
+Android version and image choice. For Android 16 or another image, load the image that profile
+needs into the guest before connecting.
 
 ```sh
 remora guest status           # running or stopped, its image, where its files are

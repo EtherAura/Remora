@@ -7,6 +7,15 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.2] - 2026-12-05
+
+### Fixed
+
+- Fresh Windows installs start with an Android 17 runner. Connect downloads and verifies the
+  official image when needed, then continues into Android.
+- The Windows guest includes legacy SCP support for image setup and runner deployment
+  ([#7](https://github.com/EtherAura/Remora/issues/7)).
+
 ## [2026.12.1] - 2026-12-05
 
 ### Fixed
@@ -908,7 +917,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.1...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.2...HEAD
+[2026.12.2]: https://github.com/EtherAura/Remora/compare/v2026.12.1...v2026.12.2
 [2026.12.1]: https://github.com/EtherAura/Remora/compare/v2026.12.0...v2026.12.1
 [2026.12.0]: https://github.com/EtherAura/Remora/compare/v2026.11.11...v2026.12.0
 [2026.11.11]: https://github.com/EtherAura/Remora/compare/v2026.11.10...v2026.11.11

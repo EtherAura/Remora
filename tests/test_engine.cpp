@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QJsonDocument>
@@ -67,6 +68,9 @@ static QList<Backend> deployTargets() {
 class FakeSpawner : public Spawner {
 public:
     bool inDocker = true, ashmem = true, imagePresent = true;
+    QString remoteImageError = QStringLiteral("No such image");
+    bool officialFetchFails = false;
+    int officialFetches = 0;
     bool guestImageStale = false;  // ssh-side tag points at different content than the local tag
     bool startOk = false, runOk = true, netfixOk = true, sshOk = true, dockerOk = true;
     bool scpOk = true;  // remote host-prereqs staging (bd remora-4ei.88): a failed push must stop
@@ -670,9 +674,17 @@ private:
         if (remote.contains("docker info")) return dockerOk ? R(0, "ok\n") : R(0, "");
         if (remote.contains("HostConfig.PortBindings")) return R(0, inspectFacts(guestPs));
         if (remote.contains("docker ps")) return R(0, guestPs);
+        if (remote.contains("mktemp -d /tmp/remora-images."))
+            return R(0, "/tmp/remora-images.Abc123Def4\n");
+        if (remote.contains("/catalog.py") && remote.contains("'fetch'")) {
+            ++officialFetches;
+            if (officialFetchFails) return R(1, {}, "Image verification/import failed: network error");
+            imagePresent = true;
+            return R(0);
+        }
         if (remote.contains("docker image inspect"))
             return imagePresent ? R(0, guestImageStale ? "sha256:stale " : "present")
-                                : R(1, {}, "No such image");
+                                : R(1, {}, remoteImageError);
         if (remote.contains("docker unpause")) {
             containerPaused = false;
             return R(0);
@@ -2307,6 +2319,66 @@ private slots:
         RecordingSink sink;
         QVERIFY(!runChain(makeDeployer(Backend::Bare, sp, 24, 0)->steps(ctx), sink));
         QCOMPARE(sink.of("ensure-image"), StepState::Failed);
+    }
+
+    void windowsGuestOfficialFirstConnect_data() {
+        QTest::addColumn<QString>("host");
+        QTest::addColumn<QString>("tag");
+        QTest::addColumn<bool>("installed");
+        QTest::addColumn<QString>("error");
+        QTest::addColumn<bool>("fetchFails");
+        QTest::addColumn<int>("fetches");
+        QTest::addColumn<bool>("boots");
+        const QString missing = QStringLiteral("No such image");
+        QTest::newRow("first connect") << guestAlias() << kPublicImageTag << false << missing
+                                        << false << 1 << true;
+        QTest::newRow("cached image") << guestAlias() << kPublicImageTag << true << missing
+                                       << false << 0 << true;
+        QTest::newRow("download failure") << guestAlias() << kPublicImageTag << false << missing
+                                           << true << 1 << false;
+        QTest::newRow("docker error") << guestAlias() << kPublicImageTag << false
+                                       << QStringLiteral("Docker access denied") << false << 0 << false;
+        QTest::newRow("custom image") << guestAlias() << QStringLiteral("private:android16")
+                                       << false << missing << false << 0 << false;
+        QTest::newRow("external SSH host") << QStringLiteral("user@host.invalid") << kPublicImageTag
+                                            << false << missing << false << 0 << false;
+    }
+
+    void windowsGuestOfficialFirstConnect() {
+        QFETCH(QString, host);
+        QFETCH(QString, tag);
+        QFETCH(bool, installed);
+        QFETCH(QString, error);
+        QFETCH(bool, fetchFails);
+        QFETCH(int, fetches);
+        QFETCH(bool, boots);
+        const auto previous = managedHost(guestAlias());
+        const auto restore = qScopeGuard([&] {
+            if (previous) registerManagedHost(*previous);
+            else forgetManagedHost(guestAlias());
+        });
+        ManagedHost guest;
+        guest.alias = guestAlias();
+        guest.user = QStringLiteral("remora");
+        guest.sshPort = 47022;
+        guest.adbLocalFirst = 47555;
+        guest.adbCount = 20;
+        registerManagedHost(guest);
+        const ScopedLocalDockerIsGuest localGuest(true);
+        RemoraConfig cfg = newProfileConfig(kPublicImageAndroidVersion);
+        cfg.backend.sshHost = host == guestAlias() ? QString() : host;
+        cfg.image.imageTag = tag;
+        FakeSpawner sp;
+        sp.imagePresent = installed;
+        sp.remoteImageError = error;
+        sp.officialFetchFails = fetchFails;
+        RecordingSink sink;
+        const RunContext ctx = makeContext(cfg, Backend::Remote);
+        QCOMPARE(runChain(makeDeployer(Backend::Remote, sp, 24, 0)->steps(ctx), sink), boots);
+        QCOMPARE(sp.officialFetches, fetches);
+        QCOMPARE(sink.of("ensure-image"), boots ? StepState::Ok : StepState::Failed);
+        QCOMPARE(sink.of("provision"), boots ? StepState::Ok : StepState::Skipped);
+        if (fetches) QVERIFY(hasCall(sp, "--if-missing"));
     }
 
     // remote deliberately has NO baked ssh host (bd remora-4ei.12/.13): it used to resolve to one

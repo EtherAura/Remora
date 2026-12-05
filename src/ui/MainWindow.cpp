@@ -616,6 +616,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     path_ = defaultRemorarcPath();
     instance_ = activeInstance(path_);
     cfg_ = loadInstance(path_, instance_);
+    // Save the first profile before Runners seeds its rows from the saved profiles.
+    if (localDockerIsGuest() && !QFileInfo::exists(path_)) saveInstance(path_, instance_, cfg_);
     features_ = QSet<QString>(cfg_.image.features.begin(), cfg_.image.features.end());
     if (features_.isEmpty()) features_ = defaultBuildSet(cfg_.image.androidVersion.value_or(16));
     sources_ = loadImageSources(path_);
@@ -7193,7 +7195,8 @@ void MainWindow::onNewProfile() {
         const QString label = v == 8 ? QStringLiteral("8.1") : QString::number(v);
         verCombo->addItem(QStringLiteral("Android %1").arg(label), v);
     }
-    verCombo->setCurrentIndex(qMax(0, verCombo->findData(16)));
+    const int suggestedVersion = localDockerIsGuest() ? kPublicImageAndroidVersion : 16;
+    verCombo->setCurrentIndex(qMax(0, verCombo->findData(suggestedVersion)));
     auto *nameEdit = new QLineEdit(&dlg);
     form->addRow(QStringLiteral("OS"), osCombo);
     form->addRow(QStringLiteral("Android version"), verCombo);
@@ -7234,8 +7237,7 @@ void MainWindow::onNewProfile() {
     applyToConfig();
     saveInstance(path_, instance_, cfg_);
     noteRemorarcWritten();
-    RemoraConfig fresh;
-    fresh.image.androidVersion = verCombo->currentData().toInt();
+    RemoraConfig fresh = newProfileConfig(verCombo->currentData().toInt());
     // sourceKind stays unset — 'Android' spans lineage- and aosp-based ROMs; Source build
     // picks the rebuild flavor if/when the user goes down the source-build path.
     // Container identity is per-profile, pinned at creation (the resolver can't know the profile

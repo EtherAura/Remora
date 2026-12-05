@@ -340,7 +340,7 @@ def archive_identity(path, image):
     return ids
 
 
-def fetch(base, image, catalog_state, cache, progress=None):
+def fetch(base, image, catalog_state, cache, progress=None, if_missing=False):
     check_local_docker()
     require(re.fullmatch(r'remora24:x86_64-public-[A-Za-z0-9_.-]+', image['version_tag']), 'Invalid immutable version tag')
     old_version = image_id(image['version_tag'])
@@ -349,6 +349,8 @@ def fetch(base, image, catalog_state, cache, progress=None):
     ids = archive_identity(archive,image)
     require(old_version in {None} | ids, 'Immutable version tag already names different bytes')
     previous = image_id(image['tag'])
+    if if_missing and previous:
+        return {'tag': image['tag'], 'image': previous, 'already_present': True}
     # All verification precedes docker load. The archive only carries the immutable version tag.
     if progress: progress('import')
     print('Importing authenticated image…', flush=True)
@@ -779,12 +781,14 @@ def main(argv=None):
     p.add_argument('--key',default=str(Path(__file__).with_name('image-signing-key.pem')))
     p.add_argument('--progress',action='store_true',help='fetch: print REMORA_FETCH_PROGRESS= lines')
     p.add_argument('--progress-dir',help='fetch: also write the progress to DIR/progress.json, for the device')
+    p.add_argument('--if-missing', action='store_true', help='fetch: keep an image already installed')
     a = p.parse_args(argv)
     # Before the catalog is fetched: with no tag, check and fetch otherwise failed on the lookup
     # and blamed the catalog for lacking a tag nobody asked for.
     require(a.action == 'list' or a.tag, a.action.capitalize() + ' needs --tag')
     require(not a.progress or a.action == 'fetch', '--progress is only for fetch')
     require(not a.progress_dir or a.action == 'fetch', '--progress-dir is only for fetch')
+    require(not a.if_missing or a.action == 'fetch', '--if-missing is only for fetch')
     cache = Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'remora'/'images'
     if a.action == 'cleanup-plan':
         result = release_cleanup_plan(a.tag, cache)
@@ -798,6 +802,13 @@ def main(argv=None):
     cache.chmod(0o700)
     with open(cache/'import.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        if a.if_missing:
+            check_local_docker()
+            present = image_id(a.tag)
+            if present:
+                result = {'tag': a.tag, 'image': present, 'already_present': True}
+                print('REMORA_IMAGES_RESULT='+json.dumps(result,separators=(',',':')),flush=True)
+                return 0
         if a.action == 'rollback':
             result = rollback(a.tag,cache)
         else:
@@ -818,7 +829,8 @@ def main(argv=None):
                         for sink in sinks: sink(phase, *counts)
                     done = False
                     try:
-                        result = fetch(base,selected[0],state,cache,progress if sinks else None)
+                        result = fetch(base, selected[0], state, cache, progress if sinks else None,
+                                       if_missing=a.if_missing)
                         done = True
                     finally:
                         for sink in sinks:
