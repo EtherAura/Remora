@@ -1,3 +1,5 @@
+#include "core/ManagedHost.h"
+#include "core/PublicImage.h"
 #include "core/Resolver.h"  // profileSlug — the container name derives from the profile's own name
 #include "core/SourcePatches.h"
 #include "store/Store.h"
@@ -60,9 +62,28 @@ void setActiveInstance(const QString &path, const QString &name) {
     s.sync();
 }
 
+RemoraConfig newProfileConfig(int androidVersion) {
+    RemoraConfig cfg;
+    cfg.image.androidVersion = androidVersion;
+    if (localDockerIsGuest() && androidVersion == kPublicImageAndroidVersion)
+        cfg.image.imageTag = kPublicImageTag;
+    return cfg;
+}
+
 RemoraConfig loadInstance(const QString &path, const QString &name) {
     QSettings s(path, QSettings::IniFormat);
     RemoraConfig c;
+    // The first Windows launch needs a deployable image. Saved configurations can have Android
+    // data even when their image and Android version are implicit, so only seed a fresh store.
+    if (localDockerIsGuest() && name == QLatin1String("default") && !QFileInfo::exists(path)) {
+        c = newProfileConfig(kPublicImageAndroidVersion);
+        // A reinstall can keep the guest disk after losing remorarc. Keep the starter separate
+        // from the old Android 16 default container and its ~/remora-data directory.
+        const auto identity = allocateInstanceIdentity(QStringLiteral("default-android-17"),
+                                                        QStringLiteral("~"), {});
+        c.backend.containerName = identity.containerName;
+        c.backend.dataDir = identity.dataDir;
+    }
     const auto readGroup = [&](const QString &group) {
         s.beginGroup(group);
         const auto has = [&](const char *k) { return s.contains(k); };

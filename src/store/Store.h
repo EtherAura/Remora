@@ -15,6 +15,7 @@ QStringList listInstances(const QString &path);
 QString activeInstance(const QString &path, const QString &fallback = QStringLiteral("default"));
 void setActiveInstance(const QString &path, const QString &name);
 RemoraConfig loadInstance(const QString &path, const QString &name);
+RemoraConfig newProfileConfig(int androidVersion);
 void saveInstance(const QString &path, const QString &name, const RemoraConfig &cfg);
 void deleteInstance(const QString &path, const QString &name);
 

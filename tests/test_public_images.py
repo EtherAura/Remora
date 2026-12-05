@@ -206,6 +206,16 @@ class Check(unittest.TestCase):
                         catalog.VerificationError, '^' + action.capitalize() + ' needs --tag$'):
                     catalog.main([action])
 
+    def test_fetch_if_missing_reuses_an_installed_image_without_network(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict('os.environ', {'XDG_CACHE_HOME': d}), \
+                patch.object(catalog, 'check_local_docker'), \
+                patch.object(catalog, 'image_id', return_value=self.LOCAL), \
+                patch.object(catalog, 'get', side_effect=AssertionError('the catalog was fetched')), \
+                patch.object(catalog.sys, 'stdout', io.StringIO()) as out:
+            self.assertEqual(catalog.main(['fetch', '--tag', TAG, '--if-missing']), 0)
+            result = json.loads(out.getvalue().split('=', 1)[1])
+            self.assertEqual(result, {'tag': TAG, 'image': self.LOCAL, 'already_present': True})
+
 
 class Archive(unittest.TestCase):
     def setUp(self):

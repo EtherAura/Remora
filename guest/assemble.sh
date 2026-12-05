@@ -12,9 +12,9 @@ KERNEL_SHA256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
 
 # What the guest is for, package by package (the kernel is not one: it is built below):
 #   docker, docker-openrc
-#   openssh-server, openssh-sftp-server
-#                        the remote backend's transport. sftp-server because Windows' scp speaks
-#                        SFTP by default.
+#   openssh-server, openssh-sftp-server, openssh-client-common
+#                        the remote backend's transport. Current Windows scp uses SFTP; older
+#                        clients invoke /usr/bin/scp in the guest for the legacy protocol.
 #   bash coreutils procps-ng iproute2 findutils grep sed gawk util-linux tar gzip xz
 #                        the GNU userland Remora's remote snippets are written against (`ps -C`,
 #                        `stat -c`, `date -d`, `xargs -r`…), which busybox only partly provides
@@ -24,7 +24,7 @@ KERNEL_SHA256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
 #   curl ca-certificates image and payload downloads made on the host
 #   e2fsprogs            formats the data disk on first boot
 PKGS="alpine-base kmod e2fsprogs \
-      docker docker-openrc openssh-server openssh-sftp-server \
+      docker docker-openrc openssh-server openssh-sftp-server openssh-client-common \
       bash coreutils procps-ng iproute2 findutils grep sed gawk util-linux tar gzip xz \
       python3 openssl sqlite curl ca-certificates"
 
@@ -95,6 +95,7 @@ apk add --root "$R" --initdb --no-cache $PKGS >/dev/null 2>"/tmp/apk.err" || {
     cat /tmp/apk.err >&2
     exit 1
 }
+[ -x "$R/usr/bin/scp" ] || { echo "assemble: legacy SCP requires /usr/bin/scp in the guest" >&2; exit 1; }
 
 # -r, not -a: the files here belong to whoever checked out the repo, often uid 1000, which is
 # the guest's remora account. In the guest they must be root's.

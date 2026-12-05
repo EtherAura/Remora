@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "TestPlatform.h"
+#include "core/PublicImage.h"
 #include "store/Store.h"
 
 using namespace remora;
@@ -73,6 +74,43 @@ class TestStore : public QObject {
     }
 
 private slots:
+    void firstWindowsProfileUsesThePublicImage() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            const ScopedLocalDockerIsGuest guest(false);
+            QVERIFY(!loadInstance(path, QStringLiteral("default")).image.imageTag);
+            QVERIFY(!newProfileConfig(kPublicImageAndroidVersion).image.imageTag);
+        }
+        const ScopedLocalDockerIsGuest guest(true);
+        const RemoraConfig fresh = loadInstance(path, QStringLiteral("default"));
+        QCOMPARE(fresh.image.androidVersion, std::optional<int>(kPublicImageAndroidVersion));
+        QCOMPARE(fresh.image.imageTag, std::optional<QString>(kPublicImageTag));
+        QCOMPARE(fresh.backend.containerName, std::optional<QString>("remora-default-android-17"));
+        QCOMPARE(fresh.backend.dataDir, std::optional<QString>("~/.remora-default-android-17"));
+        QVERIFY(!QFileInfo::exists(path));  // a CLI config read does not write settings
+        QCOMPARE(newProfileConfig(kPublicImageAndroidVersion).image.imageTag, fresh.image.imageTag);
+        QVERIFY(!newProfileConfig(16).image.imageTag);
+
+        RemoraConfig saved = newProfileConfig(16);
+        saved.image.imageTag = QStringLiteral("private:android16");
+        saved.backend.dataDir = QStringLiteral("~/existing-data");
+        saveInstance(path, QStringLiteral("default"), saved);
+        const RemoraConfig loaded = loadInstance(path, QStringLiteral("default"));
+        QCOMPARE(loaded.image.androidVersion, saved.image.androidVersion);
+        QCOMPARE(loaded.image.imageTag, saved.image.imageTag);
+        QCOMPARE(loaded.backend.dataDir, saved.backend.dataDir);
+
+        saved.image.imageTag.reset();
+        saved.image.androidVersion.reset();
+        saveInstance(path, QStringLiteral("default"), saved);
+        const RemoraConfig implicit = loadInstance(path, QStringLiteral("default"));
+        QVERIFY(!implicit.image.imageTag);
+        QVERIFY(!implicit.image.androidVersion);
+        QCOMPARE(implicit.backend.dataDir, saved.backend.dataDir);
+    }
+
     // Every case below writes to a QTemporaryDir, but the store's default path is the user's real
     // remorarc. The suite refuses to run at all unless the default path really resolves inside an
     // isolated root (isolatedRoot), so a later case that reaches the default path can only ever

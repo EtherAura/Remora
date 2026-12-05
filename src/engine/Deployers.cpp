@@ -13,9 +13,12 @@
 #include "core/Resolver.h"  // hostEncodeFrameSocketDirFor: the bind source and the encoder
                             // must be named by one rule, or we create a dir nothing binds in.
 #include "core/Gating.h"
+#include "core/ManagedHost.h"
 #include "core/Parsers.h"
 #include "core/Prereqs.h"  // archVariantRefusal: the deploy refusal and the flag table are one
                            // definition, so what preflight says and what `check` says cannot drift.
+#include "engine/PublicImages.h"
+#include "engine/SourceBuild.h"  // shellQuote
 
 namespace remora {
 
@@ -848,13 +851,42 @@ static StepResult ensureImageOn(Spawner &sp, const QString &host, const QString 
                                 const QString &tag, LogSink &sink) {
     auto log = mkLog(sink, "ensure-image");
     if (auto bad = placeholderTagFailure(tag)) return *bad;
-    const auto target = sp.run(
-        Spawner::sshArgv(host, QStringLiteral("docker image inspect --format '%1' '%2'")
-                                   .arg(kLayersFmt, tag)),
-        {}, log);
+    const auto inspect = [&] {
+        return sp.run(
+            Spawner::sshArgv(host, QStringLiteral("docker image inspect --format '%1' %2")
+                                       .arg(kLayersFmt, shellQuote(tag))),
+            {}, log);
+    };
+    auto target = inspect();
+    const bool guest = host.section(QLatin1Char('@'), -1) == guestAlias() && managedHost(host);
+    if (guest && target.rc != 0) {
+        if (!target.stderrTail.contains(QLatin1String("No such image")) &&
+            !target.stderrTail.contains(QLatin1String("No such object")))
+            return StepResult::fail(QStringLiteral("could not inspect %1 in Remora's Linux guest")
+                                        .arg(tag), target.stderrTail);
+        if (tag != kPublicImageTag)
+            return StepResult::fail(
+                QStringLiteral("Image %1 is missing from Remora's Linux guest. Load that image into "
+                               "the guest, or create a new Android %2 profile to use the official image.")
+                    .arg(tag).arg(kPublicImageAndroidVersion), target.stderrTail);
+        log(QStringLiteral("stdout"),
+            QStringLiteral("Downloading the signed Android %1 image for first use. This may take "
+                           "several minutes.").arg(kPublicImageAndroidVersion));
+        const auto fetched = runPublicImages(sp, {"fetch", "--tag", tag, "--if-missing"}, host, log);
+        if (fetched.rc != 0)
+            return StepResult::fail(
+                QStringLiteral("Could not download or import the official Android image. Check the "
+                               "log and retry Connect."), fetched.stderrTail);
+        target = inspect();
+        if (target.rc != 0)
+            return StepResult::fail(QStringLiteral("Official Android image unavailable in Remora's "
+                                                   "Linux guest after import"), target.stderrTail);
+    }
     if (target.rc != 0)
         return StepResult::fail(QStringLiteral("image not found on %1: %2").arg(where, tag),
                                 target.stderrTail);
+    if (guest && tag == kPublicImageTag)
+        return StepResult::good(QStringLiteral("Official Android image ready in Remora's Linux guest"));
     // A remora-local: image (a Play overlay) is built on the host that runs it and never pushed,
     // so a same-named one here is a sibling built from the same inputs, not a stale copy of it.
     if (tag.startsWith(QLatin1String("remora-local:")))
@@ -1355,10 +1387,14 @@ public:
     RemoteDeployer(Spawner &sp, int attempts, int intervalMs, int timeoutMs)
         : sp_(sp), bootAttempts_(attempts), bootIntervalMs_(intervalMs), bootTimeoutMs_(timeoutMs) {}
     QVector<Step> steps(const RunContext &ctx) override {
+        const QString imageTitle = ctx.guest == guestAlias() && ctx.rc.imageTag == kPublicImageTag
+                                       ? QStringLiteral("Prepare Android %1 image (downloads on first use)")
+                                             .arg(kPublicImageAndroidVersion)
+                                       : QStringLiteral("Ensure image present (remote)");
         return {
             {"preflight", "Preflight (remote ssh + docker)",
              [this, ctx](LogSink &s) { return preflight(ctx, s); }},
-            {"ensure-image", "Ensure image present (remote)",
+            {"ensure-image", imageTitle,
              [this, ctx](LogSink &s) { return ensureImage(ctx, s); }},
             {"host-prereqs", "Push helpers to remote",
              [this, ctx](LogSink &s) { return hostPrereqs(ctx, s); }},
