@@ -103,6 +103,38 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # The installer above, installed and used on a clean Windows machine by the same harness every
+  # push runs (tools/windows-installer-smoke.ps1, bd remora-26w7.2). Its receipt names the digest it
+  # tested, and the release job below publishes nothing unless that digest is the one it publishes.
+  windows-smoke:
+    name: Windows installer smoke (TCG)
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-installer
+          path: installer
+
+      - name: Smoke-test the installer being published
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem installer -Filter '*-windows-x64-setup.exe' | Select-Object -First 1
+          tools/windows-installer-smoke.ps1 -Installer $installer.FullName -Out smoke-results -Accel tcg -NegativeControls
+
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-smoke
+          path: smoke-results
+          retention-days: 30
+          if-no-files-found: error
+
   freebsd:
     name: FreeBSD 15 amd64 package
     runs-on: ubuntu-24.04
@@ -237,7 +269,7 @@ jobs:
 
   release:
     name: Publish Linux, Windows, FreeBSD and phone release assets
-    needs: [windows, freebsd, phone]
+    needs: [windows, windows-smoke, freebsd, phone]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # contents: write creates the release and uploads its assets. id-token: write mints the
@@ -504,6 +536,22 @@ jobs:
           INSTALLER: ${{ steps.version.outputs.installer }}
         run: sha256sum -c "$INSTALLER.sha256"
 
+      # Publication gate (bd remora-26w7.4): a passing smoke receipt for THIS installer's digest.
+      # The checker reads every stage again rather than the receipt's own verdict, and names the
+      # stage that failed; the smoke job's artifact keeps the logs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-smoke
+          path: windows-smoke
+
+      - name: Check the Windows smoke receipt
+        env:
+          INSTALLER: ${{ steps.version.outputs.installer }}
+        run: |
+          set -euo pipefail
+          python3 tools/check-windows-receipts.py --installer "$INSTALLER" --require tcg windows-smoke/receipt.json
+          cp windows-smoke/receipt.json "$INSTALLER.tcg-receipt.json"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: freebsd-package
@@ -541,11 +589,17 @@ jobs:
             ${{ steps.version.outputs.freebsd }}
             ${{ steps.version.outputs.apk }}
 
+      # PUBLISHED AS A PRERELEASE (bd remora-26w7.4). The Windows installer has passed under TCG above,
+      # but no GitHub runner has the Windows Hypervisor Platform. tools/windows-whpx-promote.py, on a
+      # machine that reaches a WHPX fixture, tests this exact installer there, attaches that receipt
+      # and makes the release the latest one; until then releases/latest keeps the previous version.
       - name: Publish the release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: Remora ${{ steps.version.outputs.version }}
           body_path: release-notes.md
+          prerelease: true
+          make_latest: false
           files: |
             ${{ steps.version.outputs.tarball }}
             ${{ steps.version.outputs.tarball }}.sha256
@@ -556,6 +610,7 @@ jobs:
             ${{ steps.version.outputs.sbom }}
             ${{ steps.version.outputs.installer }}
             ${{ steps.version.outputs.installer }}.sha256
+            ${{ steps.version.outputs.installer }}.tcg-receipt.json
             ${{ steps.version.outputs.freebsd }}
             ${{ steps.version.outputs.freebsd }}.sha256
             ${{ steps.version.outputs.apk }}

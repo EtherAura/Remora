@@ -16,7 +16,17 @@ Every [release](https://github.com/EtherAura/Remora/releases/latest) carries:
   ([Windows](Windows.md#installing)),
 - the phone app for Android 10 and later, `Remora-<version>-android-phone.apk`, a preview
   ([The phone app](#the-phone-app)),
-- SHA-256 checksums, an SBOM, and a Sigstore build-provenance attestation.
+- SHA-256 checksums, an SBOM, and a Sigstore build-provenance attestation,
+- the Windows installer's test receipts: `<installer>.tcg-receipt.json` from GitHub's Windows
+  runner, and `<installer>.whpx-receipt.json` once it has also passed on the Windows Hypervisor
+  Platform.
+
+A new version is published as a **prerelease** first. Its Windows installer has already been
+installed and used on a clean Windows machine by then, but GitHub's machines cannot run the Windows
+Hypervisor Platform that Remora's guest uses on a PC. The release becomes the latest one once that
+installer has passed the same test with it: the Linux guest started, Android 17 booted and an app
+opened. Until then the links to the latest release, these included, still lead to the version
+before it, and the new one is on the [releases page](https://github.com/EtherAura/Remora/releases).
 
 Remora uses calendar versions, `YYYY.MM.PATCH`. `remora --version` prints the version you have.
 

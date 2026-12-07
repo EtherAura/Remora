@@ -7,6 +7,25 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Changed
+
+- New versions are published as prereleases. Each becomes the latest release once its Windows
+  installer has passed a test under the Windows Hypervisor Platform: Linux guest started, Android
+  booted, an app opened. The release carries that test's receipt and the one from GitHub's Windows
+  runner.
+
+### Fixed
+
+- On NVIDIA with Venus, the first Connect after Android starts no longer fails with "the mirror
+  exited immediately". While Android was booting, its apps could use up the card's Vulkan
+  devices, so the host encoder could not get one. The encoder now opens one queue per family on
+  NVIDIA instead of all of them, which takes a fifth of what it used to. Venus uses about one
+  fewer device per Android app, and the encoder waits up to 30 seconds for a device. Run `remora
+  venus-build` to get the Venus half.
+- When the host encoder cannot get a Vulkan device, the error now says why. It reports how much
+  video memory is free, and names the card's device limit when memory is not the problem. It no
+  longer always blames memory.
+
 ## [2026.12.2] - 2026-12-05
 
 ### Fixed

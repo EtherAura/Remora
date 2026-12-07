@@ -1,0 +1,35 @@
+diff --git a/src/venus/vkr_allocator.c b/src/venus/vkr_allocator.c
+index 3461e6ce..6eb2bb8c 100644
+--- a/src/venus/vkr_allocator.c
++++ b/src/venus/vkr_allocator.c
+@@ -309,16 +309,28 @@ vkr_allocator_init(void)
+          .pQueuePriorities = &priority
+       };
+ 
++      /* Remora: no queue at all. This device only imports and maps memory, and every vtest
++       * client process makes its own. On NVIDIA each queue costs a channel group, a GPU-wide
++       * resource: one desktop session left room for 24 one-queue devices, Android took ~23 of
++       * them through these allocators and its render servers, and the host encoder could then
++       * create none (VK_ERROR_INITIALIZATION_FAILED with VRAM free). A queueless device costs no
++       * channel group (200+ fit there). A driver that refuses one gets the queue as before. */
+       VkDeviceCreateInfo dev_info = {
+          .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+-         .queueCreateInfoCount = 1,
+-         .pQueueCreateInfos = &queue_info,
++         .queueCreateInfoCount = 0,
++         .pQueueCreateInfos = NULL,
+          .enabledExtensionCount = ARRAY_SIZE(required_extensions),
+          .ppEnabledExtensionNames = required_extensions,
+       };
+ 
+       res = vk->CreateDevice(physical_dev_handle, &dev_info, NULL,
+                              &vkr_allocator.devices[i]);
++      if (res != VK_SUCCESS && res != VK_ERROR_EXTENSION_NOT_PRESENT) {
++         dev_info.queueCreateInfoCount = 1;
++         dev_info.pQueueCreateInfos = &queue_info;
++         res = vk->CreateDevice(physical_dev_handle, &dev_info, NULL,
++                                &vkr_allocator.devices[i]);
++      }
+       if (res == VK_ERROR_EXTENSION_NOT_PRESENT) {
+          vkr_allocator.devices[i] = VK_NULL_HANDLE;
+          continue;

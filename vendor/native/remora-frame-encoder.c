@@ -30,12 +30,15 @@
  */
 
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -172,6 +175,132 @@ gpu_oom_note(int width, int height)
            "Vulkan device plus an NV12 pool and an HEVC reference buffer; a desktop session on a "
            "shared card can leave too little. Free VRAM, or let this degrade to a smaller size.\n",
            width, height);
+}
+
+/* Free memory of the GPU behind drm_node, in MiB: the headroom (budget - usage) of its
+ * device-local heaps, from VK_EXT_memory_budget on a throwaway instance matched to the node by
+ * VK_EXT_physical_device_drm. An instance asks the GPU for nothing a refused device needed, so
+ * this still answers after vkCreateDevice has failed. -1 when it cannot tell. */
+static long
+gpu_free_mib(const char *drm_node)
+{
+   struct stat st;
+   if (stat(drm_node, &st) != 0)
+      return -1;
+   void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   if (!lib)
+      return -1;
+   long mib = -1;
+   PFN_vkGetInstanceProcAddr gipa =
+      (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance create =
+      gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "remora-frame-encoder",
+      .apiVersion = VK_API_VERSION_1_1,
+   };
+   const VkInstanceCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+   };
+   VkInstance inst = VK_NULL_HANDLE;
+   if (create && create(&ici, NULL, &inst) == VK_SUCCESS) {
+      PFN_vkEnumeratePhysicalDevices enumerate =
+         (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+      PFN_vkEnumerateDeviceExtensionProperties extensions =
+         (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst,
+                                                         "vkEnumerateDeviceExtensionProperties");
+      PFN_vkGetPhysicalDeviceProperties2 props2 =
+         (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
+      PFN_vkGetPhysicalDeviceMemoryProperties2 mem2 =
+         (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(inst,
+                                                         "vkGetPhysicalDeviceMemoryProperties2");
+      PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+      VkPhysicalDevice pds[16];
+      uint32_t n = 16;
+      if (enumerate && extensions && props2 && mem2 && enumerate(inst, &n, pds) >= 0) {
+         for (uint32_t i = 0; i < n && mib < 0; i++) {
+            VkExtensionProperties ext[512];
+            uint32_t ne = 512;
+            bool drm_ext = false, budget_ext = false;
+            if (extensions(pds[i], NULL, &ne, ext) < 0)
+               continue;
+            for (uint32_t e = 0; e < ne; e++) {
+               drm_ext |= !strcmp(ext[e].extensionName, "VK_EXT_physical_device_drm");
+               budget_ext |= !strcmp(ext[e].extensionName, "VK_EXT_memory_budget");
+            }
+            if (!drm_ext || !budget_ext)
+               continue;
+            VkPhysicalDeviceDrmPropertiesEXT drm = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceProperties2 p = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+               .pNext = &drm,
+            };
+            props2(pds[i], &p);
+            const bool match =
+               (drm.hasRender && makedev(drm.renderMajor, drm.renderMinor) == st.st_rdev) ||
+               (drm.hasPrimary && makedev(drm.primaryMajor, drm.primaryMinor) == st.st_rdev);
+            if (!match)
+               continue;
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceMemoryProperties2 m = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+               .pNext = &budget,
+            };
+            mem2(pds[i], &m);
+            uint64_t free_bytes = 0;
+            for (uint32_t h = 0; h < m.memoryProperties.memoryHeapCount; h++)
+               if ((m.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                   budget.heapBudget[h] > budget.heapUsage[h])
+                  free_bytes += budget.heapBudget[h] - budget.heapUsage[h];
+            mib = (long)(free_bytes >> 20);
+         }
+      }
+      if (destroy)
+         destroy(inst, NULL);
+   }
+   dlclose(lib);
+   return mib;
+}
+
+/* Enough free memory that a refusal was not about memory: a 4K session's Vulkan device, NV12 pool
+ * and HEVC reference buffers come to a few hundred MiB. */
+#define DEVICE_HEADROOM_MIB 512
+
+/* The GPU refused a Vulkan device. The library reports VK_ERROR_INITIALIZATION_FAILED as "Generic
+ * error in an external library", and that has two causes here: memory, or, on NVIDIA, its channel
+ * limit — every Vulkan device's queues take channels from one GPU-wide pool that Android's Venus
+ * clients, browsers and other GPU programs share. This note once blamed memory unconditionally,
+ * with 2.6 GB of the card free (bd remora-hmub), so it asks the GPU before naming either. */
+static void
+device_refused_note(int width, int height, const char *drm_node)
+{
+   /* Last, after the library's own words: Remora quotes the final line of this log when the
+    * mirror cannot connect, and "Generic error in an external library" tells a reader nothing. */
+   const long free_mib = gpu_free_mib(drm_node);
+   if (free_mib >= DEVICE_HEADROOM_MIB)
+      fprintf(stderr,
+              "remora-frame-encoder: the GPU refused a new Vulkan device with %ld MiB of its "
+              "memory free, so this is not memory. On NVIDIA it is the GPU's channel limit: every "
+              "Vulkan device takes channels, and Android's apps rendering through Venus, browsers "
+              "and other GPU programs share them. Close some GPU programs, then reconnect.\n",
+              free_mib);
+   else if (free_mib >= 0)
+      fprintf(stderr,
+              "remora-frame-encoder: the GPU is out of memory (%ld MiB free). Encoding %dx%d needs "
+              "a Vulkan device plus an NV12 pool and an HEVC reference buffer. Free VRAM, then "
+              "reconnect.\n",
+              free_mib, width, height);
+   else
+      fprintf(stderr,
+              "remora-frame-encoder: the GPU refused a new Vulkan device: it is out of memory or, "
+              "on NVIDIA, out of channels (shared by every Vulkan device on the card). Check free "
+              "VRAM, close some GPU programs, then reconnect.\n");
 }
 
 static void
@@ -661,6 +790,25 @@ vk_dev_props(AVBufferRef *vk_dev, VkPhysicalDeviceProperties *p)
    return true;
 }
 
+/* Whether the DRM device is an NVIDIA GPU, from the PCI vendor sysfs gives for its node. */
+static bool
+drm_is_nvidia(AVBufferRef *drm_dev)
+{
+   const AVDRMDeviceContext *drm = ((AVHWDeviceContext *)drm_dev->data)->hwctx;
+   struct stat st;
+   if (fstat(drm->fd, &st) != 0)
+      return false;
+   char path[96], vendor[16] = {0};
+   snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/vendor", major(st.st_rdev),
+            minor(st.st_rdev));
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   const bool read = fgets(vendor, sizeof(vendor), f) != NULL;
+   fclose(f);
+   return read && strtoul(vendor, NULL, 16) == 0x10de;
+}
+
 static int
 vulkan_dev_from_drm(AVBufferRef **out, AVBufferRef *drm_dev)
 {
@@ -668,6 +816,19 @@ vulkan_dev_from_drm(AVBufferRef **out, AVBufferRef *drm_dev)
    int err = av_dict_set(&opts, "disable_multiplane", "1", 0);
    if (err < 0)
       return err;
+   /* ONE QUEUE PER FAMILY ON NVIDIA. FFmpeg otherwise opens every queue of every family, and on
+    * NVIDIA queues cost channels from one GPU-wide pool: that device alone took five of the six
+    * one-queue devices Android left free, CUDA and NVENC then had none, and the encoder either
+    * failed outright or fell back to hevc_vulkan and died inside the driver (bd remora-hmub).
+    * With limit_queues=1 it costs one. On NVIDIA this device only imports and converts — NVENC
+    * encodes — so the extra queues bought nothing. Other vendors keep them: there is no such pool
+    * to exhaust, and hevc_vulkan encodes on them. */
+   if (err >= 0 && drm_is_nvidia(drm_dev))
+      err = av_dict_set(&opts, "limit_queues", "1", 0);
+   if (err < 0) {
+      av_dict_free(&opts);
+      return err;
+   }
    err = av_hwdevice_ctx_create_derived_opts(out, AV_HWDEVICE_TYPE_VULKAN, drm_dev, opts, 0);
    av_dict_free(&opts);
    /* Named, because a wrong --drm-node is otherwise invisible: the import goes through, and the
@@ -675,6 +836,37 @@ vulkan_dev_from_drm(AVBufferRef **out, AVBufferRef *drm_dev)
    VkPhysicalDeviceProperties p;
    if (err >= 0 && vk_dev_props(*out, &p))
       fprintf(stderr, "[encoder] importing on %s (vendor 0x%04x)\n", p.deviceName, p.vendorID);
+   return err;
+}
+
+/* How long a refused Vulkan device is retried before the encoder gives up. Android's first boot
+ * opens a burst of GPU clients through Venus, and on NVIDIA their channels can leave none for
+ * this device until the burst settles (bd remora-hmub: every connect right after a recreate
+ * failed, and the same connect a minute later worked). The mirror waits 45 s for its first frame,
+ * so waiting here turns that failed connect into a late first frame. Frames exported meanwhile
+ * are dropped at the hwcomposer's MSG_DONTWAIT send, never queued against the compositor. */
+#define DEVICE_PATIENCE_S 30
+
+static int
+vulkan_dev_from_drm_patient(AVBufferRef **out, AVBufferRef *drm_dev)
+{
+   int err = vulkan_dev_from_drm(out, drm_dev);
+   if (err >= 0)
+      return err;
+   fprintf(stderr, "[encoder] the GPU refused a Vulkan device; retrying for up to %d s\n",
+           DEVICE_PATIENCE_S);
+   const int64_t start = av_gettime_relative();
+   const int level = av_log_get_level();
+   av_log_set_level(AV_LOG_FATAL); /* the first refusal is news; thirty more are noise */
+   while (err < 0 && !stop_requested &&
+          av_gettime_relative() - start < DEVICE_PATIENCE_S * INT64_C(1000000)) {
+      av_usleep(1000000);
+      err = vulkan_dev_from_drm(out, drm_dev);
+   }
+   av_log_set_level(level);
+   if (err >= 0)
+      fprintf(stderr, "[encoder] got the Vulkan device after %.0f s\n",
+              (double)(av_gettime_relative() - start) / 1e6);
    return err;
 }
 
@@ -715,7 +907,7 @@ importer_init(struct importer *im, const char *drm_node, int width, int height,
     * rendered it, and index order is not a stable way to name that on a host
     * with two GPUs. VK_EXT_physical_device_drm is what makes the match exact. */
    if (!g_vk_dev) {
-      err = vulkan_dev_from_drm(&g_vk_dev, im->drm_dev);
+      err = vulkan_dev_from_drm_patient(&g_vk_dev, im->drm_dev);
       if (!err) live_vk_dev++;
    } else {
       err = 0;
@@ -723,12 +915,12 @@ importer_init(struct importer *im, const char *drm_node, int width, int height,
    im->vk_dev = g_vk_dev; /* BORROWED */
    if (err < 0) {
       /* Creating the device is the first thing that touches the GPU, and on a busy card it is
-       * also the first thing to fail — as VK_ERROR_INITIALIZATION_FAILED, which the library
-       * reports as "Generic error in an external library". Nothing about that says the GPU is
-       * full, and unlike the encoder open there is nothing to shrink: with no device there is no
-       * pipeline to degrade. So the least this can do is name the cause. */
-      gpu_oom_note(width, height);
-      die("deriving a Vulkan device from the DRM node", err);
+       * also the first thing to fail. Unlike the encoder open there is nothing to shrink: with no
+       * device there is no pipeline to degrade. So the least this can do is name the cause. */
+      fprintf(stderr, "remora-frame-encoder: deriving a Vulkan device from the DRM node: %s\n",
+              av_err2str(err));
+      device_refused_note(width, height, drm_node);
+      exit(1);
    }
 
    im->drm_frames = av_hwframe_ctx_alloc(im->drm_dev);
@@ -2107,8 +2299,10 @@ bench_source(struct importer *im, const char *drm_node, int w, int h, bool linea
    }
    im->vk_dev = g_vk_dev; /* BORROWED */
    if (err < 0) {
-      gpu_oom_note(w, h);
-      die("deriving a Vulkan device from the DRM node", err);
+      fprintf(stderr, "remora-frame-encoder: deriving a Vulkan device from the DRM node: %s\n",
+              av_err2str(err));
+      device_refused_note(w, h, drm_node);
+      exit(1);
    }
 
    im->vk_frames = av_hwframe_ctx_alloc(im->vk_dev);

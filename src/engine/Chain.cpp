@@ -2373,7 +2373,9 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
             const QString why =
                 last.size() == 2
                     ? QStringLiteral(" Its last log (%1) ended: \"%2\"").arg(last[0], last[1])
-                    : QStringLiteral(" It most often dies for want of GPU memory; check "
+                    : QStringLiteral(" It most often dies because the GPU refused it a Vulkan "
+                                     "device: out of memory, or on NVIDIA out of channels, which "
+                                     "every GPU program shares. Close some, and check "
                                      "`nvidia-smi` for free VRAM and for abandoned "
                                      "remora-frame-encoder processes holding it.");
             return QStringLiteral(
@@ -2730,8 +2732,9 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                                 ? QStringLiteral(
                                       "the host encoder DIED before serving the new mirror — the "
                                       "window this step spawned received no video and %1. Its log "
-                                      "was %2; check `coredumpctl list remora-frame-encoder` and "
-                                      "free VRAM, then reconnect — a fresh connect respawns both "
+                                      "was %2; its end names what the GPU refused, and "
+                                      "`coredumpctl list remora-frame-encoder` shows a crash. "
+                                      "Then reconnect — a fresh connect respawns both "
                                       "halves")
                                       .arg(clientAlive
                                                ? QStringLiteral("will exit by the no-first-frame "
