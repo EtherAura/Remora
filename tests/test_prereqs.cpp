@@ -328,6 +328,58 @@ static QFileDevice::Permissions modeOf(const QString &path) {
 class TestPrereqs : public QObject {
     Q_OBJECT
 private slots:
+    // The row `remora check` and doctor's readiness section both print: a passing row shows no
+    // remedy, a missing one points at it after two spaces and an arrow.
+    void prereqRowTextIsPinned() {
+        PrereqResult okRow;
+        okRow.label = QStringLiteral("docker daemon");
+        okRow.ok = true;
+        okRow.remedy = QStringLiteral("start docker");
+        PrereqResult missingRow;
+        missingRow.label = QStringLiteral("adb");
+        missingRow.ok = false;
+        missingRow.remedy = QStringLiteral("install adb");
+
+        QCOMPARE(formatPrereqRow(okRow), QStringLiteral("[  ok   ] docker daemon"));
+        QCOMPARE(formatPrereqRow(missingRow), QStringLiteral("[MISSING] adb  → install adb"));
+        // the arrow is U+2192, which the callers write to the terminal as UTF-8
+        QCOMPARE(formatPrereqRow(missingRow).toUtf8(),
+                 QByteArray("[MISSING] adb  \xE2\x86\x92 install adb"));
+
+        // the callers' loop: one row per result, in input order, each ended by a newline
+        const QVector<PrereqResult> rows{okRow, missingRow};
+        QString text;
+        for (const PrereqResult &r : rows) text += formatPrereqRow(r) + QLatin1Char('\n');
+        QCOMPARE(text, QStringLiteral("[  ok   ] docker daemon\n[MISSING] adb  → install adb\n"));
+        const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QCOMPARE(lines.size(), 2);
+        QVERIFY(lines.at(0).startsWith(QLatin1String("[  ok   ] ")));
+        QVERIFY(lines.at(1).startsWith(QLatin1String("[MISSING] ")));
+
+        // byte for byte what the callers' former inline stream writes produced
+        for (const PrereqResult &r : rows) {
+            QByteArray before, after;
+            {
+                QTextStream ts(&before);
+                ts << (r.ok ? "[  ok   ] " : "[MISSING] ") << r.label;
+                if (!r.ok) ts << "  → " << r.remedy;
+                ts << "\n";
+            }
+            {
+                QTextStream ts(&after);
+                ts << formatPrereqRow(r) << "\n";
+            }
+            QCOMPARE(after, before);
+        }
+
+        // a missing row with no remedy still keeps the arrow, as the inline loops did
+        missingRow.remedy.clear();
+        QCOMPARE(formatPrereqRow(missingRow), QStringLiteral("[MISSING] adb  → "));
+        // a label that contains the other marker is printed as given
+        okRow.label = QStringLiteral("[MISSING] x");
+        QCOMPARE(formatPrereqRow(okRow), QStringLiteral("[  ok   ] [MISSING] x"));
+    }
+
     // bd remora-4mba: /data outlives the container, so the monitor's status piled up in the
     // persistent module.prop, one more per start. The boot script resets it from the baked copy.
     void rezygiskMonitorStartsFromTheBakedModuleProp() {
@@ -978,6 +1030,8 @@ private slots:
         c.venusCapturePatched = true;
         const QVector<PrereqResult> all = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
         QVERIFY(find(all, QStringLiteral("host_encoder_built")).ok);
+        QCOMPARE(find(all, QStringLiteral("host_encoder_built")).label,
+                 QStringLiteral("Host frame encoder built"));
         QVERIFY(find(all, QStringLiteral("host_encode_ffmpeg")).ok);
         QVERIFY(find(all, QStringLiteral("host_encode_capture")).ok);
     }

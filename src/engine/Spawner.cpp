@@ -190,6 +190,10 @@ ProcResult Spawner::runToFile(const QStringList &argv, const QString &outPath) {
     return r;
 }
 
+QString Spawner::findExecutable(const QString &name) {
+    return QStandardPaths::findExecutable(name);
+}
+
 QString Spawner::readTail(const QString &path, int lines) {
     QFile f(path);
     if (lines <= 0 || !f.open(QIODevice::ReadOnly)) return QString();

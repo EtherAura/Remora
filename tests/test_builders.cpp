@@ -1751,6 +1751,8 @@ private slots:
             QCOMPARE(r.height, 1992);
             QCOMPARE(r.dpi, 240);
         }
+        argv = buildDockerRunArgv(resolve(dpiOnly, Backend::Bare));
+        QCOMPARE(argv.count(QStringLiteral("androidboot.remora_dpi=240")), qsizetype(1));
     }
 
     // bd remora-4ei.57 — the bare backend used to hardcode gpuNode = nullopt, so gpu_mode=host
@@ -4804,6 +4806,22 @@ private slots:
         QCOMPARE(apps[1].name, QStringLiteral("Chrome"));
         QCOMPARE(apps[2].name, QStringLiteral("Files by Google"));
         QCOMPARE(apps[2].pkg, QStringLiteral("com.google.android.apps.nbu.files"));
+    }
+
+    // The package, not the name, is the app: two installs that share a label are two entries.
+    void listAppsKeepsAppsSharingADisplayName() {
+        const QVector<ListedApp> apps = parseListApps(QStringLiteral(
+            " - Notes  org.example.notes\n"
+            " - Notes  org.example.quicknotes\n"));
+        QCOMPARE(apps.size(), 2);
+        QStringList pkgs;
+        for (const ListedApp &a : apps) {
+            QCOMPARE(a.name, QStringLiteral("Notes"));
+            pkgs << a.pkg;
+        }
+        pkgs.sort();
+        QCOMPARE(pkgs, (QStringList{QStringLiteral("org.example.notes"),
+                                    QStringLiteral("org.example.quicknotes")}));
     }
 
     // A shortcut's arguments are one command line, which the program's argv parser

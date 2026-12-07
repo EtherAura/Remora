@@ -291,13 +291,11 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
-#ifdef Q_OS_WIN
-    if (QStandardPaths::findExecutable(QStringLiteral("ssh")).isEmpty()) {
+    if (sp_.localOs() == LocalOs::Windows && sp_.findExecutable(QStringLiteral("ssh")).isEmpty()) {
         return StepResult::fail(QStringLiteral(
             "Remora needs the OpenSSH Client to connect to its Linux guest. Install OpenSSH "
             "Client in Windows Settings > Optional features, then reopen Remora."));
     }
-#endif
     State s = readState();
     Detached qemuProcess{s.pid, s.qemuLog};
     if (qmp(s.qmpPort, nullptr, 1000)) {
@@ -500,7 +498,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         return logs.join(QLatin1Char('\n'));
     };
     // Boot to ssh is ~10 s on a hypervisor; TCG is an order of magnitude slower.
-    const int budgetMs = (s.accel == QLatin1String("tcg") ? 900 : 180) * 1000;
+    const int budgetMs = startBudgetMs_ > 0 ? startBudgetMs_
+                                            : (s.accel == QLatin1String("tcg") ? 900 : 180) * 1000;
     QDeadlineTimer deadline(budgetMs, Qt::PreciseTimer);
     while (!deadline.hasExpired()) {
         const int timeoutMs = qBound(1, int(deadline.remainingTime()), kGuestProbeTimeoutMs);

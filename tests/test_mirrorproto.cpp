@@ -226,6 +226,17 @@ private slots:
         QCOMPARE(resizeMessage(1920, 1080, 320), hex("00000007" "08" "0780" "0438" "0140"));
     }
 
+    void resizePortraitRoundTrip() {
+        ControlMessageParser p;
+        p.feed(resizeMessage(720, 1280));
+        const auto m = p.next();
+        QVERIFY(m.has_value());
+        QCOMPARE(m->type, ControlRecord::Resize);
+        QCOMPARE(m->width, quint16(720));
+        QCOMPARE(m->height, quint16(1280));
+        QVERIFY(!p.error());
+    }
+
     void clipboardGolden() {
         QCOMPARE(clipboardMessage(7, true, QStringLiteral("ab")),
                  hex("0000000c" "07" "0000000000000007" "01" "6162"));

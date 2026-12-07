@@ -266,6 +266,12 @@ static bool blocks(const PrereqResult &r) {
     return r.severity == QLatin1String("required") && !r.ok;
 }
 
+QString formatPrereqRow(const PrereqResult &r) {
+    QString row = (r.ok ? QStringLiteral("[  ok   ] ") : QStringLiteral("[MISSING] ")) + r.label;
+    if (!r.ok) row += QStringLiteral("  → ") + r.remedy;
+    return row;
+}
+
 bool isReady(const QVector<PrereqResult> &results) {
     for (const PrereqResult &r : results)
         if (blocks(r)) return false;

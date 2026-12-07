@@ -1,0 +1,24 @@
+[    0.000000] Linux version 6.18.63 (remora@guest) (gcc 14.2.0) #1 SMP PREEMPT_DYNAMIC
+[    0.000000] Command line: console=ttyS0 quiet root=/dev/vda rw
+[    0.000000] BIOS-provided physical RAM map:
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
+[    0.000000] x86/fpu: Supporting XSAVE feature 0x001: 'x87 floating point registers'
+[    0.000000] x86/fpu: Supporting XSAVE feature 0x002: 'SSE registers'
+[    0.000000] x86/fpu: Supporting XSAVE feature 0x004: 'AVX registers'
+[    0.000000] BUG: kernel NULL pointer dereference, address: 0000000000000010
+[    0.000000] #PF: supervisor read access in kernel mode
+[    0.000000] #PF: error_code(0x0000) - not-present page
+[    0.000000] Oops: Oops: 0000 [#1] SMP NOPTI
+[    0.000000] CPU: 0 UID: 0 PID: 0 Comm: swapper Not tainted 6.18.63 #1 PREEMPT_DYNAMIC
+[    0.000000] RIP: 0010:fpstate_reset+0x1a/0xa0
+[    0.000000] Call Trace:
+[    0.000000]  <TASK>
+[    0.000000]  fpu__init_system_xstate+0x1507/0x1630
+[    0.000000]  fpu__init_system+0x8c/0xb0
+[    0.000000]  early_cpu_init+0x2f5/0x320
+[    0.000000]  setup_arch+0x10c/0xa80
+[    0.000000]  start_kernel+0x6c/0x6b0
+[    0.000000]  </TASK>
+[    0.000000] ---[ end trace 0000000000000000 ]---
+[    0.000000] Kernel panic - not syncing: Attempted to kill the idle task!
+[    0.000000] Rebooting in 1 seconds..

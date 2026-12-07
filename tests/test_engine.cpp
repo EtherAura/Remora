@@ -8163,6 +8163,33 @@ private slots:
         for (const QString &n : upStepNames()) QVERIFY2(seen.contains(n), qPrintable(n));
     }
 
+    void runChainReportsProgressInStageOrder() {
+        RecordingSink sink;
+        qsizetype preflightEventCount = 0;
+        qsizetype connectEventCount = 0;
+        const QVector<Step> steps{
+            {QStringLiteral("preflight"), {}, [&](LogSink &) {
+                 preflightEventCount = sink.states.size();
+                 return StepResult::good();
+             }},
+            {QStringLiteral("connect"), {}, [&](LogSink &) {
+                 connectEventCount = sink.states.size();
+                 return StepResult::good();
+             }},
+        };
+
+        QVERIFY(runChain(steps, sink));
+        QCOMPARE(preflightEventCount, 1);
+        QCOMPARE(connectEventCount, 3);
+        const QVector<QPair<QString, StepState>> expected{
+            {QStringLiteral("preflight"), StepState::Running},
+            {QStringLiteral("preflight"), StepState::Ok},
+            {QStringLiteral("connect"), StepState::Running},
+            {QStringLiteral("connect"), StepState::Ok},
+        };
+        QCOMPARE(sink.states, expected);
+    }
+
     // The sink cmdUp runs the chain through: everything still reaches the console, and the first
     // failure is the step the record names.
     void failedStepSinkNamesTheFirstFailure() {
@@ -8264,6 +8291,47 @@ private slots:
         QCOMPARE(unfinished.value("result").toString(), QStringLiteral("unfinished"));
         QVERIFY(!unfinished.contains("exit_code"));
         QVERIFY(!unfinished.contains("failed_step"));
+    }
+
+    // boot_completed is three-state on both rows: absent when never observed, false when the
+    // container answered that it has not booted yet, true once it has. Unknown is never false.
+    void statusJsonBootCompletedKeepsUnknownApartFromFalse() {
+        const auto rowsOf = [](const StatusReport &r) {
+            const QJsonObject o = QJsonDocument::fromJson(statusToJson(r).toUtf8()).object();
+            return std::pair{o.value("bare"), o.value("remote")};
+        };
+        StatusReport r;
+        r.backend = Backend::Bare;
+
+        auto [bare, remote] = rowsOf(r);
+        QVERIFY(bare.isObject());
+        QVERIFY(remote.isObject());
+        for (const QJsonValue &row : {bare, remote}) {
+            QVERIFY(!row.toObject().contains("boot_completed"));
+            QVERIFY(row.toObject().value("boot_completed").isUndefined());
+        }
+
+        r.bareBoot = false;
+        r.remoteBoot = false;
+        std::tie(bare, remote) = rowsOf(r);
+        QVERIFY(bare.isObject());
+        QVERIFY(remote.isObject());
+        for (const QJsonValue &row : {bare, remote}) {
+            QVERIFY(row.toObject().contains("boot_completed"));
+            QVERIFY(row.toObject().value("boot_completed").isBool());
+            QCOMPARE(row.toObject().value("boot_completed").toBool(true), false);
+        }
+
+        r.bareBoot = true;
+        r.remoteBoot = true;
+        std::tie(bare, remote) = rowsOf(r);
+        QVERIFY(bare.isObject());
+        QVERIFY(remote.isObject());
+        for (const QJsonValue &row : {bare, remote}) {
+            QVERIFY(row.toObject().contains("boot_completed"));
+            QVERIFY(row.toObject().value("boot_completed").isBool());
+            QCOMPARE(row.toObject().value("boot_completed").toBool(false), true);
+        }
     }
 
     void assertAdbEndpointGatesOnDeviceState() {

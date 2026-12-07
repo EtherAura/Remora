@@ -1,0 +1,639 @@
+// Remora's own Linux guest through its start, wait and stop (bd remora-26w7.1): the runner states
+// issue #7 hit on Windows, offline. QEMU's monitor is a real loopback socket served by FakeQmp,
+// and everything GuestVm runs (ssh-keygen, qemu-img, QEMU, the SSH/Docker probe) is GuestSpawner.
+#include <QtTest>
+
+#include <QDeadlineTimer>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMutex>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QThread>
+#include <QTimer>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "TestPlatform.h"
+#include "core/ManagedHost.h"
+#include "engine/GuestVm.h"
+
+using namespace remora;
+
+namespace {
+
+const QString kQemu = QStringLiteral("fake-qemu-system-x86_64");
+const QString kQemuImg = QStringLiteral("fake-qemu-img");
+const ProcResult kDockerUp{0, {}, {}};
+const ProcResult kRefused{255, {}, QStringLiteral(
+    "ssh: connect to host 127.0.0.1 port 47022: Connection refused")};
+const ProcResult kNoDaemon{1, {}, QStringLiteral(
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon "
+    "running?")};
+const QString kBootedConsole = QStringLiteral(
+    "[    1.204511] Run /sbin/init as init process\n * Starting sshd ... [ ok ]\n"
+    " * Starting Docker Daemon ... [ ok ]\n");
+
+QString fixture(const QString &name) {
+    QFile f(sourcePath(QStringLiteral("tests/fixtures/") + name));
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+}
+
+int freePort() {
+    QTcpServer s;
+    return s.listen(QHostAddress::LocalHost, 0) ? s.serverPort() : 0;
+}
+
+// QEMU's monitor as GuestVm's qmp() meets it: a greeting, then a reply line per command. Its own
+// thread, because qmp() blocks in waitForReadyRead on the test's. A powerdown or quit closes it,
+// as the guest's exit closes QEMU's.
+class FakeQmp : public QThread {
+public:
+    explicit FakeQmp(int port) : port_(port) {}
+    ~FakeQmp() override {
+        shutDown();
+        quit();
+        wait();
+    }
+    bool startListening() {
+        start();
+        QDeadlineTimer d(5000);
+        while (state_.load() == Starting && !d.hasExpired()) QThread::msleep(1);
+        return state_.load() == Listening;
+    }
+    // The guest is gone: the monitor closes, and every connection with it.
+    void shutDown() {
+        if (state_.load() != Listening) return;
+        stopRequested_ = true;
+        QDeadlineTimer d(5000);
+        while (state_.load() == Listening && !d.hasExpired()) QThread::msleep(1);
+    }
+    bool listening() const { return state_.load() == Listening; }
+    QStringList commands() const {
+        QMutexLocker l(&mu_);
+        return commands_;
+    }
+
+protected:
+    void run() override {
+        QTcpServer server;
+        if (!server.listen(QHostAddress::LocalHost, quint16(port_))) {
+            state_ = Failed;
+            return;
+        }
+        const auto close = [&server, this] {
+            server.close();
+            for (QTcpSocket *s : server.findChildren<QTcpSocket *>()) s->disconnectFromHost();
+            state_ = Closed;
+        };
+        connect(&server, &QTcpServer::newConnection, &server, [&server, close, this] {
+            while (QTcpSocket *s = server.nextPendingConnection()) {
+                s->write("{\"QMP\": {\"version\": {}, \"capabilities\": []}}\r\n");
+                connect(s, &QTcpSocket::readyRead, s, [s, close, this] {
+                    bool off = false;
+                    while (s->canReadLine()) {
+                        const QString cmd = QJsonDocument::fromJson(s->readLine())
+                                                .object()
+                                                .value(QStringLiteral("execute"))
+                                                .toString();
+                        {
+                            QMutexLocker l(&mu_);
+                            commands_ << cmd;
+                        }
+                        s->write("{\"return\": {}}\r\n");
+                        off = off || cmd == QLatin1String("system_powerdown") ||
+                              cmd == QLatin1String("quit");
+                    }
+                    s->flush();
+                    if (off) close();
+                });
+            }
+        });
+        QTimer poll;
+        connect(&poll, &QTimer::timeout, &server, [close, this] {
+            if (stopRequested_ && state_.load() == Listening) close();
+        });
+        poll.start(2);
+        state_ = Listening;
+        exec();
+        if (state_.load() == Listening) close();
+    }
+
+private:
+    enum { Starting, Listening, Closed, Failed };
+    const int port_;
+    std::atomic<int> state_{Starting};
+    std::atomic<bool> stopRequested_{false};
+    mutable QMutex mu_;
+    QStringList commands_;
+};
+
+bool isDockerProbe(const QStringList &argv) {
+    return argv.value(0) == QLatin1String("ssh") && argv.join(QLatin1Char(' ')).contains(
+                                                         QLatin1String("docker info"));
+}
+
+// Everything GuestVm runs. A started QEMU opens its monitor on the port its argv names.
+class GuestSpawner : public Spawner {
+public:
+    // scripted
+    std::function<ProcResult(int timeoutMs)> probe = [](int) { return kDockerUp; };
+    QList<bool> alive;          // detachedAlive answers in order, the last repeating (none: alive)
+    bool qemuOpensMonitor = true;
+    QString console = kBootedConsole;
+    QString consoleAfterRetry;  // what the console holds once a second QEMU started (null: same)
+    QString qemuLogTail;
+    LocalOs os = kLocalOs;
+    bool hasSsh = true;
+    int untimedHangMs = 1500;   // what an unbounded probe of a hung SSH session costs here
+
+    // observed
+    QStringList calls;
+    QList<QStringList> qemuStarts;
+    QList<int> probeTimeouts;
+    int untimedProbes = 0;
+    std::vector<std::unique_ptr<FakeQmp>> monitors;
+    std::function<void(int probes)> onProbe;  // after each probe, e.g. to let the guest die
+
+    ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                   const LineSink &) override {
+        calls << argv.join(QLatin1Char(' '));
+        if (isDockerProbe(argv)) {
+            ++untimedProbes;
+            const ProcResult r = probe(-1);
+            if (r.rc == 124) QThread::msleep(untimedHangMs);
+            return answered(argv, r);
+        }
+        if (argv.value(0) == QLatin1String("ssh-keygen")) {
+            const QString key = QDir::fromNativeSeparators(argv.value(argv.indexOf("-f") + 1));
+            write(key, "PRIVATE KEY\n");
+            write(key + QStringLiteral(".pub"), "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 remora\n");
+            return {};
+        }
+        if (argv.value(0) == kQemuImg) {
+            const QString state = GuestVm::stateDir();
+            for (const QString &a : argv) {
+                const QString p = QDir::fromNativeSeparators(a);
+                if (p.startsWith(state) && p.endsWith(QLatin1String(".qcow2"))) write(p, "QFI\xfb");
+            }
+            return {};
+        }
+        return {};
+    }
+    ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &onLine) override {
+        if (!isDockerProbe(argv)) return run(argv, {}, onLine);
+        calls << argv.join(QLatin1Char(' '));
+        probeTimeouts << timeoutMs;
+        const ProcResult r = probe(timeoutMs);
+        if (r.rc == 124) QThread::msleep(qMax(0, timeoutMs));  // a hung session spends it all
+        return answered(argv, r);
+    }
+    Detached spawnDetached(const QStringList &argv, const QMap<QString, QString> &) override {
+        calls << QStringLiteral("DETACH ") + argv.join(QLatin1Char(' '));
+        if (argv.value(0) != kQemu) return Detached{9000 + int(calls.size()), {}};
+        qemuStarts << argv;
+        // What QEMU leaves on disk: the guest's serial console, and its own stderr.
+        writeConsole();
+        write(qemuLog(int(qemuStarts.size())), qemuLogTail.toUtf8());
+        if (qemuOpensMonitor) {
+            const QRegularExpressionMatch m = QRegularExpression(QStringLiteral(
+                "^tcp:127\\.0\\.0\\.1:(\\d+),")).match(argv.value(argv.indexOf("-qmp") + 1));
+            monitors.push_back(std::make_unique<FakeQmp>(m.captured(1).toInt()));
+            if (!monitors.back()->startListening()) qWarning("the fake monitor could not listen");
+        }
+        return Detached{4242 + int(qemuStarts.size()) - 1, qemuLog(int(qemuStarts.size()))};
+    }
+    bool detachedAlive(const Detached &) override {
+        return alive.isEmpty() ? true : alive.size() > 1 ? alive.takeFirst() : alive.first();
+    }
+    void waitMs(int) override { QThread::msleep(1); }
+    LocalOs localOs() const override { return os; }
+    QString findExecutable(const QString &name) override {
+        return name == QLatin1String("ssh") && hasSsh ? QStringLiteral("C:/Windows/System32/OpenSSH/ssh.exe")
+                                                       : QString();
+    }
+
+    int probes() const { return untimedProbes + int(probeTimeouts.size()); }
+    QStringList monitorCommands() const {
+        QStringList all;
+        for (const auto &m : monitors) all += m->commands();
+        return all;
+    }
+    static QString qemuLog(int start) {
+        return GuestVm::stateDir() + QStringLiteral("/qemu-%1.log").arg(start);
+    }
+    void writeConsole() const {
+        write(GuestVm::stateDir() + QStringLiteral("/console.log"),
+              (qemuStarts.size() >= 2 && !consoleAfterRetry.isNull() ? consoleAfterRetry : console)
+                  .toUtf8());
+    }
+
+private:
+    // A probe that asks for a word back gets it, as from a real shell.
+    ProcResult answered(const QStringList &argv, ProcResult r) {
+        if (r.rc == 0 && argv.last().contains(QLatin1String("echo ok"))) r.out = QStringLiteral("ok\n");
+        if (onProbe) onProbe(probes());
+        return r;
+    }
+    static void write(const QString &path, const QByteArray &body) {
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) f.write(body);
+    }
+};
+
+ResolvedConfig guestConfig(const QString &accel = QStringLiteral("kvm")) {
+    ResolvedConfig rc;
+    rc.guestAccel = accel;
+    rc.guestMemoryMb = 2048;
+    rc.guestCpus = 2;
+    return rc;
+}
+
+struct Log {
+    QStringList lines;
+    LineSink sink() {
+        return [this](const QString &, const QString &text) { lines << text; };
+    }
+    bool says(const QString &text) const {
+        for (const QString &l : lines)
+            if (l.contains(text)) return true;
+        return false;
+    }
+};
+
+QJsonObject stateJson() {
+    QFile f(GuestVm::stateDir() + QStringLiteral("/state.json"));
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object()
+                                       : QJsonObject();
+}
+
+}  // namespace
+
+class TestGuest : public QObject {
+    Q_OBJECT
+
+    QTemporaryDir image_;
+    int qmpPort_ = 0, sshPort_ = 0, adbPort_ = 0;
+
+    // A free block for this test, recorded where a previous start would have left it, so no test
+    // depends on the default ports being free on the machine running the suite.
+    void reserveBlock(qint64 pid = 0, const QString &accel = QString()) {
+        qmpPort_ = freePort();
+        sshPort_ = freePort();
+        adbPort_ = freePort();
+        QVERIFY(qmpPort_ && sshPort_ && adbPort_);
+        QJsonObject o;
+        o.insert(QStringLiteral("pid"), pid);
+        o.insert(QStringLiteral("qmpPort"), qmpPort_);
+        o.insert(QStringLiteral("sshPort"), sshPort_);
+        o.insert(QStringLiteral("adbLocalFirst"), adbPort_);
+        o.insert(QStringLiteral("adbCount"), 1);
+        o.insert(QStringLiteral("accel"), accel);
+        if (pid) {
+            o.insert(QStringLiteral("imageSha"), QStringLiteral("5ca1ab1e"));
+            o.insert(QStringLiteral("imageDir"), image_.path());
+            o.insert(QStringLiteral("qemuLog"), GuestSpawner::qemuLog(1));
+        }
+        QVERIFY(QDir().mkpath(GuestVm::stateDir()));
+        QFile f(GuestVm::stateDir() + QStringLiteral("/state.json"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QJsonDocument(o).toJson());
+    }
+
+    // A guest some earlier Remora process started and left running: its disks, keys and state,
+    // and QEMU's monitor answering on the recorded port.
+    void seedRunningGuest(GuestSpawner &sp, qint64 pid, const QString &accel) {
+        reserveBlock(pid, accel);
+        for (const char *f : {"data.qcow2", "system-overlay.qcow2", "client", "client.pub"}) {
+            QFile file(GuestVm::stateDir() + QLatin1Char('/') + QLatin1String(f));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        sp.writeConsole();
+        sp.monitors.push_back(std::make_unique<FakeQmp>(qmpPort_));
+        QVERIFY(sp.monitors.back()->startListening());
+    }
+
+    static void forget() {
+        QDir(GuestVm::stateDir()).removeRecursively();
+        forgetManagedHost(guestAlias());
+    }
+
+private slots:
+    void initTestCase() {
+        QStandardPaths::setTestModeEnabled(true);
+        QVERIFY2(GuestVm::stateDir().contains(QLatin1String("qttest")),
+                 "QStandardPaths test mode is not in effect: these tests would replace the real "
+                 "guest's state.json");
+        QVERIFY(image_.isValid());
+        const auto put = [this](const char *name, const QByteArray &body) {
+            QFile f(image_.filePath(QLatin1String(name)));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(body);
+        };
+        put("vmlinuz", "kernel");
+        put("system.qcow2", "QFI\xfb");
+        put("cmdline", "console=ttyS0 quiet root=/dev/vda rw\n");
+        put("manifest.txt", "Alpine 3.22, kernel 6.18.63\n5ca1ab1e  system.qcow2\n");
+        qputenv("REMORA_GUEST_IMAGE_DIR", image_.path().toLocal8Bit());
+        qputenv("REMORA_GUEST_QEMU", kQemu.toLocal8Bit());
+        qputenv("REMORA_GUEST_QEMU_IMG", kQemuImg.toLocal8Bit());
+        qunsetenv("REMORA_GUEST_VIDEO_PROTOTYPE");
+        QVERIFY(!fixture(QStringLiteral("guest_console_xsave_panic.txt")).isEmpty());
+    }
+    void init() { forget(); }
+    void cleanup() { forget(); }
+
+    // Before the first Connect there is an image to start from and nothing else, and the runner
+    // must say so rather than call a guest it never asked about running.
+    void stoppedGuestReportsStoppedWithoutProbing() {
+        GuestSpawner sp;
+        reserveBlock();
+        GuestVm vm(sp);
+        const GuestVm::Status st = vm.status();
+        QVERIFY(st.shipped);
+        QVERIFY(!st.provisioned);
+        QVERIFY(!st.running);
+        QCOMPARE(st.pid, qint64(0));
+        QCOMPARE(st.image, QStringLiteral("Alpine 3.22, kernel 6.18.63"));
+        QVERIFY(!vm.isReady());
+        QCOMPARE(sp.probes(), 0);  // no monitor, no ssh: a stopped guest costs one refused connect
+        QVERIFY(sp.qemuStarts.isEmpty());
+    }
+
+    // Connect with the guest stopped: provision it, start QEMU once, and wait for SSH and Docker
+    // through the refusals of a guest that is still booting.
+    void stoppedGuestStartsOnceAndWaitsForDocker() {
+        GuestSpawner sp;
+        reserveBlock();
+        int asked = 0;
+        sp.probe = [&asked](int) { return ++asked <= 2 ? kRefused : kDockerUp; };
+        Log log;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (kvm)"));
+        QCOMPARE(sp.qemuStarts.size(), 1);
+        QCOMPARE(sp.probes(), 3);
+        QCOMPARE(sp.untimedProbes, 0);
+        QVERIFY(log.says(QStringLiteral("starting Remora's Linux guest (kvm, 2048 MB, 2 CPUs)")));
+
+        const QJsonObject st = stateJson();
+        QCOMPARE(st.value(QStringLiteral("pid")).toInteger(), qint64(4242));
+        QCOMPARE(st.value(QStringLiteral("qmpPort")).toInt(), qmpPort_);
+        QCOMPARE(st.value(QStringLiteral("qemuLog")).toString(), GuestSpawner::qemuLog(1));
+        const auto h = managedHost(guestAlias());
+        QVERIFY(h.has_value());
+        QCOMPARE(h->sshPort, sshPort_);
+        QCOMPARE(h->adbLocalFirst, adbPort_);
+
+        const GuestVm::Status status = GuestVm(sp).status();
+        QVERIFY(status.provisioned);
+        QVERIFY(status.running);
+        QCOMPARE(status.pid, qint64(4242));
+        QCOMPARE(status.accel, QStringLiteral("kvm"));
+    }
+
+    // A healthy guest left running by an earlier process (the GUI reopened, the CLI after the
+    // GUI) is used as it is: one monitor probe, one Docker probe, and the same QEMU.
+    void reopenedRunnerReusesTheRunningGuest() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        GuestVm::registerFromState();
+        const auto h = managedHost(guestAlias());
+        QVERIFY(h.has_value());
+        QCOMPARE(h->sshPort, sshPort_);
+        QCOMPARE(h->accelerator, QStringLiteral("whpx"));
+
+        GuestVm vm(sp);
+        const GuestVm::Status st = vm.status();
+        QVERIFY(st.running);
+        QCOMPARE(st.pid, qint64(7331));
+        QVERIFY(vm.isReady());
+        const StepResult r = vm.ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (whpx)"));
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QCOMPARE(sp.probes(), 2);  // isReady's and ensureRunning's
+        QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(7331));
+    }
+
+    // QEMU answers but Docker in it never does: no second QEMU, a wait that ends on its budget,
+    // and Docker's own words in the failure.
+    void dockerUnavailableFailsWithinTheBudget() {
+        GuestSpawner sp;
+        sp.console = kBootedConsole;
+        seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        sp.probe = [](int) { return kNoDaemon; };
+        GuestVm vm(sp, 400);
+        QVERIFY(!vm.isReady());
+        QVERIFY(vm.status().running);
+
+        QElapsedTimer t;
+        t.start();
+        const StepResult r = vm.ensureRunning(guestConfig(), {});
+        const qint64 took = t.elapsed();
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QLatin1String(
+                     "SSH and Docker did not become ready in the Linux guest within")),
+                 qPrintable(r.detail));
+        QVERIFY2(r.stderrTail.contains(QLatin1String("SSH/Docker: Cannot connect to the Docker "
+                                                     "daemon")),
+                 qPrintable(r.stderrTail));
+        QVERIFY(r.stderrTail.contains(QLatin1String("Linux console:\n")));
+        QVERIFY(r.stderrTail.contains(QLatin1String("Starting Docker Daemon")));
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QVERIFY2(took < 400 + 2000, qPrintable(QString::number(took)));
+        QCOMPARE(sp.untimedProbes, 0);
+    }
+
+    // An SSH session that connects and then never answers (issue #7's "Starting" forever): every
+    // probe carries a deadline inside the budget, and the whole wait ends with it.
+    void hungSshProbeIsBoundedByTheBudget() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return ProcResult{124, {}, {}}; };
+        const int budget = 600;
+        QElapsedTimer t;
+        t.start();
+        const StepResult r = GuestVm(sp, budget).ensureRunning(guestConfig(), {});
+        const qint64 took = t.elapsed();
+        QVERIFY(!r.ok);
+        QCOMPARE(sp.untimedProbes, 0);
+        QVERIFY(!sp.probeTimeouts.isEmpty());
+        int spent = 0;
+        for (int ms : sp.probeTimeouts) {
+            QVERIFY2(ms >= 1 && ms <= 8000, qPrintable(QString::number(ms)));
+            spent += ms;
+        }
+        QVERIFY2(spent <= budget + 50, qPrintable(QString::number(spent)));
+        QVERIFY2(took < budget + 2000, qPrintable(QString::number(took)));
+        QVERIFY2(r.stderrTail.contains(QLatin1String(
+                     "The SSH and Docker readiness check timed out.")),
+                 qPrintable(r.stderrTail));
+        QCOMPARE(sp.qemuStarts.size(), 1);
+    }
+
+    // QEMU that exits before the guest exists says why in the user's words where it can.
+    void launcherExitIsExplained_data() {
+        QTest::addColumn<QString>("accel");
+        QTest::addColumn<QString>("qemuLog");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("no WHPX") << QStringLiteral("whpx")
+            << QStringLiteral("qemu-system-x86_64: -accel whpx,kernel-irqchip=off: failed to "
+                              "initialize whpx: No space left on device\n")
+            << QStringLiteral("Windows Hypervisor Platform");
+        QTest::newRow("no accelerator") << QStringLiteral("whpx")
+            << QStringLiteral("qemu-system-x86_64: No accelerator found!\n")
+            << QStringLiteral("Windows Hypervisor Platform");
+        QTest::newRow("no KVM") << QStringLiteral("kvm")
+            << QStringLiteral("Could not access KVM kernel module: Permission denied\n"
+                              "qemu-system-x86_64: failed to initialize kvm: Permission denied\n")
+            << QStringLiteral("QEMU cannot use KVM here");
+        QTest::newRow("anything else") << QStringLiteral("kvm")
+            << QStringLiteral("qemu-system-x86_64: -drive file=data.qcow2: Could not open: "
+                              "Permission denied\n")
+            << QStringLiteral("the guest's QEMU exited at once");
+    }
+    void launcherExitIsExplained() {
+        QFETCH(QString, accel);
+        QFETCH(QString, qemuLog);
+        QFETCH(QString, expected);
+        GuestSpawner sp;
+        reserveBlock();
+        sp.qemuOpensMonitor = false;
+        sp.alive = {false};
+        sp.qemuLogTail = qemuLog;
+        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(expected), qPrintable(r.detail));
+        QCOMPARE(r.stderrTail, qemuLog.trimmed());
+        QCOMPARE(sp.qemuStarts.size(), 1);
+        QCOMPARE(sp.probes(), 0);
+        QVERIFY(!GuestVm(sp).status().running);
+    }
+
+    // QEMU that starts and then dies while Linux boots ends the wait at once, with what QEMU,
+    // SSH and the console last said.
+    void guestThatStopsWhileBootingEndsTheWait() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return kRefused; };
+        sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: terminating on signal 15\n");
+        sp.console = QStringLiteral("[    0.912345] EXT4-fs (vda): mounted filesystem\n");
+        sp.alive = {true, false};  // alive at the start check, gone at the first probe's
+        sp.onProbe = [&sp](int n) {
+            if (n == 1) sp.monitors.back()->shutDown();
+        };
+        QElapsedTimer t;
+        t.start();
+        const StepResult r = GuestVm(sp, 60000).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("the guest stopped while booting"));
+        QVERIFY(t.elapsed() < 10000);
+        QCOMPARE(sp.probes(), 1);
+        QVERIFY(r.stderrTail.contains(QLatin1String("SSH/Docker: ssh: connect to host")));
+        QVERIFY(r.stderrTail.contains(QLatin1String("QEMU:\nqemu-system-x86_64: terminating")));
+        QVERIFY(r.stderrTail.contains(QLatin1String("Linux console:\n[    0.912345] EXT4-fs")));
+        QCOMPARE(sp.qemuStarts.size(), 1);
+    }
+
+    // Issue #7: the WHPX guest's kernel panics in XSAVE setup. Power it off and start it once
+    // more with XSAVE disabled, which boots.
+    void xsavePanicRetriesOnceWithXsaveDisabled() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
+        sp.consoleAfterRetry = kBootedConsole;
+        sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
+        Log log;
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        const auto append = [&sp](int i) {
+            return sp.qemuStarts[i].value(sp.qemuStarts[i].indexOf("-append") + 1);
+        };
+        QVERIFY(!append(0).contains(QLatin1String("clearcpuid=xsave ")) &&
+                !append(0).endsWith(QLatin1String("clearcpuid=xsave")));
+        QVERIFY(append(1).endsWith(QLatin1String(" clearcpuid=xsave")));
+        QVERIFY(sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(log.says(QStringLiteral("Retrying WHPX with XSAVE disabled")));
+        QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(4243));
+        QCOMPARE(stateJson().value(QStringLiteral("qemuLog")).toString(), GuestSpawner::qemuLog(2));
+    }
+
+    // The retry is one retry: a guest that panics with XSAVE off too fails, with the console.
+    void xsavePanicThatRecursFailsAfterOneRetry() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
+        sp.probe = [](int) { return kRefused; };
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("the Linux guest still panicked during CPU "
+                                          "initialization with XSAVE disabled"));
+        QVERIFY(r.stderrTail.contains(QLatin1String("fpu__init_system_xstate+0x1507/0x1630")));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+    }
+
+    // The same console under KVM is not the WHPX fault the retry is for: no retry, and the wait
+    // ends on its budget rather than in a loop of restarts.
+    void xsavePanicUnderKvmIsNotRetried() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
+        sp.probe = [](int) { return kRefused; };
+        const StepResult r = GuestVm(sp, 300).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(sp.qemuStarts.size(), 1);
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(r.stderrTail.contains(QLatin1String("Kernel panic - not syncing")));
+    }
+
+    // Windows without the OpenSSH Client: say what to install before touching anything.
+    void windowsWithoutOpenSshRefusesBeforeStarting() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.hasSsh = false;
+        const StepResult r = GuestVm(sp).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QLatin1String("needs the OpenSSH Client")), qPrintable(r.detail));
+        QVERIFY(sp.calls.isEmpty());
+        QVERIFY(!QFileInfo::exists(GuestVm::stateDir() + QStringLiteral("/state.json")));
+    }
+
+    // A block of ports something else took moves the guest, and a reopened runner finds it where
+    // it went: the profile's adb target is derived from these.
+    void movedPortsAreWhereAReopenedRunnerLooks() {
+        GuestSpawner sp;
+        reserveBlock();
+        QTcpServer squatter;  // answers no QMP, so it is not mistaken for the guest
+        QVERIFY(squatter.listen(QHostAddress::LocalHost, quint16(qmpPort_)));
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QJsonObject st = stateJson();
+        const int moved = st.value(QStringLiteral("sshPort")).toInt();
+        QVERIFY(st.value(QStringLiteral("qmpPort")).toInt() != qmpPort_);
+        QCOMPARE(moved - st.value(QStringLiteral("qmpPort")).toInt(), 1);
+
+        forgetManagedHost(guestAlias());  // a new process starts with an empty registry
+        GuestVm::registerFromState();
+        const auto h = managedHost(guestAlias());
+        QVERIFY(h.has_value());
+        QCOMPARE(h->sshPort, moved);
+        QVERIFY(GuestVm(sp).status().running);
+    }
+};
+
+QTEST_MAIN(TestGuest)
+#include "test_guest.moc"

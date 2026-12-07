@@ -36,8 +36,10 @@ android_version=17
 
 Rules that apply to every key:
 
-- **Every key is optional.** Leave one unset and Remora applies its proven default, so an empty
-  profile still resolves to a bootable instance. Deleting a key returns it to its default.
+- **Every key is optional.** If you omit or remove a key from a profile, Remora inherits the value
+  from `[Defaults]` when it is set there and uses the built-in fallback otherwise. For example, with
+  `audio=true` under `[Defaults]`, write `audio=false` under `[Instance-x]` to turn audio off for `x`.
+  Remove the `audio` line from `[Instance-x]` to inherit `audio=true` from `[Defaults]`.
 - **Lists are space-separated** unless the table says otherwise.
 - **`remora plan` shows what a profile resolves to.** Use it after an edit.
 - **Commands take the profile name as an argument** and fall back to `active_instance`. A name

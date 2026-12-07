@@ -495,6 +495,11 @@ target_link_libraries(test_engine PRIVATE remora_engine remora_store remora_core
 # recognising the host's own keyboard fails here too.
 remora_suite_test(engine)
 
+# Remora's own Linux guest through start, wait and stop, against a loopback QMP monitor.
+add_executable(test_guest tests/test_guest.cpp)
+target_link_libraries(test_guest PRIVATE remora_engine remora_core Qt6::Network Qt6::Test)
+remora_suite_test(guest)
+
 add_executable(test_reddit_session tests/test_reddit_session.cpp)
 target_link_libraries(test_reddit_session PRIVATE remora_core Qt6::Test)
 remora_suite_test(reddit_session)

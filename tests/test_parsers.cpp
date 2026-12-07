@@ -19,6 +19,7 @@ class TestParsers : public QObject {
 private slots:
     void bootCompleted() {
         QVERIFY(parseBootCompleted(fx("getprop_boot.txt")) == std::optional<bool>(true));
+        QVERIFY(parseBootCompleted(QStringLiteral("1\r\n")) == std::optional<bool>(true));
         QVERIFY(parseBootCompleted("0\r\n") == std::optional<bool>(false));
         QVERIFY(!parseBootCompleted("").has_value());
         // A not-yet-set property prints a bare line ending: still unknown, not false.
@@ -461,6 +462,23 @@ private slots:
         QCOMPARE(virt.sysfs, QStringLiteral("/devices/virtual/input/input9"));
     }
 
+    // The name is the chooser's row label. A parenthesised suffix is part of it: a pattern that
+    // stopped at "(" would make keyboards that differ only by their suffix look identical.
+    void inputDevicesKeyboardsKeepsParenthesisedNameSuffix() {
+        const QString dump = QStringLiteral(
+            "I: Bus=0003 Vendor=046d Product=c31c Version=0110\n"
+            "N: Name=\"Desk Keyboard (USB)\"\n"
+            "P: Phys=usb-0000:00:14.0-1/input0\n"
+            "S: Sysfs=/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3\n"
+            "H: Handlers=kbd event3\n"
+            "B: KEY=3f00733fff 0 0 483ffff17aff32d bfd4444600000000 1 130ff38b17d007 "
+            "ffff7bfad9415fff ffbeffdfffefffff fffffffffffffffe\n");
+
+        const QList<KbdIdentity> ks = parseInputDevicesKeyboards(dump);
+        QCOMPARE(ks.size(), 1);
+        QCOMPARE(ks.first().name, QStringLiteral("Desk Keyboard (USB)"));
+    }
+
     void inputDevicesKeyboardsHandlesEmptyAndGarbage() {
         QVERIFY(parseInputDevicesKeyboards(QString()).isEmpty());
         QVERIFY(parseInputDevicesKeyboards(QStringLiteral("not a device dump")).isEmpty());
@@ -642,6 +660,14 @@ private slots:
                  QStringList({"com.foo", "org.bar"}));
     }
 
+    void pmPackagesPreservesNamesSharingPrefix() {
+        const QStringList packages = parsePmPackages(QStringLiteral(
+            "package:com.example.notes\npackage:com.example.notes.widget\n"));
+        QCOMPARE(packages.size(), 2);
+        QVERIFY(packages.contains(QStringLiteral("com.example.notes")));
+        QVERIFY(packages.contains(QStringLiteral("com.example.notes.widget")));
+    }
+
     void pmPackagesSkipsEmptyNames() {
         QCOMPARE(parsePmPackages(QStringLiteral(
                      "package:com.example.one\n"
@@ -650,6 +676,12 @@ private slots:
                      "package:/data/app/x/base.apk=\n"
                      "package:org.example.two\n")),
                  QStringList({"com.example.one", "org.example.two"}));
+    }
+
+    void pmPathsReturnsBaseOnly() {
+        QCOMPARE(parsePmPaths(QStringLiteral(
+                     "package:/data/app/~~x/org.example.paperkite-1/base.apk\n")),
+                 QStringList({"/data/app/~~x/org.example.paperkite-1/base.apk"}));
     }
 
     // The one that actually breaks apps if it is wrong. A Play-installed app is usually SPLIT, and
@@ -717,6 +749,15 @@ private slots:
         QVERIFY(parsePmPaths(QString()).isEmpty());
     }
 
+    void pmPathsKeepsSplitAfterPackagePrefixedNonApk() {
+        QCOMPARE(parsePmPaths(QStringLiteral(
+                     "package:/data/app/com.example.app-1/base.apk\n"
+                     "package:/data/app/com.example.app-1/lib\n"
+                     "package:/data/app/com.example.app-1/split_config.en.apk\n")),
+                 QStringList({"/data/app/com.example.app-1/base.apk",
+                              "/data/app/com.example.app-1/split_config.en.apk"}));
+    }
+
     // adb shell over a pty ends every line with \r\n: untrimmed, no path would pass the .apk
     // filter and every app would read as not installed. A repeated path would be pulled twice into
     // one local file and handed twice to install-multiple, which fails the whole transaction.
@@ -732,10 +773,11 @@ private slots:
     // Each trim guards its own boundary: indentation before the prefix hides the line from the
     // prefix check, and a space after it would ride into the path handed to adb pull.
     void pmPathsTrimsAroundThePrefix() {
+        const QStringList expectedBaseApk({"/data/app/com.foo-1/base.apk"});
         QCOMPARE(parsePmPaths(QStringLiteral("  package:/data/app/com.foo-1/base.apk\n")),
-                 QStringList({"/data/app/com.foo-1/base.apk"}));
+                 expectedBaseApk);
         QCOMPARE(parsePmPaths(QStringLiteral("package:  /data/app/com.foo-1/base.apk\n")),
-                 QStringList({"/data/app/com.foo-1/base.apk"}));
+                 expectedBaseApk);
     }
 
     // The listing is read line by line, not as a block: stopping at the first blank or status

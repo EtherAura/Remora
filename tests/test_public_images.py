@@ -794,8 +794,10 @@ class UpdaterProgressFile(unittest.TestCase):
         try:
             sink('download', 0, 1000)
             deadline = time.monotonic() + 2
-            while not sink.written and time.monotonic() < deadline:
+            initial = {'phase': 'download', 'done': 0, 'total': 1000}
+            while self.state() != initial and time.monotonic() < deadline:
                 time.sleep(0.01)
+            self.assertEqual(self.state(), initial)
             # Three counts inside one interval, then nothing: the read after them has stalled.
             for n in (100, 300, 301):
                 sink('download', n, 1000)
@@ -804,9 +806,10 @@ class UpdaterProgressFile(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(self.state(), {'phase': 'download', 'done': 301, 'total': 1000})
             self.assertLess(time.monotonic() - posted, 1)
-            self.assertEqual([e['done'] for e in sink.written], [0, 301])
         finally:
             sink.close()
+        self.assertFalse(sink.thread.is_alive())
+        self.assertEqual([e['done'] for e in sink.written], [0, 301])
 
     def test_a_burst_is_coalesced_and_its_last_event_still_lands(self):
         sink = Recorder(str(self.dir), interval=0.5)

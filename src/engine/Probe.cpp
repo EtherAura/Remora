@@ -672,11 +672,8 @@ QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     for (const PrereqResult &r :
          checkReadiness(backend, caps, ctx.rc.gpuMode == GpuMode::Host,
                         ctx.rc.networkMode == QLatin1String("macvlan"),
-                        !ctx.rc.sharedInputs.isEmpty(), releaseNeedsAshmem(ctx.rc.androidVersion))) {
-        ts << (r.ok ? "[  ok   ] " : "[MISSING] ") << r.label;
-        if (!r.ok) ts << "  → " << r.remedy;
-        ts << "\n";
-    }
+                        !ctx.rc.sharedInputs.isEmpty(), releaseNeedsAshmem(ctx.rc.androidVersion)))
+        ts << formatPrereqRow(r) << "\n";
 
     ts << "\n## versions\n"
        << "adb: " << first(sp.run({"adb", "version"}, {}, {}).out) << "\n"

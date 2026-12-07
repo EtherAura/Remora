@@ -42,6 +42,10 @@ bool releaseNeedsAshmem(int androidVersion);
 // with no white space. Anything else, including any other driver-type value, is Unknown.
 DockerImageStore parseDockerImageStore(const QString &dockerInfoJson);
 
+// One report row as `remora check` and doctor's readiness section print it, without the newline:
+// "[  ok   ] <label>", or "[MISSING] <label>  → <remedy>". A passing row never shows its remedy.
+QString formatPrereqRow(const PrereqResult &r);
+
 bool isReady(const QVector<PrereqResult> &results);   // every REQUIRED prereq satisfied
 QVector<PrereqResult> blockers(const QVector<PrereqResult> &results);
 

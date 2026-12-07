@@ -492,11 +492,7 @@ static int cmdCheck(const QStringList &a, QTextStream &out) {
     // in the output to contradict that reading (bd remora-4ei.70).
     QTextStream(stderr) << "remora check: " << backendToString(b) << " / instance '" << inst
                         << "'\n";
-    for (const PrereqResult &r : results) {
-        out << (r.ok ? "[  ok   ] " : "[MISSING] ") << r.label;
-        if (!r.ok) out << "  → " << r.remedy;
-        out << "\n";
-    }
+    for (const PrereqResult &r : results) out << formatPrereqRow(r) << "\n";
     // The /data delivery and shape, informational (bd remora-4ei.89): the readiness verdict stays
     // the prereqs' — a refusing shape is the deploy's decision to explain, and it does, below.
     {

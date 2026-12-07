@@ -21,7 +21,10 @@ namespace remora {
 // guest/build.sh produced, and a qemu-system-x86_64 (or a wrapper around one).
 class GuestVm {
 public:
-    explicit GuestVm(Spawner &sp) : sp_(sp) {}
+    // startBudgetMs bounds the wait for SSH and Docker after a start; 0 is the accelerator's own
+    // (3 minutes on a hypervisor, 15 under TCG). Real time, not waitMs: a probe that hangs spends
+    // it too.
+    explicit GuestVm(Spawner &sp, int startBudgetMs = 0) : sp_(sp), startBudgetMs_(startBudgetMs) {}
 
     static QString stateDir();
     static QString imageDir();
@@ -64,6 +67,7 @@ public:
 private:
     StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave);
     Spawner &sp_;
+    int startBudgetMs_;
 };
 
 }  // namespace remora

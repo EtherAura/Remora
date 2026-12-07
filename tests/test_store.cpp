@@ -340,6 +340,50 @@ private slots:
         QVERIFY(loaded.input.cameraDevices->isEmpty());
     }
 
+    void clearingEmptyCameraOverrideRestoresInheritance() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString profile = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/camera_devices");
+        const QString profileKey = QStringLiteral("Instance-x/camera_devices");
+        const QString sharedCameras = QStringLiteral("camera-a camera-b");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(defaultsKey, sharedCameras);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig c;
+        c.input.cameraDevices = QStringList{};
+        saveInstance(path, profile, c);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QVERIFY(s.contains(profileKey));
+            QVERIFY(s.value(profileKey).toString().isEmpty());
+        }
+        RemoraConfig loaded = loadInstance(path, profile);
+        QVERIFY(loaded.input.cameraDevices.has_value());
+        QVERIFY(loaded.input.cameraDevices->isEmpty());
+
+        loaded.input.cameraDevices.reset();
+        saveInstance(path, profile, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QVERIFY(!s.contains(profileKey));
+            QCOMPARE(s.value(defaultsKey).toString(), sharedCameras);
+        }
+        const RemoraConfig inherited = loadInstance(path, profile);
+        const QStringList expected{QStringLiteral("camera-a"), QStringLiteral("camera-b")};
+        QVERIFY(inherited.input.cameraDevices.has_value());
+        QCOMPARE(*inherited.input.cameraDevices, expected);
+    }
+
     // bd remora-6laf.8 — the Google Play option and the terms version it was accepted under
     // persist; the overlay a deploy materialized never does, since it belongs to one base and a
     // saved copy would pin the profile to that base for good.
@@ -649,6 +693,81 @@ private slots:
         QCOMPARE(l.advanced.denylistPackages, c.advanced.denylistPackages);
     }
 
+    void explicitWindowedMirrorOverridesFullscreenDefaultAndClearingInherits() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString profile = QStringLiteral("detached-mirror");
+        const QString defaultKey = QStringLiteral("Defaults/window_fullscreen");
+        const QString profileKey = QStringLiteral("Instance-detached-mirror/window_fullscreen");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(defaultKey, true);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig config;
+        config.mirror.windowFullscreen = false;
+        saveInstance(path, profile, config);
+        {
+            const QSettings s(path, QSettings::IniFormat);
+            QVERIFY(s.contains(profileKey));
+            QCOMPARE(s.value(profileKey).toBool(), false);
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        RemoraConfig reloaded = loadInstance(path, profile);
+        QCOMPARE(reloaded.mirror.windowFullscreen, std::optional<bool>(false));
+
+        reloaded.mirror.windowFullscreen.reset();
+        saveInstance(path, profile, reloaded);
+        {
+            const QSettings s(path, QSettings::IniFormat);
+            QVERIFY(!s.contains(profileKey));
+            QVERIFY(s.contains(defaultKey));
+            QCOMPARE(s.value(defaultKey).toBool(), true);
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        QCOMPARE(loadInstance(path, profile).mirror.windowFullscreen, std::optional<bool>(true));
+    }
+
+    void roundTripsSignedMirrorWindowCoordinates_data() {
+        QTest::addColumn<int>("windowX");
+        QTest::addColumn<int>("windowY");
+        QTest::newRow("above-primary") << 0 << -240;
+        QTest::newRow("left-of-primary") << -640 << 0;
+    }
+
+    void roundTripsSignedMirrorWindowCoordinates() {
+        QFETCH(int, windowX);
+        QFETCH(int, windowY);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString profile = QStringLiteral("mirror");
+
+        RemoraConfig config;
+        config.mirror.windowX = windowX;
+        config.mirror.windowY = windowY;
+        saveInstance(path, profile, config);
+
+        QSettings settings(path, QSettings::IniFormat);
+        const QString xKey = QStringLiteral("Instance-mirror/window_x");
+        const QString yKey = QStringLiteral("Instance-mirror/window_y");
+        QVERIFY(settings.contains(xKey));
+        QVERIFY(settings.contains(yKey));
+        QCOMPARE(settings.value(xKey).toString(), QString::number(windowX));
+        QCOMPARE(settings.value(yKey).toString(), QString::number(windowY));
+
+        const RemoraConfig reloaded = loadInstance(path, profile);
+        QCOMPARE(reloaded.mirror.windowX, std::optional<int>(windowX));
+        QCOMPARE(reloaded.mirror.windowY, std::optional<int>(windowY));
+
+        const RemoraConfig empty = loadInstance(path, QStringLiteral("empty"));
+        QVERIFY(!empty.mirror.windowX.has_value());
+        QVERIFY(!empty.mirror.windowY.has_value());
+    }
+
     void saveInstanceTouchesOnlyItsOwnGroup() {
         QTemporaryDir dir;
         const QString path = rc(dir);
@@ -884,6 +1003,28 @@ private slots:
         QCOMPARE(reloaded.display.dpi, std::optional<int>(320));
     }
 
+    void clearingDisplayDpiOnSaveRemovesOverride() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        RemoraConfig c;
+        c.display.width = 1280;
+        c.display.dpi = 240;
+        saveInstance(path, name, c);
+
+        c = loadInstance(path, name);
+        QCOMPARE(c.display.dpi, std::optional<int>(240));
+        c.display.dpi.reset();
+        saveInstance(path, name, c);
+
+        QSettings s(path, QSettings::IniFormat);
+        QVERIFY(!s.contains(QStringLiteral("Instance-x/dpi")));
+        QCOMPARE(s.value(QStringLiteral("Instance-x/width")).toInt(), 1280);
+        QCOMPARE(s.status(), QSettings::NoError);
+        QVERIFY(loadInstance(path, name).display.dpi == std::nullopt);
+    }
+
     // The resolver turns an unset audio into false, so an explicit false is only distinguishable
     // when [Defaults] turns audio on. Saving false must persist it in the instance group, where it
     // overrides the default; clearing it must remove the key so the default shows through again.
@@ -937,6 +1078,68 @@ private slots:
         const RemoraConfig y = loadInstance(barePath, QStringLiteral("y"));
         QCOMPARE(y.display.width, std::optional<int>(800));
         QCOMPARE(y.mirror.audio, std::optional<bool>());
+    }
+
+    void clearingShortcutModifierOverrideInheritsDefault() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QString sharedKey = QStringLiteral("Defaults/shortcut_mod");
+        const QString instanceKey = QStringLiteral("Instance-x/shortcut_mod");
+        const QString widthKey = QStringLiteral("Instance-x/width");
+        const QString sharedModifier = QStringLiteral("lalt");
+        const QString instanceModifier = QStringLiteral("lctrl");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(sharedKey, sharedModifier);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig c;
+        c.input.shortcutMod = instanceModifier;
+        c.display.width = 1024;
+        saveInstance(path, name, c);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(instanceKey).toString(), instanceModifier);
+            QCOMPARE(s.value(widthKey).toInt(), 1024);
+        }
+
+        RemoraConfig reloaded = loadInstance(path, name);
+        QCOMPARE(reloaded.input.shortcutMod, std::optional<QString>(instanceModifier));
+        reloaded.input.shortcutMod.reset();
+        // A changed sibling key confirms that the second save reached the profile.
+        reloaded.display.width = 1280;
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QVERIFY(!s.contains(instanceKey));
+            QCOMPARE(s.value(sharedKey).toString(), sharedModifier);
+        }
+        QCOMPARE(loadInstance(path, name).input.shortcutMod,
+                 std::optional<QString>(sharedModifier));
+    }
+
+    void loadInstanceWithoutShortcutModifiersLeavesOptionalUnset() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(QStringLiteral("Instance-x/width"), 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        const RemoraConfig loaded = loadInstance(path, QStringLiteral("x"));
+        QCOMPARE(loaded.display.width, std::optional<int>(1024));
+        QVERIFY(!loaded.input.shortcutMod.has_value());
     }
 
     // The loader trims adb_bind and gpu_mode, so a padded value reads cleanly. QSettings quotes a
@@ -1409,6 +1612,21 @@ private slots:
         QCOMPARE(listInstances(path), (QStringList{QStringLiteral("a"), QStringLiteral("b")}));
     }
 
+    void listInstancesSortsNumberedNamesLexicographically() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-studio2/width", 800);
+            s.setValue("Instance-studio10/width", 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        QCOMPARE(listInstances(path),
+                 (QStringList{QStringLiteral("studio10"), QStringLiteral("studio2")}));
+    }
+
     // A first-run or profile-less file must give an empty Run list: the deployment dialog refuses
     // an empty list and the first-profile fallback takes value(0), so a phantom entry (another
     // section, or the dangling active_instance name) would be offered and could not be loaded.
@@ -1428,6 +1646,31 @@ private slots:
         }
         QVERIFY(QFileInfo::exists(path));
         QCOMPARE(listInstances(path), QStringList{});
+    }
+
+    // The Run table and every command that takes a profile name use the listed name as typed: a
+    // spaced, mixed-case name must come back verbatim (not lower-cased, not in an escaped section
+    // form) and load only its own values, not a neighbour's.
+    void spacedMixedCaseProfileNameRoundTripsVerbatim() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        RemoraConfig tablet;
+        tablet.display.width = 1280;
+        saveInstance(path, QStringLiteral("My Tablet"), tablet);
+        RemoraConfig phone;
+        phone.display.width = 720;
+        saveInstance(path, QStringLiteral("Phone"), phone);
+
+        QCOMPARE(listInstances(path),
+                 (QStringList{QStringLiteral("My Tablet"), QStringLiteral("Phone")}));
+        QCOMPARE(loadInstance(path, QStringLiteral("My Tablet")).display.width,
+                 std::optional<int>(1280));
+        QCOMPARE(loadInstance(path, QStringLiteral("Phone")).display.width,
+                 std::optional<int>(720));
+
+        setActiveInstance(path, QStringLiteral("My Tablet"));
+        QCOMPARE(activeInstance(path), QStringLiteral("My Tablet"));
     }
 
     void activeInstanceFallsBackWhenUnset() {

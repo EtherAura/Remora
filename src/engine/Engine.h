@@ -88,6 +88,9 @@ public:
     // The last `lines` lines of a LOCAL file, as `tail -n` prints them; empty when unreadable.
     // Reading a file is impurity like waiting is, so it has a real default the same way.
     virtual QString readTail(const QString &path, int lines);
+    // Where `name` is on this machine's PATH, empty when it is not. A lookup on the real system,
+    // so a fake can be a Windows client without OpenSSH and its refusal is tested on Linux.
+    virtual QString findExecutable(const QString &name);
     // Write a Start-menu shortcut, replacing any at its path; the error, or empty on success. The
     // shell's own IShellLink writes it, so only RealSpawner on Windows can. INERT by default, as
     // mirrors() is: a fake that forgot to override it must not write into a real Start menu.
