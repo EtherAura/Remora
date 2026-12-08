@@ -271,11 +271,15 @@ static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t wi
 	 * stride of at least that width; a row without one or the other is the spoof, so take its size
 	 * from the dma-buf itself and describe it as allocated: rows of exactly 4096 bytes, the same
 	 * bytes in the same order as the row minigbm meant (see gbm_map).
+	 *
+	 * As ABGR8888, not the XBGR8888 it was allocated as: this view exists only to map it, and a
+	 * driver that maps through a staging copy (radeonsi) need not keep an X byte. Every fourth
+	 * byte of a software decoder's frame came back zero on AMD; with alpha every byte is a channel.
 	 */
 	if (drm_format == DRM_FORMAT_R8 && height == 1 && (width == 0 || stride < width)) {
 		const off_t size = lseek(buf_fd, 0, SEEK_END);
 		if (size >= 4096) {
-			drm_format = DRM_FORMAT_XBGR8888;
+			drm_format = DRM_FORMAT_ABGR8888;
 			width = 1024;
 			height = (uint32_t)(size / 4096);
 			stride = 4096;

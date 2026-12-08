@@ -594,6 +594,10 @@ private:
     // destinations that a CPU memcpy through vaDeriveImage would scramble).
     bool vppBlitSurface(VASurfaceID src, VASurfaceID dst, const ui::Size& codedSize,
                         const Rect& visibleRect);
+    // Copy the visible rows of |src| into |frame|'s gralloc buffer on the CPU (vaGetImage, then a
+    // gralloc write lock): exact where the VPP is not (Mesa). False if any step fails.
+    bool cpuCopyToFrame(VASurfaceID src, VideoFrame* frame, const ui::Size& codedSize,
+                        const Rect& visibleRect);
     // Copy the decoded NV12 |srcSurface| into |frame|'s gralloc buffer, using
     // VA (import the frame as a surface + vaDeriveImage) to obtain a writable
     // mapping with a driver-reported layout.

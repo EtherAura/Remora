@@ -15,6 +15,8 @@
 #include <algorithm>
 
 #include <C2AllocatorGralloc.h>
+#include <hardware/gralloc.h>
+#include <ui/GraphicBuffer.h>
 #include <base/bind.h>
 #include <base/memory/ptr_util.h>
 #include <log/log.h>
@@ -965,8 +967,15 @@ bool VaapiVideoDecoder::ensureVAContextForGeometry(const ui::Size& codedSize, co
     // smaller picture into the top-left of the larger surfaces; the DPB is
     // cleared by the IDR that accompanies every resolution change, and pending
     // outputs from the previous size stay valid (their surfaces aren't freed).
-    const ui::Size wantCtx(std::max({codedW, mContextSize.width, kOutputPoolHintWidth}),
-                           std::max({codedH, mContextSize.height, kOutputPoolHintHeight}));
+    //
+    // Not on Mesa (bd remora-9roj). radeonsi hands UVD the context's width as the picture's, so a
+    // 1280x720 stream in the 1920x1088 hint context came out right for its first row of
+    // macroblocks and shifted garbage below it (HEVC: not one row). There the context is the coded
+    // size exactly and is rebuilt when that changes, which is what every other VA client does.
+    const ui::Size wantCtx = mDevice->contextSizeIsPictureSize()
+            ? ui::Size(codedW, codedH)
+            : ui::Size(std::max({codedW, mContextSize.width, kOutputPoolHintWidth}),
+                       std::max({codedH, mContextSize.height, kOutputPoolHintHeight}));
     if (mVAContext != VA_INVALID_ID && wantCtx.width == mContextSize.width &&
         wantCtx.height == mContextSize.height) {
         return true;
@@ -2473,6 +2482,55 @@ bool VaapiVideoDecoder::vppBlitSurface(VASurfaceID src, VASurfaceID dst,
     return ok;
 }
 
+bool VaapiVideoDecoder::cpuCopyToFrame(VASurfaceID src, VideoFrame* frame,
+                                       const ui::Size& codedSize, const Rect& visibleRect) {
+    ATRACE_CALL();
+    VADisplay dpy = mDevice->display();
+    const int width = std::min<int>(codedSize.width, visibleRect.getWidth());
+    const int height = std::min<int>(codedSize.height, visibleRect.getHeight());
+
+    VAImageFormat format = {};
+    format.fourcc = VA_FOURCC_NV12;
+    format.byte_order = VA_LSB_FIRST;
+    format.bits_per_pixel = 12;
+    VAImage image;
+    if (vaCreateImage(dpy, &format, width, height, &image) != VA_STATUS_SUCCESS) return false;
+    void* pixels = nullptr;
+    bool ok = vaGetImage(dpy, src, 0, 0, width, height, image.image_id) == VA_STATUS_SUCCESS &&
+              vaMapBuffer(dpy, image.buf, &pixels) == VA_STATUS_SUCCESS;
+
+    if (ok) {
+        const C2ConstGraphicBlock& block = frame->getGraphicBlock();
+        uint32_t w, h, fmt, stride, igbpSlot, generation;
+        uint64_t usage, igbpId;
+        _UnwrapNativeCodec2GrallocMetadata(block.handle(), &w, &h, &fmt, &usage, &stride,
+                                           &generation, &igbpId, &igbpSlot);
+        native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block.handle());
+        sp<GraphicBuffer> buffer = new GraphicBuffer(handle, GraphicBuffer::CLONE_HANDLE, w, h,
+                                                     fmt, 1, usage, stride);
+        native_handle_delete(handle);
+        android_ycbcr ycbcr = {};
+        ok = buffer->lockYCbCr(GRALLOC_USAGE_SW_WRITE_OFTEN, &ycbcr) == OK && ycbcr.y &&
+             ycbcr.chroma_step == 2;
+        if (ok) {
+            const uint8_t* s = static_cast<const uint8_t*>(pixels);
+            uint8_t* y = static_cast<uint8_t*>(ycbcr.y);
+            uint8_t* uv = static_cast<uint8_t*>(std::min(ycbcr.cb, ycbcr.cr));
+            for (int row = 0; row < height; ++row)
+                memcpy(y + row * ycbcr.ystride, s + image.offsets[0] + row * image.pitches[0],
+                       width);
+            const int chromaWidth = (width + 1) & ~1;  // interleaved CbCr pairs
+            for (int row = 0; row < (height + 1) / 2; ++row)
+                memcpy(uv + row * ycbcr.cstride, s + image.offsets[1] + row * image.pitches[1],
+                       chromaWidth);
+        }
+        buffer->unlock();
+    }
+    if (pixels) vaUnmapBuffer(dpy, image.buf);
+    vaDestroyImage(dpy, image.image_id);
+    return ok;
+}
+
 bool VaapiVideoDecoder::copySurfaceToFrame(VASurfaceID srcSurface, VideoFrame* frame,
                                            const ui::Size& codedSize, const Rect& visibleRect) {
     ATRACE_CALL();
@@ -2482,6 +2540,13 @@ bool VaapiVideoDecoder::copySurfaceToFrame(VASurfaceID srcSurface, VideoFrame* f
     if (status != VA_STATUS_SUCCESS) {
         ALOGE("vaSyncSurface failed: %s", vaErrorStr(status));
         return false;
+    }
+
+    // Where the VPP is not a copy (Mesa: it rounds through RGB and resamples chroma, bd
+    // remora-9roj), copy on the CPU instead: there the gralloc buffer comes from the same device
+    // and maps like any other. The blit below stays the fallback.
+    if (!mDevice->vppCopyIsExact() && cpuCopyToFrame(srcSurface, frame, codedSize, visibleRect)) {
+        return true;
     }
 
     // Import the destination gralloc buffer as a VA surface (with its true

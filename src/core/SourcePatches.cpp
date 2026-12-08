@@ -150,7 +150,12 @@ const QVector<SourcePatch> &sourcePatches() {
           // reader of a hardware-decoded frame to the wrong bytes: exact luma, garbage chroma
           // (bd remora-9roj). The local wrapper exports remora_gbm_wrapper_local; with it present
           // the planes stay tight. The prebuilt vtest wrapper lacks it, so NVIDIA is unchanged.
-          "0014-gbm_mesa-re-stack-YUV-planes-only-for-the-vtest-wrapper.patch"},
+          "0014-gbm_mesa-re-stack-YUV-planes-only-for-the-vtest-wrapper.patch",
+          // radeonsi before GFX9 checks an imported plane against rows padded to 256 bytes, not
+          // the pitch the import names, so the decoder's tight 1920x1088 NV12 output buffer was
+          // 69632 bytes short and its VA import failed. Under the local wrapper the allocation
+          // gets that tail room; the layout every reader sees is unchanged.
+          "0015-gbm_mesa-tail-room-for-drivers-that-pad-plane-rows.patch"},
          false, false, "gpu", {17}, {.venus = true}},
         // ITS OWN ENTRY, not a fourth file in the minigbm_rendernode series, for two reasons. The
         // series resolves per version and the -a<ver> directory REPLACES the shared one rather than

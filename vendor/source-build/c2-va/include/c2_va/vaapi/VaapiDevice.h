@@ -39,6 +39,15 @@ public:
     // device, as reported by vaQueryConfigProfiles() / vaQueryConfigEntrypoints().
     bool supportsProfileVLD(VAProfile profile) const;
 
+    // True for Mesa's VA drivers: they decode at the size of the VA context, not the size the
+    // picture parameters give, so a context larger than the picture misplaces every row of
+    // macroblocks after the first. iHD reads the picture parameters.
+    bool contextSizeIsPictureSize() const { return mContextSizeIsPictureSize; }
+
+    // False for Mesa's VA drivers: their video processing takes YUV through RGB (and resamples
+    // chroma) even between two identical NV12 surfaces, so a VPP blit is close but not a copy.
+    bool vppCopyIsExact() const { return !mContextSizeIsPictureSize; }
+
 private:
     VaapiDevice(int drmFd, VADisplay display, std::string renderNodePath);
 
@@ -49,6 +58,7 @@ private:
     int mDrmFd = -1;
     VADisplay mDisplay = nullptr;
     std::string mRenderNodePath;
+    bool mContextSizeIsPictureSize = false;
 };
 
 }  // namespace android

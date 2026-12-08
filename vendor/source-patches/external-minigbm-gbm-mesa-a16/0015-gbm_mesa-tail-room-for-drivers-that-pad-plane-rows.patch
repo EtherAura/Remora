@@ -1,0 +1,41 @@
+diff --git a/gbm_mesa_driver/gbm_mesa_internals.cpp b/gbm_mesa_driver/gbm_mesa_internals.cpp
+--- a/gbm_mesa_driver/gbm_mesa_internals.cpp
++++ b/gbm_mesa_driver/gbm_mesa_internals.cpp
+@@ -710,6 +710,28 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t
+ 
+ 		bo_layout_ready = true;
+ 		bo->meta.total_size = ALIGN(bo->meta.total_size, size_align);
++
++		/*
++		 * TAIL ROOM FOR A DRIVER THAT PADS ROWS (bd remora-9roj). radeonsi before GFX9 checks an
++		 * imported plane against the size it would give that plane itself, rows padded to 256
++		 * bytes, not against the pitch the import names. The decoder's 1920x1088 NV12 output, laid
++		 * out tight here, came up 69632 bytes short for its chroma plane, and the VA driver
++		 * refused it ("resource allocation failed"); the same layout imports from a bo with the
++		 * room. Only the allocation grows: offsets, strides and total_size stay as laid out. Under
++		 * the local wrapper only, where the planes are tight (0014): radeonsi is never behind the
++		 * vtest one.
++		 */
++		uint32_t alloc_size = bo->meta.total_size;
++		for (size_t plane = 0; !drv->restack_yuv_planes &&
++				       plane < drv_num_planes_from_format(format);
++		     plane++) {
++			const uint32_t stride = bo->meta.strides[plane];
++			if (!stride)
++				continue;
++			const uint32_t rows = DIV_ROUND_UP(bo->meta.sizes[plane], stride);
++			alloc_size = MAX(alloc_size, bo->meta.offsets[plane] + ALIGN(stride, 256) * rows);
++		}
++
+ 		/*
+ 		 * SPOOF AS 32-BIT RGB, NOT R8 (bd remora-e5x.36). The spoofed format is
+ 		 * arbitrary — it exists only to carry total_size bytes, and the real
+@@ -727,7 +749,7 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t
+ 		 * that and cover the same bytes at 4 per pixel.
+ 		 */
+ 		alloc_args.drm_format = DRM_FORMAT_XBGR8888;
+-		alloc_args.width = DIV_ROUND_UP(bo->meta.total_size, 4);
++		alloc_args.width = DIV_ROUND_UP(alloc_size, 4);
+ 		alloc_args.height = 1;
+ 		alloc_args.force_linear = true;
+ 

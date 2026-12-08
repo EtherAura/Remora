@@ -4,8 +4,10 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.os.Build;
 import android.view.Surface;
 
 import java.io.DataInputStream;
@@ -23,6 +25,21 @@ final class Streams {
     private Streams() {}
 
     /** Whether this phone decodes H.265 in hardware — what the session asks for if so. */
+    /**
+     * Whether the decoder has a low-latency mode. Asked for one it lacks, a decoder may refuse to
+     * be configured at all: Qualcomm's OMX AVC decoder on Android 11 (an LG V20) did, and no
+     * session showed a picture.
+     */
+    private static boolean lowLatency(MediaCodec codec, String mime) {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        try {
+            return codec.getCodecInfo().getCapabilitiesForType(mime).isFeatureSupported(
+                    MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     static boolean hasHevcDecoder() {
         for (android.media.MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS)
                 .getCodecInfos()) {
@@ -62,7 +79,7 @@ final class Streams {
                         }
                         codec = MediaCodec.createDecoderByType(mime);
                         MediaFormat f = MediaFormat.createVideoFormat(mime, w, h);
-                        f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                        if (lowLatency(codec, mime)) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                         codec.configure(f, surface, null, 0);
                         codec.start();
                         break;

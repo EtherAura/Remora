@@ -15,6 +15,7 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.Collections;
@@ -31,6 +32,9 @@ final class SessionControls extends ViewGroup {
 
     private final SharedPreferences prefs;
     private final ImageView handle;
+    // The panel's rows, in a card that scrolls when they are taller than the screen, as a phone
+    // on its side is.
+    private final ScrollView card;
     private final LinearLayout panel;
     private final int slop;
     private boolean right;
@@ -64,29 +68,33 @@ final class SessionControls extends ViewGroup {
 
         panel = new LinearLayout(c);
         panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable card = new GradientDrawable();
-        card.setColor(0xEB202124);
-        card.setCornerRadius(dp(14));
-        panel.setBackground(card);
         panel.setPadding(0, dp(6), 0, dp(6));
-        panel.setElevation(dp(8));
         panel.setMinimumWidth(dp(220));
         panel.setClickable(true);  // a tap between its rows is the panel's, not one beside it
-        panel.setVisibility(GONE);
-        addView(panel, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        card = new ScrollView(c);
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(0xEB202124);
+        shape.setCornerRadius(dp(14));
+        card.setBackground(shape);
+        card.setClipToOutline(true);
+        card.setElevation(dp(8));
+        card.addView(panel, new ScrollView.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        card.setVisibility(GONE);
+        addView(card, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
     }
 
     boolean isOpen() {
-        return panel.getVisibility() == VISIBLE;
+        return card.getVisibility() == VISIBLE;
     }
 
     void open() {
-        panel.setVisibility(VISIBLE);
+        card.setVisibility(VISIBLE);
         handle.setAlpha(1f);
     }
 
     void close() {
-        panel.setVisibility(GONE);
+        card.setVisibility(GONE);
         handle.setAlpha(0.6f);
     }
 
@@ -210,7 +218,7 @@ final class SessionControls extends ViewGroup {
         int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
         setMeasuredDimension(w, h);
         int margin = dp(8);
-        for (View child : new View[] {handle, panel}) {
+        for (View child : new View[] {handle, card}) {
             LayoutParams lp = child.getLayoutParams();
             child.measure(spec(lp.width, w - 2 * margin), spec(lp.height, h - 2 * margin));
         }
@@ -231,11 +239,11 @@ final class SessionControls extends ViewGroup {
         // Dragging the handle along the edge must not be read as the system's Back swipe.
         setSystemGestureExclusionRects(
                 Collections.singletonList(new Rect(hx, hy, hx + hw, hy + hh)));
-        if (panel.getVisibility() == GONE) return;
-        int pw = panel.getMeasuredWidth(), ph = panel.getMeasuredHeight();
+        if (card.getVisibility() == GONE) return;
+        int pw = card.getMeasuredWidth(), ph = card.getMeasuredHeight();
         int px = clamp(right ? hx - margin - pw : hx + hw + margin, margin, w - margin - pw);
         int py = clamp(hy + hh / 2 - ph / 2, margin, h - margin - ph);
-        panel.layout(px, py, px + pw, py + ph);
+        card.layout(px, py, px + pw, py + ph);
     }
 
     private static int clamp(int v, int lo, int hi) {

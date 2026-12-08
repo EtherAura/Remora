@@ -16,6 +16,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -301,7 +302,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         // A session is a screen being watched: the phone must not sleep under it. The session
         // survives the screen going off (see the class comment), but a picture that goes dark
         // while someone is reading it is still wrong.
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         immersive();
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -469,6 +470,17 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void immersive() {
+        // The whole screen, the camera's cutout too: with the bars hidden, Android before 15 keeps
+        // a window out of the cutout's band unless it asks, and the remote screen came out that
+        // much short and stretched to fit (seen on a Galaxy S20 on Android 13: 74 px).
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        int mode = Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        if (lp.layoutInDisplayCutoutMode != mode) {
+            lp.layoutInDisplayCutoutMode = mode;
+            getWindow().setAttributes(lp);
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             if (getWindow().getInsetsController() != null)

@@ -1550,11 +1550,17 @@ bool VaapiVideoEncoder::renderFrameParams(FrameType type, bool keyFrame, VASurfa
         if (keyFrame && !render(VAEncSequenceParameterBufferType, sizeof(seq), &seq, "seq"))
             return false;
         if (!renderRateControl(buffers)) return false;
+        // The picture parameters BEFORE the packed headers (bd remora-9roj). Mesa parses a packed
+        // slice header the moment it is rendered, and whether an IDR slice carries idr_pic_id is
+        // read from the picture type the picture parameters set. Rendered after, the IDR's header
+        // was parsed as a P frame's, ran off its end, and Mesa spun forever reading the zeros past
+        // it (vl_rbsp_ue): the AMD encoder never produced a frame. iHD reads all of it at
+        // vaEndPicture, so the order is free there.
+        if (!render(VAEncPictureParameterBufferType, sizeof(pic), &pic, "pic")) return false;
         if (mPackedHeaders &&
             !renderPackedH264Headers(seq, pic, slice, type, /*includeParamSets=*/keyFrame,
                                      buffers))
             return false;
-        if (!render(VAEncPictureParameterBufferType, sizeof(pic), &pic, "pic")) return false;
         return render(VAEncSliceParameterBufferType, sizeof(slice), &slice, "slice");
     }
 
@@ -1569,10 +1575,11 @@ bool VaapiVideoEncoder::renderFrameParams(FrameType type, bool keyFrame, VASurfa
     if (keyFrame && !render(VAEncSequenceParameterBufferType, sizeof(seq), &seq, "seq"))
         return false;
     if (!renderRateControl(buffers)) return false;
+    // Same order as H.264, for the same reason: Mesa parses packed headers on render.
+    if (!render(VAEncPictureParameterBufferType, sizeof(pic), &pic, "pic")) return false;
     if (mPackedHeaders &&
         !renderPackedHEVCHeaders(seq, pic, slice, type, /*includeParamSets=*/keyFrame, buffers))
         return false;
-    if (!render(VAEncPictureParameterBufferType, sizeof(pic), &pic, "pic")) return false;
     return render(VAEncSliceParameterBufferType, sizeof(slice), &slice, "slice");
 }
 

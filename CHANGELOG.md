@@ -40,6 +40,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   Remora uses for the profile's own app windows.
 - A pairing code made on Windows no longer starts with an address no phone can reach: an IPv6
   site-local one, named after the loopback interface.
+- The phone app shows a picture on phones whose video decoder has no low-latency mode. It asked
+  for one regardless, and a decoder that lacks it may refuse to start: on an LG V20 with Android
+  11 every app closed as soon as it opened.
+- On a phone older than Android 15 with a camera cutout, the app's screen now uses the whole
+  phone screen. It stopped short of the cutout's band and was stretched to fit (on a Galaxy S20,
+  74 pixels).
+- The session panel scrolls when it is taller than the screen. With the phone on its side, its last
+  items, *End session* among them, could not be reached.
 - A profile's `ro_overrides` take effect on Android 17. Each entry reached Android as
   `ro.boot.ro.<key>`, which nothing reads, so none of them changed anything. It now sets
   `ro.<key>` itself, over the image's own value. The fix is in the image, so it needs a rebuilt
@@ -55,6 +63,13 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   On Intel, video the hardware decodes into memory has the right colours as well: the decoder
   writes each frame's colour straight after its brightness, and the frame told apps to look
   further on. Images need to be rebuilt to pick up the fix.
+- On AMD graphics, video decoded in hardware is right. Each H.264 picture came out right only
+  for its top strip, garbled below it, and H.265 not at all, because the decoder worked at its
+  largest picture size whatever the video's own; an app decoding video into memory got an
+  error instead. Images need to be rebuilt to pick up the fix.
+- On AMD graphics, Android's hardware video encoders work: H.264 and H.265 encoding stopped
+  at the first frame, so a mirror or a phone using them got no picture. Images need to be
+  rebuilt to pick up the fix.
 
 ### Changed
 

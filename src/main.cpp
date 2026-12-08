@@ -1474,14 +1474,17 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             chosen->insert(key, video);
             return video;
         };
-        if (sources.startHostAgent) {
-            QLocalSocket probe;
-            link::connectHostAgent(&probe, sources.hostAgentSocket, sources.startHostAgent);
-        }
         link::LinkServer server(sources);
         if (!server.listen(port, &why)) {
             err << "remora link: " << why << "\n";
             return 1;
+        }
+        // Started once phones can come in, not before: a link that refuses to serve leaves no agent
+        // behind it. No wait here; whatever asks for this computer's apps first waits for it.
+        if (sources.startHostAgent) {
+            QLocalSocket probe;
+            probe.connectToServer(sources.hostAgentSocket);
+            if (!probe.waitForConnected(300)) sources.startHostAgent();
         }
         out << "remora link: serving paired phones on port " << port << " (fingerprint "
             << link::hostFingerprint(&why).left(16) << "…)\n";

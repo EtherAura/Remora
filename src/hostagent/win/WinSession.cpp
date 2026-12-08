@@ -124,7 +124,15 @@ bool WinSession::start(QString *error) {
             if (*pid) pids_.insert(*pid);
             launchedPid_ = *pid;
         } else {
-            for (const Hwnd w : std::as_const(ours_)) place(w);
+            // Placed again once Windows has laid the new monitor out, as after a resize: placed
+            // at once, a window is placed by the layout before it.
+            auto placeAll = [this] {
+                if (ended_) return;
+                for (const Hwnd w : std::as_const(ours_)) place(w);
+            };
+            placeAll();
+            QTimer::singleShot(500, this, placeAll);
+            QTimer::singleShot(1500, this, placeAll);
             activate(*ours_.cbegin());
             if (!pids_.isEmpty()) launchedPid_ = *pids_.cbegin();
             qInfo("host agent: session %u: took back %lld window(s) parked on the desk", id_,

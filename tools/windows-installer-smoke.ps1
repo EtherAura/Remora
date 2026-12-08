@@ -277,7 +277,9 @@ Invoke-Stage 'virtual-display' -Optional {
     $path = (Get-ItemProperty 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver' -ErrorAction SilentlyContinue).VDDPATH
     $expected = Join-Path $InstallDir 'vdd'
     if ($script:vddBefore -eq 0 -and $path -ne $expected) { throw "the driver's settings are at '$path', not $expected" }
-    $settings = Join-Path $expected 'vdd_settings.xml'
+    # A driver set up before this install keeps the settings it had, wherever they are.
+    if (-not $path) { throw 'the driver names no settings folder (VDDPATH)' }
+    $settings = Join-Path $path 'vdd_settings.xml'
     $modes = @(Select-String -LiteralPath $settings -Pattern '<resolution>').Count
     if ($modes -lt 1 -or $modes -gt 48) { throw "$settings holds $modes modes (1 to 48 work)" }
     $after = Get-SignPathPublishers
@@ -376,6 +378,12 @@ function Test-PhoneLink([string]$Tag, [string]$Exe, [int]$Port) {
         try { $tcp.Connect('127.0.0.1', $Port); $listening = $tcp.Connected } catch { } finally { $tcp.Dispose() }
     }
     if (-not $serve.HasExited) { & taskkill.exe /T /F /PID $serve.Id 2>&1 | Out-Null; $null = $serve.WaitForExit(15000) }
+    # The link starts this computer's agent beside it, which outlives the link by design: stopped
+    # here, or it holds the folder's DLLs (a copy could not be deleted) and the profile's log.
+    $dir = Split-Path -Parent $Exe
+    Get-Process remora-host-agent -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $null = $_.WaitForExit(15000) }
     $serveText = ((Read-Shared $out) + "`n" + (Read-Shared $err)).Trim()
     Save-Bounded $serveText (Join-Path $Logs "$Tag-link-serve.txt")
     [pscustomobject]@{

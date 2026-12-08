@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -108,7 +109,11 @@ std::unique_ptr<VaapiDevice> VaapiDevice::tryCreateOnNode(const char* path) {
 }
 
 VaapiDevice::VaapiDevice(int drmFd, VADisplay display, std::string renderNodePath)
-      : mDrmFd(drmFd), mDisplay(display), mRenderNodePath(std::move(renderNodePath)) {}
+      : mDrmFd(drmFd), mDisplay(display), mRenderNodePath(std::move(renderNodePath)) {
+    const char* vendor = vaQueryVendorString(mDisplay);
+    mContextSizeIsPictureSize = vendor && strstr(vendor, "Mesa Gallium") != nullptr;
+    ALOGI("VA driver: %s", vendor ? vendor : "(unknown)");
+}
 
 VaapiDevice::~VaapiDevice() {
     if (mDisplay) {
