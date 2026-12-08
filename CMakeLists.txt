@@ -230,6 +230,22 @@ if(WIN32)
     target_sources(remora-gui PRIVATE "${CMAKE_BINARY_DIR}/remora-gui.rc")
     qt_add_resources(remora-gui remora_gui_branding PREFIX "/remora" BASE packaging/windows
         FILES packaging/windows/io.github.EtherAura.Remora.ico)
+    # This PC's own apps for a paired phone (bd remora-cwgw): the Windows host agent, which
+    # `remora link serve` starts beside itself. Its own program, as on Linux, so its COM state,
+    # windows and capture never share a process with the workspace.
+    add_executable(remora-host-agent WIN32
+        src/hostagent/win/WinMain.cpp
+        src/hostagent/win/WinAgent.cpp
+        src/hostagent/win/WinApps.cpp
+        src/hostagent/win/WinAudio.cpp
+        src/hostagent/win/WinClipboard.cpp
+        src/hostagent/win/WinMonitor.cpp
+        src/hostagent/win/WinSession.cpp
+        src/hostagent/win/WinStream.cpp
+        src/hostagent/win/WinWindows.cpp)
+    target_include_directories(remora-host-agent PRIVATE src)
+    target_link_libraries(remora-host-agent PRIVATE remora_core Qt6::Core Qt6::Gui Qt6::Network
+        PkgConfig::FFMPEG ole32 shell32 uuid user32 gdi32 d3d11 dxgi dwmapi mmdevapi)
 endif()
 
 # --- vendored native helpers (vendor/native) ---

@@ -330,6 +330,9 @@ QByteArray listAppsReply(const QByteArray &listing);
 // A media stream's records (§2), for an agent that produces one itself rather than relaying an
 // encoder's: START, CONFIG (codec configuration — for Opus the OpusHead), FRAME.
 QByteArray streamStartRecord(quint8 codec);
+// FORMAT: the video's size, after START and again whenever the encoder restarts. `resized`: the size
+// follows a client RESIZE.
+QByteArray streamFormatRecord(quint32 width, quint32 height, bool resized = false);
 QByteArray streamConfigRecord(const QByteArray &config);
 QByteArray streamFrameRecord(quint64 ptsUs, bool keyFrame, const QByteArray &data);
 // END: the last record of a media stream (§2).

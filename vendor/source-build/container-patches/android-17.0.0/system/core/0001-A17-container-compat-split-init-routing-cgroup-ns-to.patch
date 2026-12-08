@@ -1,30 +1,34 @@
-From 2b7f574ac689515e69af56ec7f98238d81efa742 Mon Sep 17 00:00:00 2001
+From 0bbd7c25a3df69ce84cd7042de2883650df78c36 Mon Sep 17 00:00:00 2001
 From: Remora <noreply@localhost>
 Date: Tue, 21 Jul 2026 12:11:15 -0400
 Subject: [PATCH] A17 container-compat: split-init routing, cgroup ns +
  tolerance, first-stage-mount skip, direct /dev/ashmem, selinux context
  short-circuit, init.rc/ueventd
 
+Every first-stage change is under REMORA_CONTAINER, which only /system/bin/init carries: the
+ramdisk's init on a real boot keeps the stock first stage (tmpfs /dev, fatal setup errors,
+first-stage mount, selinux_setup). The container's first stage creates /dev/.remora-container,
+the marker every container-only behaviour in the system image keys off (Remora ADR-0003).
+
 Change-Id: I6844cfa71728d2a05e1ad52cb79f642cad425014
 ---
- init/Android.bp                            |  8 +++++
- init/first_stage_init.cpp                  | 34 ++++++++++++++++++----
- init/main.cpp                              |  7 ++++-
- init/property_service.cpp                  |  2 ++
- init/service.cpp                           |  2 ++
- init/service_utils.cpp                     |  5 ++++
- libcutils/ashmem-dev.cpp                   |  4 ++-
- libprocessgroup/profiles/cgroups.json      |  9 ++++--
- libprocessgroup/setup/cgroup_map_write.cpp | 20 +++++++++----
- rootdir/init.rc                            |  6 ++--
+ init/Android.bp                            |  8 +++
+ init/first_stage_init.cpp                  | 57 +++++++++++++++++++++-
+ init/main.cpp                              |  7 ++-
+ init/service.cpp                           |  2 +
+ init/service_utils.cpp                     |  5 ++
+ libcutils/ashmem-dev.cpp                   |  4 +-
+ libprocessgroup/profiles/cgroups.json      |  9 ++--
+ libprocessgroup/setup/cgroup_map_write.cpp | 20 ++++++--
+ rootdir/init.rc                            |  6 ++-
  rootdir/ueventd.rc                         |  3 --
- 11 files changed, 80 insertions(+), 20 deletions(-)
+ 10 files changed, 104 insertions(+), 17 deletions(-)
 
 diff --git a/init/Android.bp b/init/Android.bp
-index 2783c9b..1e73410 100644
+index 703542f34..71627bae5 100644
 --- a/init/Android.bp
 +++ b/init/Android.bp
-@@ -333,6 +333,14 @@ cc_binary {
+@@ -337,6 +337,14 @@ cc_binary {
      defaults: ["init_second_stage_defaults"],
      static_libs: ["libinit"],
      visibility: ["//visibility:any_system_partition"],
@@ -40,7 +44,7 @@ index 2783c9b..1e73410 100644
          "init.rc",
          "ueventd.rc",
 diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
-index 8b94699..5b767fc 100644
+index 8b9469906..bb6d10d46 100644
 --- a/init/first_stage_init.cpp
 +++ b/init/first_stage_init.cpp
 @@ -33,9 +33,13 @@
@@ -57,56 +61,77 @@ index 8b94699..5b767fc 100644
  #include <android-base/stringify.h>
  #include <android-base/stringprintf.h>
  #include <android/avf_cc_flags.h>
-@@ -349,10 +353,11 @@ int FirstStageMain(int argc, char** argv) {
+@@ -349,10 +353,33 @@ int FirstStageMain(int argc, char** argv) {
      CHECKCALL(setenv("PATH", _PATH_DEFPATH, 1));
      // Get the basic filesystem setup we need put together in the initramdisk
      // on / and then we'll let the rc file figure out the rest.
--    CHECKCALL(mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755"));
++#ifdef REMORA_CONTAINER
++    // Only /system/bin/init carries REMORA_CONTAINER, and only the container runs it without a
++    // stage argument; a real boot's ramdisk init is built without it and keeps the stock path.
++    // The container's /dev is docker's own tmpfs, already populated, so it is not mounted again.
++    //
++    // The marker: every container-only behaviour compiled into the system image keys off this
++    // file, which any process in the container can see, including one started by docker exec.
++    // It lives in the container's /dev, so it never reaches the host, and nothing on a real boot
++    // creates it.
++    {
++        int marker = open("/dev/.remora-container", O_WRONLY | O_CREAT | O_CLOEXEC, 0444);
++        if (marker < 0) {
++            errors.emplace_back("create /dev/.remora-container failed", errno);
++        } else {
++            close(marker);
++        }
++    }
++#else
+     CHECKCALL(mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755"));
++#endif
      CHECKCALL(mkdir("/dev/pts", 0755));
      CHECKCALL(mkdir("/dev/socket", 0755));
      CHECKCALL(mkdir("/dev/dm-user", 0755));
++#ifdef REMORA_CONTAINER
 +    mount("/system/etc", "/etc", "none", MS_BIND, NULL);  // container cgroup fix
 +    unshare(CLONE_NEWCGROUP);                             // own cgroup ns in the container
++#endif
      CHECKCALL(mount("devpts", "/dev/pts", "devpts", 0, NULL));
  #define MAKE_STR(x) __STRING(x)
      CHECKCALL(mount("proc", "/proc", "proc", 0, "hidepid=2,gid=" MAKE_STR(AID_READPROC)));
-@@ -419,7 +424,8 @@ int FirstStageMain(int argc, char** argv) {
+@@ -419,7 +446,11 @@ int FirstStageMain(int argc, char** argv) {
          for (const auto& [error_string, error_errno] : errors) {
              LOG(ERROR) << error_string << " " << strerror(error_errno);
          }
--        LOG(FATAL) << "Init encountered errors starting first stage, aborting";
++#ifndef REMORA_CONTAINER
+         LOG(FATAL) << "Init encountered errors starting first stage, aborting";
++#endif
 +        // Some first-stage setup steps legitimately fail in a container (already-present
 +        // /dev, /proc, etc.) — don't abort PID1 over them.
      }
  
      LOG(INFO) << "init first stage started!";
-@@ -538,6 +544,10 @@ int FirstStageMain(int argc, char** argv) {
+@@ -538,6 +569,10 @@ int FirstStageMain(int argc, char** argv) {
          if (!fsm) {
              fsm = CreateFirstStageMount(cmdline);
          }
 +        // The container is system-as-root — /system and /vendor are already the container
 +        // rootfs, so there is no ramdisk first-stage mount to do. Skip it entirely instead of
 +        // FATAL-aborting when CreateFirstStageMount/DoFirstStageMount can't run.
-+#if 0
++#ifndef REMORA_CONTAINER
          if (!fsm) {
              LOG(FATAL) << "FirstStageMount not available";
          }
-@@ -549,8 +559,9 @@ int FirstStageMain(int argc, char** argv) {
-         }
- 
+@@ -551,6 +586,7 @@ int FirstStageMain(int argc, char** argv) {
          if (!fsm->DoFirstStageMount()) {
--            LOG(FATAL) << "Failed to mount required partitions early ...";
-+            LOG(ERROR) << "Failed to mount required partitions early ...";
+             LOG(FATAL) << "Failed to mount required partitions early ...";
          }
 +#endif
      }
  
      struct stat new_root_info{};
-@@ -569,7 +580,20 @@ int FirstStageMain(int argc, char** argv) {
+@@ -569,7 +605,24 @@ int FirstStageMain(int argc, char** argv) {
             1);
  
      const char* path = "/system/bin/init";
 -    const char* args[] = {path, "selinux_setup", nullptr};
++#ifdef REMORA_CONTAINER
 +    // Skip the selinux_setup re-exec stage (selinux is ignored in the container) and go
 +    // straight to second_stage, forwarding init's own argv (androidboot.* boot args passed by
 +    // `docker run ... /init qemu=1 androidboot.hardware=remora ...`, not a kernel cmdline).
@@ -120,11 +145,14 @@ index 8b94699..5b767fc 100644
 +        if (argi++ == 0) continue;  // skip argv[0] ('/init')
 +        args.push_back(entry.c_str());
 +    }
++#else
++    std::vector<const char*> args = {path, "selinux_setup"};
++#endif
 +    args.push_back(nullptr);
      auto fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
      dup2(fd, STDOUT_FILENO);
      dup2(fd, STDERR_FILENO);
-@@ -586,7 +610,7 @@ int FirstStageMain(int argc, char** argv) {
+@@ -586,7 +639,7 @@ int FirstStageMain(int argc, char** argv) {
      // are inherited beyond exec.
      setenv("HWASAN_OPTIONS", STRINGIFY(HWASAN_OPTIONS), true);
  #endif
@@ -134,7 +162,7 @@ index 8b94699..5b767fc 100644
      // execv() only returns if an error happened, in which case we
      // panic and never fall through this conditional.
 diff --git a/init/main.cpp b/init/main.cpp
-index bb09f30..02f8ec1 100644
+index bb09f3073..f51b0c66e 100644
 --- a/init/main.cpp
 +++ b/init/main.cpp
 @@ -79,7 +79,12 @@ int main(int argc, char** argv) {
@@ -151,21 +179,8 @@ index bb09f30..02f8ec1 100644
      return FirstStageMain(argc, argv);
  #else
      LOG(FATAL) << "Second-stage init requires an argument to main()";
-diff --git a/init/property_service.cpp b/init/property_service.cpp
-index e6fffc4..7af0bf0 100644
---- a/init/property_service.cpp
-+++ b/init/property_service.cpp
-@@ -1389,6 +1389,8 @@ static void ProcessKernelCmdline() {
-     android::fs_mgr::ImportKernelCmdline([&](const std::string& key, const std::string& value) {
-         if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
-             InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
-+        } else if (StartsWith(key, "ro.")) {
-+            InitPropertySet(key, value);
-         }
-     });
- }
 diff --git a/init/service.cpp b/init/service.cpp
-index d38b47a..1dd947c 100644
+index e76128564..2f76c0af2 100644
 --- a/init/service.cpp
 +++ b/init/service.cpp
 @@ -80,6 +80,8 @@ namespace android {
@@ -178,7 +193,7 @@ index d38b47a..1dd947c 100644
  
      char* raw_con = nullptr;
 diff --git a/init/service_utils.cpp b/init/service_utils.cpp
-index 9343962..a63f7fa 100644
+index 934396245..0ac79b8f0 100644
 --- a/init/service_utils.cpp
 +++ b/init/service_utils.cpp
 @@ -154,6 +154,11 @@ Result<void> SetUpPidNamespace(const char* name) {
@@ -194,7 +209,7 @@ index 9343962..a63f7fa 100644
      dup2(fd.get(), STDIN_FILENO);
      if (stdio_to_kmsg) {
 diff --git a/libcutils/ashmem-dev.cpp b/libcutils/ashmem-dev.cpp
-index 63a0cbf..7fdec30 100644
+index 4d3a70ac8..6ea4b5dc5 100644
 --- a/libcutils/ashmem-dev.cpp
 +++ b/libcutils/ashmem-dev.cpp
 @@ -154,7 +154,9 @@ int __ashmem_open() {
@@ -209,7 +224,7 @@ index 63a0cbf..7fdec30 100644
          ALOGE("Unable to open ashmem device: %m");
          return -1;
 diff --git a/libprocessgroup/profiles/cgroups.json b/libprocessgroup/profiles/cgroups.json
-index e9345a5..643148c 100644
+index e9345a531..643148c02 100644
 --- a/libprocessgroup/profiles/cgroups.json
 +++ b/libprocessgroup/profiles/cgroups.json
 @@ -5,21 +5,24 @@
@@ -241,7 +256,7 @@ index e9345a5..643148c 100644
    ],
    "Cgroups2": {
 diff --git a/libprocessgroup/setup/cgroup_map_write.cpp b/libprocessgroup/setup/cgroup_map_write.cpp
-index 0b26e95..ef27387 100644
+index 0b26e9568..3f5086d70 100644
 --- a/libprocessgroup/setup/cgroup_map_write.cpp
 +++ b/libprocessgroup/setup/cgroup_map_write.cpp
 @@ -150,11 +150,21 @@ static bool MountV2CgroupController(const CgroupDescriptor& descriptor) {
@@ -272,7 +287,7 @@ index 0b26e95..ef27387 100644
      }
  
 diff --git a/rootdir/init.rc b/rootdir/init.rc
-index 5e26d12..4bd5c62 100644
+index 56024b939..e69a55d31 100644
 --- a/rootdir/init.rc
 +++ b/rootdir/init.rc
 @@ -19,6 +19,8 @@ on early-init
@@ -284,7 +299,7 @@ index 5e26d12..4bd5c62 100644
  
      # Android doesn't need kernel module autoloading, and it causes SELinux
      # denials.  So disable it by setting modprobe to the empty string.  Note: to
-@@ -232,9 +234,9 @@ on init
+@@ -281,9 +283,9 @@ on init
      mkdir /dev/binderfs
      mount binder binder /dev/binderfs stats=global
      chmod 0755 /dev/binderfs
@@ -295,7 +310,7 @@ index 5e26d12..4bd5c62 100644
  
      symlink /dev/binderfs/binder /dev/binder
      symlink /dev/binderfs/hwbinder /dev/hwbinder
-@@ -557,7 +559,7 @@ on post-fs
+@@ -606,7 +608,7 @@ on post-fs
  
      # Once everything is setup, no need to modify /.
      # The bind+remount combination allows this to work in containers.
@@ -305,7 +320,7 @@ index 5e26d12..4bd5c62 100644
      # Mount default storage into root namespace
      mount none /mnt/user/0 /storage bind rec
 diff --git a/rootdir/ueventd.rc b/rootdir/ueventd.rc
-index 80ef6a1..07498f7 100644
+index 80ef6a107..07498f742 100644
 --- a/rootdir/ueventd.rc
 +++ b/rootdir/ueventd.rc
 @@ -12,9 +12,6 @@ subsystem drm
@@ -319,5 +334,5 @@ index 80ef6a1..07498f7 100644
  subsystem sound
      devname uevent_devpath
 -- 
-2.54.0
+2.56.1
 

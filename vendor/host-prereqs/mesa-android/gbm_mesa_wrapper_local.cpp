@@ -258,6 +258,29 @@ static struct gbm_bo *gbm_import(struct gbm_device *gbm, int buf_fd, uint32_t wi
 				 uint32_t drm_format)
 {
 	struct gbm_bo *bo = NULL;
+
+	/*
+	 * A SPOOFED BUFFER IS IMPORTED IN THE SHAPE IT WAS ALLOCATED (bd remora-9roj). For a format gbm
+	 * cannot express (planar YUV among them), minigbm's mapper imports the buffer as ONE R8 ROW that
+	 * should span the whole buffer. It does not: it passes bo->meta.total_size before drv_bo_import
+	 * has computed it, so the row arrives 0 px wide, with the real format's plane stride. And the
+	 * allocator never stored such a row anyway: gbm_mesa_bo_create keeps those bytes as a 1024-px
+	 * XBGR8888 2D texture, because one row that long is past any driver's texture width. So every
+	 * CPU lock of a spoofed buffer failed — and with it every software decoder's output ("graphic
+	 * view map failed 14") — on every host this wrapper serves. A genuine R8 row has a width and a
+	 * stride of at least that width; a row without one or the other is the spoof, so take its size
+	 * from the dma-buf itself and describe it as allocated: rows of exactly 4096 bytes, the same
+	 * bytes in the same order as the row minigbm meant (see gbm_map).
+	 */
+	if (drm_format == DRM_FORMAT_R8 && height == 1 && (width == 0 || stride < width)) {
+		const off_t size = lseek(buf_fd, 0, SEEK_END);
+		if (size >= 4096) {
+			drm_format = DRM_FORMAT_XBGR8888;
+			width = 1024;
+			height = (uint32_t)(size / 4096);
+			stride = 4096;
+		}
+	}
 	struct gbm_import_fd_modifier_data data = {
 		.width = width,
 		.height = height,
@@ -283,11 +306,26 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 	std::lock_guard<std::mutex> lock(gbm_context_mutex);
 	int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
+	/* minigbm asks for the spoof's single row (total_size x 1); a spoofed bo was imported in its
+	 * 2D shape (see gbm_import), so map all of it. Its caller walks the mapping as total_size
+	 * contiguous bytes, which holds only while each row is exactly 4096 bytes. */
+	const uint32_t bw = gbm_bo_get_width(bo), bh = gbm_bo_get_height(bo);
+	const bool spoof = (uint32_t)w > bw || (uint32_t)h > bh;
+	if (spoof) {
+		w = (int)bw;
+		h = (int)bh;
+	}
+
 	uint32_t stride = 0;
 	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
 	if (*addr == NULL) {
 		*addr = MAP_FAILED;
 		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
+	} else if (spoof && stride != bw * 4) {
+		ALOGE("spoofed buffer mapped with a %u-byte stride, not %u: its bytes are not contiguous",
+		      stride, bw * 4);
+		gbm_bo_unmap(bo, *map_data);
+		*addr = MAP_FAILED;
 	}
 }
 
@@ -298,6 +336,17 @@ static void gbm_unmap(struct gbm_bo *bo, void *map_data)
 }
 
 extern "C" {
+
+/*
+ * Tells minigbm this is the LOCAL wrapper (Intel, AMD), not the vtest one (NVIDIA), so that it lays
+ * spoofed YUV planes out tightly instead of re-stacking them on 64 KiB boundaries for NVIDIA's Vulkan:
+ * Intel's VA driver writes NV12 chroma right after luma whatever offset it is given (bd remora-9roj).
+ * Only its presence is read.
+ */
+__attribute__((visibility("default"))) int remora_gbm_wrapper_local(void)
+{
+	return 1;
+}
 
 struct gbm_ops gbm_ops = {
 	.get_gbm_format = get_gbm_mesa_format,

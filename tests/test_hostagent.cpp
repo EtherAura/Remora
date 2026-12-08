@@ -13,6 +13,9 @@
 #include "core/MirrorProto.h"
 #include "core/OutputLayout.h"
 #include "core/SessionStreams.h"
+#include "hostagent/win/AppIds.h"
+#include "hostagent/win/Modes.h"
+#include "hostagent/win/Scancodes.h"
 #ifdef REMORA_TEST_XKB
 #include "hostagent/DeskKeymap.h"
 #endif
@@ -52,6 +55,61 @@ QByteArray kscreen(bool withVirtual, int virtX = 1920, int virtPriority = 2, int
 class TestHostAgent : public QObject {
     Q_OBJECT
 private slots:
+    // The phone's screen on Windows: the preset mode closest in shape, then in size; both
+    // orientations; Windows' scale steps from Android's density.
+    void windowsModes() {
+        using namespace remora::hostagent::win;
+        const QList<QSize> modes = presetModes();
+        QVERIFY(modes.size() <= kMostVddModes && modes.size() >= 40);
+        for (const QSize m : modes) QVERIFY(m.width() % 8 == 0 && m.height() % 8 == 0);
+        // A Pixel at Full, portrait and landscape: 20:9-ish at 2400.
+        QCOMPARE(pickMode(modes, QSize(1080, 2404)), QSize(1080, 2400));
+        QCOMPARE(pickMode(modes, QSize(2404, 1080)), QSize(2400, 1080));
+        // The phone app's Balanced and Light sizes keep their long side.
+        QCOMPARE(pickMode(modes, QSize(862, 1920)).height(), 1920);
+        QCOMPARE(pickMode(modes, QSize(574, 1280)).height(), 1280);
+        // A shape between presets takes the closer one, and the shape before the size.
+        const QSize odd = pickMode(modes, QSize(1000, 2000));  // 2:1
+        QCOMPARE(double(odd.width()) / odd.height(), 0.5);
+        QVERIFY(pickMode({}, QSize(1080, 2400)).isEmpty());
+        QCOMPARE(windowsScalePercent(160), 100);
+        QCOMPARE(windowsScalePercent(390), 250);  // 244%
+        QCOMPARE(windowsScalePercent(420), 250);  // 262%
+        QCOMPARE(windowsScalePercent(560), 350);
+        QCOMPARE(windowsScalePercent(1200), 500);
+        const QByteArray xml = vddSettingsXml(modes, 1);
+        QCOMPARE(xml.count("<resolution>"), qsizetype(modes.size()));
+        QVERIFY(xml.contains("<count>1</count>"));
+    }
+
+    // The phone's keys on Windows: evdev codes as the PC scancodes SendInput takes.
+    void windowsScancodes() {
+        using namespace remora::hostagent::win;
+        QCOMPARE(scancodeFor(1), (Scancode{0x01, false}));    // KEY_ESC
+        QCOMPARE(scancodeFor(30), (Scancode{0x1e, false}));   // KEY_A
+        QCOMPARE(scancodeFor(28), (Scancode{0x1c, false}));   // KEY_ENTER
+        QCOMPARE(scancodeFor(88), (Scancode{0x58, false}));   // KEY_F12
+        QCOMPARE(scancodeFor(103), (Scancode{0x48, true}));   // KEY_UP
+        QCOMPARE(scancodeFor(111), (Scancode{0x53, true}));   // KEY_DELETE
+        QCOMPARE(scancodeFor(125), (Scancode{0x5b, true}));   // KEY_LEFTMETA
+        QVERIFY(!scancodeFor(0));
+        QVERIFY(!scancodeFor(240));                           // KEY_UNKNOWN
+    }
+
+    // A Windows app's parsing name survives a list-apps line, which splits on a double space.
+    void windowsAppIds() {
+        using namespace remora::hostagent::win;
+        for (const QString &name :
+             {QStringLiteral("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+              QStringLiteral("{6D809377-6AF0-444B-8957-A3773F02200E}\\Remora\\remora-gui.exe"),
+              QStringLiteral("C:\\Program Files\\Two  Spaces\\a b.exe"),
+              QStringLiteral("100% %20 literal%"), QStringLiteral("%2"), QStringLiteral("")}) {
+            const QString id = appIdFromParsingName(name);
+            QVERIFY2(!id.contains(QLatin1Char(' ')), qPrintable(id));
+            QCOMPARE(parsingNameFromAppId(id), name);
+        }
+    }
+
     void parsesKScreen() {
         const auto outs = outputs::parseKScreenJson(kscreen(true));
         QCOMPARE(outs.size(), 4);

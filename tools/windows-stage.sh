@@ -46,7 +46,9 @@ if ((TESTS)); then
     compgen -G "$BUILD/test_*.exe" >/dev/null ||
         { echo "windows-stage: no test_*.exe in $BUILD" >&2; exit 1; }
 else
-    [[ -f "$BUILD/remora.exe" ]] || { echo "windows-stage: $BUILD/remora.exe not built" >&2; exit 1; }
+    for exe in remora.exe remora-gui.exe remora-host-agent.exe; do
+        [[ -f "$BUILD/$exe" ]] || { echo "windows-stage: $BUILD/$exe not built" >&2; exit 1; }
+    done
     [[ -f "$GUEST/system.qcow2" ]] || { echo "windows-stage: no guest image in $GUEST — run guest/build.sh" >&2; exit 1; }
     [[ -x "$GUEST/helpers/fwd" && -x "$GUEST/helpers/uinput-kbd" ]] || {
         echo "windows-stage: no Linux helpers in $GUEST — rerun guest/build.sh" >&2; exit 1;
@@ -73,12 +75,18 @@ if ((TESTS)); then
     # CRLF: cmd misreads a batch file with LF line ends, and the checkout keeps this one LF.
     sed 's/$/\r/' "$ROOT/tools/windows-run-tests.cmd" > "$OUT/run-tests.cmd"
 else
-    cp "$BUILD/remora.exe" "$BUILD/remora-gui.exe" "$OUT/"
+    cp "$BUILD/remora.exe" "$BUILD/remora-gui.exe" "$BUILD/remora-host-agent.exe" "$OUT/"
     cp "$SDK/platform-tools"/{adb.exe,AdbWinApi.dll,AdbWinUsbApi.dll} "$OUT/"
     # Loaded by name at run time when the system OpenGL is too old for Qt, so no import names it.
     cp "$SDK/qt/bin/opengl32sw.dll" "$OUT/"
     # OpenSSL's Apache 2.0 licence travels with its DLLs (NOTICE).
     cp "$SDK/openssl/LICENSE.txt" "$OUT/OpenSSL-LICENSE.txt"
+    # The phone's screens for this PC's own apps (bd remora-cwgw): the Virtual Display Driver and
+    # what installs it. The installer reads the signer's thumbprint from signpath.sha1, to take
+    # its publisher trust back off once the driver is in.
+    cp -r "$SDK/vdd" "$OUT/vdd"
+    openssl x509 -inform DER -in "$SDK/vdd/signpath.cer" -noout -fingerprint -sha1 |
+        sed 's/.*=//; s/://g' > "$OUT/vdd/signpath.sha1"
     # The guest's hypervisor front end, already trimmed by tools/windows-sdk.sh. Its own directory:
     # its DLLs (an older libstdc++, GLib, GTK) must not be the ones remora.exe finds first.
     cp -r "$SDK/qemu" "$OUT/qemu"
@@ -94,7 +102,7 @@ fi
 # USER32, the UCRT api-ms-win-* sets…) and stays out.
 declare -A seen=()
 queue=()
-while IFS= read -r -d '' f; do queue+=("$f"); done < <(find "$OUT" \( -path "$OUT/qemu" -o -path "$OUT/vendor" \) -prune -o \( -name '*.exe' -o -name '*.dll' \) -print0)
+while IFS= read -r -d '' f; do queue+=("$f"); done < <(find "$OUT" \( -path "$OUT/qemu" -o -path "$OUT/vendor" -o -path "$OUT/vdd" \) -prune -o \( -name '*.exe' -o -name '*.dll' \) -print0)
 while ((${#queue[@]})); do
     f="${queue[0]}"
     queue=("${queue[@]:1}")

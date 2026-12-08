@@ -70,7 +70,7 @@ Profiles created in the workspace get their own `container_name`, `data_dir`
 | `max_fps` | unset, or 60 when `fps` is above 60 | cap on the mirror encoder's frame rate |
 | `timezone` | the host's zone | IANA zone for Android |
 | `use_memfd` | true | use memfd for shared memory |
-| `ro_overrides` | none | `key=value` entries passed to Android as `androidboot.ro.<key>=<value>` |
+| `ro_overrides` | none | `key=value` entries passed to Android as `androidboot.ro.<key>=<value>`, each of which sets `ro.<key>` over the image's own value. Applied when the container is created |
 | `auto_sleep_minutes` | off | freeze the device after this long with no mirror attached. Enforced by `remora auto-sleep` |
 
 ## GPU

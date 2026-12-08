@@ -166,6 +166,45 @@ private slots:
         QVERIFY(!link::isV3Hello(QByteArray("RMRA\x00\x03", 6)));
     }
 
+    // A display the encoder cannot take whole is made smaller with its density, so the app lays
+    // out the same and nothing is cut off (remora-zdpt): in the request, and in every RESIZE.
+    void fitsDisplayToEncoder() {
+        using link::DisplaySize;
+        QCOMPARE(link::fitDisplay({1080, 2404, 390}, 2048), (DisplaySize{920, 2048, 332}));
+        QCOMPARE(link::fitDisplay({2404, 1080, 390}, 2048), (DisplaySize{2048, 920, 332}));
+        QCOMPARE(link::fitDisplay({1080, 1920, 420}, 2048), (DisplaySize{1080, 1920, 420}));
+        QCOMPARE(link::fitDisplay({1080, 2404, 0}, 2048), (DisplaySize{920, 2048, 0}));
+        QCOMPARE(link::fitDisplay({1080, 2404, 390}, 0), (DisplaySize{1080, 2404, 390}));
+
+        const link::VideoChooser soft = [](const QString &) {
+            return std::optional(link::SessionVideo{QStringLiteral("h264"),
+                                                    QStringLiteral("c2.android.avc.encoder"), 2048});
+        };
+        auto request = [](const QByteArray &opts) {
+            QByteArray b("\x00\x03", 2);
+            b.append(char(opts.size() >> 8));
+            b.append(char(opts.size() & 0xff));
+            return b + opts;
+        };
+        const auto out = link::amendSessionRequest(
+            request("new_display=1080x2404/390\nstart_app=org.x\nvideo_codec=h265\n"), soft);
+        QVERIFY(out);
+        QVERIFY2(out->contains("new_display=920x2048/332\n"), out->constData());
+        QVERIFY(out->contains("video_encoder=c2.android.avc.encoder\n"));
+        // An empty new_display follows the main display: nothing to size.
+        QVERIFY(link::amendSessionRequest(request("new_display=\n"), soft)->contains("new_display=\n"));
+
+        // RESIZE: u32 size, 0x08, u16 width, u16 height[, u16 dpi]; the others pass.
+        const QByteArray resize = QByteArray::fromHex("0000000708" "0438" "0964" "0186");
+        QCOMPARE(link::fitResizeRecord(resize, 2048),
+                 QByteArray::fromHex("0000000708" "0398" "0800" "014c"));
+        const QByteArray noDpi = QByteArray::fromHex("0000000508" "0964" "0438");
+        QCOMPARE(link::fitResizeRecord(noDpi, 2048), QByteArray::fromHex("0000000508" "0800" "0398"));
+        QCOMPARE(link::fitResizeRecord(resize, 0), resize);
+        const QByteArray key = QByteArray::fromHex("0000000e01" "00" "00000020" "00000000" "00000000");
+        QCOMPARE(link::fitResizeRecord(key, 2048), key);
+    }
+
     // The same, between sockets: the hello reaches the agent before the request is complete (the
     // phone waits for the agent's answer to it), the request arrives amended, and afterwards bytes
     // pass both ways untouched.
@@ -230,6 +269,30 @@ private slots:
         QVERIFY(link::pairingAddress(QHostAddress(QStringLiteral("fe80::1%eth0")), 27200).isEmpty());
         QVERIFY(link::pairingAddress(QHostAddress::LocalHost, 27200).isEmpty());
         QVERIFY(link::pairingAddress(QHostAddress::LocalHostIPv6, 27200).isEmpty());
+    }
+
+    // This computer's agent, reached by the link: started when it is not answering and there is
+    // a way to, so one that exited is back for the phone's next request, and left alone otherwise.
+    void connectsHostAgent() {
+        const QString name =
+            QStringLiteral("remora-test-host-agent-%1").arg(QCoreApplication::applicationPid());
+        QLocalServer::removeServer(name);
+        QLocalSocket none;
+        QVERIFY(!link::connectHostAgent(&none, name, {}));
+
+        QLocalServer agent;
+        int starts = 0;
+        QLocalSocket started;
+        QVERIFY(link::connectHostAgent(&started, name, [&] {
+            ++starts;
+            agent.listen(name);
+        }));
+        QCOMPARE(starts, 1);
+        QVERIFY(agent.isListening());
+
+        QLocalSocket answering;
+        QVERIFY(link::connectHostAgent(&answering, name, [&] { ++starts; }));
+        QCOMPARE(starts, 1);
     }
 
     // The identity a phone pins, made in process: a P-256 key Qt reads as EC, the certificate

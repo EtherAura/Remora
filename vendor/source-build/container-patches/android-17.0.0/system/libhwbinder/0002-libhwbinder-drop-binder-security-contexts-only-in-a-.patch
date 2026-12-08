@@ -1,0 +1,75 @@
+From 5dfa0bcaf04a9e17932c8d1923e92ee191b6b194 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:58:38 -0500
+Subject: [PATCH] libhwbinder: drop binder security contexts only in a Remora
+ container
+
+The fix-booting patch disables them unconditionally: hwservicemanager never asks for them and no
+hwbinder may request a caller's SID. The container's kernel offers none, so that is right there.
+Built into the same system image a real boot uses, it would leave hwservicemanager judging
+callers by PID alone (bug 121035042).
+
+Both overrides now apply only when /dev/.remora-container exists, which the container's
+first-stage init creates and nothing on a real boot does (Remora ADR-0003).
+
+Change-Id: Ibcc774a0368f6694c1c5ebc5893b9a61a7e6747b
+---
+ Binder.cpp       |  5 ++++-
+ ProcessState.cpp | 17 +++++++++--------
+ 2 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/Binder.cpp b/Binder.cpp
+index b657a0b..bc5e72d 100644
+--- a/Binder.cpp
++++ b/Binder.cpp
+@@ -17,6 +17,7 @@
+ #include <hwbinder/Binder.h>
+ 
+ #include <android-base/macros.h>
++#include <unistd.h>
+ #include <cutils/android_filesystem_config.h>
+ #include <cutils/multiuser.h>
+ #include <hwbinder/BpHwBinder.h>
+@@ -96,7 +97,9 @@ bool BHwBinder::isRequestingSid() {
+ }
+ 
+ void BHwBinder::setRequestingSid(bool requestingSid) {
+-    requestingSid = false; // HACKED
++    // A Remora container's kernel offers no binder security contexts (/dev/.remora-container
++    // exists only there, Remora ADR-0003).
++    if (access("/dev/.remora-container", F_OK) == 0) requestingSid = false;
+     Extras* e = mExtras.load(std::memory_order_acquire);
+ 
+     if (!e) {
+diff --git a/ProcessState.cpp b/ProcessState.cpp
+index 2c2c530..72366ab 100644
+--- a/ProcessState.cpp
++++ b/ProcessState.cpp
+@@ -128,15 +128,16 @@ void ProcessState::becomeContextManager()
+ {
+     AutoMutex _l(mLock);
+ 
+-#if 0 // HACKED (?)
+-    flat_binder_object obj {
+-        .flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX,
+-    };
+-
+-    status_t result = ioctl(mDriverFD, BINDER_SET_CONTEXT_MGR_EXT, &obj);
+-#endif
+-
+     status_t result = 1;
++    // A Remora container's kernel offers no binder security contexts, so it goes straight to the
++    // original method (/dev/.remora-container exists only there, Remora ADR-0003).
++    if (access("/dev/.remora-container", F_OK) != 0) {
++        flat_binder_object obj {
++            .flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX,
++        };
++
++        result = ioctl(mDriverFD, BINDER_SET_CONTEXT_MGR_EXT, &obj);
++    }
+     // fallback to original method
+     if (result != 0) {
+         android_errorWriteLog(0x534e4554, "121035042");
+-- 
+2.56.1
+

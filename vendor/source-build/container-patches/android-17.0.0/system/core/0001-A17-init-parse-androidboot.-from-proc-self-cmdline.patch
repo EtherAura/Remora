@@ -1,4 +1,4 @@
-From fa5215f1fc5ed191204d49ec105150c98664c21f Mon Sep 17 00:00:00 2001
+From 691e35bb28436d3db1cf53e48a5af2e06a49a8da Mon Sep 17 00:00:00 2001
 From: Remora <remora@localhost>
 Date: Wed, 22 Jul 2026 01:41:13 -0400
 Subject: [PATCH] A17 init: parse androidboot.* from /proc/self/cmdline (init
@@ -13,17 +13,21 @@ sees the androidboot.* boot args docker passes on init's own argv. Parse
 it ro.hardware=unknown (composer/gralloc HAL lookup) and the display defaults to
 720x1280 instead of the requested androidboot.remora_width/height.
 
+Only in the container (/dev/.remora-container, Remora ADR-0003). androidboot.ro.<key>
+sets ro.<key> itself, which is what a profile's ro_overrides promise; it used to land
+on ro.boot.ro.<key>, which nothing reads.
+
 Change-Id: I4ef9c3e5792cc3d63774e565b6c2be24f5e8a2a3
 ---
- init/property_service.cpp | 21 +++++++++++++++++++++
- 1 file changed, 21 insertions(+)
+ init/property_service.cpp | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
 
 diff --git a/init/property_service.cpp b/init/property_service.cpp
-index 7575c98fd..3e367fa60 100644
+index 89adf3331..2e4885838 100644
 --- a/init/property_service.cpp
 +++ b/init/property_service.cpp
-@@ -1397,6 +1397,27 @@ static void ProcessKernelCmdline() {
-             InitPropertySet(key, value);
+@@ -1395,6 +1395,38 @@ static void ProcessKernelCmdline() {
+             InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
          }
      });
 +    // A17: in a container /proc/cmdline is the HOST kernel's — it carries no androidboot.*.
@@ -32,8 +36,12 @@ index 7575c98fd..3e367fa60 100644
 +    // (first_stage forwards them to second_stage). ImportKernelCmdline never sees them, so parse
 +    // /proc/self/cmdline directly here — otherwise ro.boot.* stays empty (ro.hardware=unknown, the
 +    // display falls back to 720x1280, etc.).
++    //
++    // Container only: a real boot's boot args arrive through the kernel command line above, and
++    // init's own argv is not a channel for them there.
 +    std::string self_cmdline;
-+    if (ReadFileToString("/proc/self/cmdline", &self_cmdline)) {
++    if (access("/dev/.remora-container", F_OK) == 0 &&
++        ReadFileToString("/proc/self/cmdline", &self_cmdline)) {
 +        for (size_t start = 0; start < self_cmdline.size();) {
 +            size_t end = self_cmdline.find('\0', start);
 +            if (end == std::string::npos) end = self_cmdline.size();
@@ -42,8 +50,15 @@ index 7575c98fd..3e367fa60 100644
 +            const size_t eq = entry.find('=');
 +            if (eq == std::string::npos) continue;
 +            const std::string key = entry.substr(0, eq);
-+            if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
-+                InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), entry.substr(eq + 1));
++            if (!StartsWith(key, ANDROIDBOOT_PREFIX)) continue;
++            const std::string name = key.substr(ANDROIDBOOT_PREFIX.size());
++            // androidboot.ro.<key> is a profile's ro_overrides entry: it sets ro.<key> itself.
++            // Set here, before build.prop loads, it wins over the image's value (ro.* is
++            // write-once). Mapped onto ro.boot.ro.<key> instead, it reached nothing.
++            if (StartsWith(name, "ro.")) {
++                InitPropertySet(name, entry.substr(eq + 1));
++            } else {
++                InitPropertySet("ro.boot." + name, entry.substr(eq + 1));
 +            }
 +        }
 +    }
@@ -51,5 +66,5 @@ index 7575c98fd..3e367fa60 100644
  
  
 -- 
-2.54.0
+2.56.1
 

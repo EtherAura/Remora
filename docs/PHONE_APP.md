@@ -217,6 +217,31 @@ but libpipewire takes it as the target of every stream the app opens, recording 
 app would record the sink instead of the desk's microphone. When the session ends the sink goes,
 and an app still pointed at it falls back to the desk's own output.
 
+## 3b. Windows apps: a monitor of the Virtual Display Driver
+
+On Windows the host agent is `remora-host-agent.exe` (`src/hostagent/win/`), and the same design
+holds with Windows' parts: the app's window on a monitor beside the desk, the session's frames
+captured from it, its input injected into it, its sound from its own process.
+
+- **The screen** is one of the Virtual Display Driver's monitors (VirtualDrivers, MIT, IddCx; the
+  installer adds it). Windows keeps a driver's monitors in the desk like any other, so the agent
+  keeps them detached while no phone uses one, and a session attaches one right of the desk. The
+  driver cannot make a monitor of a new size at runtime, only switch among the modes its settings
+  list, and it presents no monitor at all with 56 modes or more (48 work): the installer writes 48
+  phone and tablet shapes, and a session takes the one closest to the phone's (`Modes.h`). The
+  scale is Windows' step nearest the phone's density, which Windows caps by the monitor's size.
+- **The app** starts from the shell's Apps folder (a Store app by its application user model id,
+  which names its process), and its new windows move onto the monitor, maximized. Later windows
+  follow when their process is one already placed, so a window opened at the desk stays there.
+- **Frames** come from DXGI desktop duplication of that monitor, and FFmpeg encodes them: NVENC,
+  Quick Sync or AMF when the GPU has one, else Media Foundation, which every Windows has.
+- **Input** goes through the same translator (`core/HostInput`) into touch injection, SendInput for
+  the pointer and wheel, scancodes for keys and Unicode for text. One desk, as on Linux.
+- **Sound** is WASAPI process loopback of the app's process tree, encoded as Opus. It cannot be
+  taken off the desk's speakers: Windows has no per-app route that is not the app's volume.
+
+`remora link serve` starts the agent beside itself, in the desktop session where the apps run.
+
 ## 4. A phone is a linked device, not a backend
 
 A phone has no image, no container and no deployment. It is something the mirror attaches to and

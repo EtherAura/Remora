@@ -1,0 +1,38 @@
+From 3b64dccb22b2c0748877ad1b5f870d7a75ba9417 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:58:19 -0500
+Subject: [PATCH 8/8] SurfaceFlinger: mark the mirror displays secure only in a
+ Remora container
+
+The mirror-secure patch upgrades any virtual display named remora-mirror or remora-display to
+secure, so the agent's capture includes protected layers. In the container that is the only
+display path and there is no real output to protect. On a real boot any app could choose those
+names and capture FLAG_SECURE windows and protected video while a real HDCP output exists.
+
+The upgrade now applies only when /dev/.remora-container exists, which the container's
+first-stage init creates and nothing on a real boot does (Remora ADR-0003).
+
+Change-Id: Ibfd27b97fefdbe7f42669044263143d8f7e8c515
+---
+ services/surfaceflinger/SurfaceFlinger.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 2a07e8d49a..0b7f9984ea 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -655,7 +655,10 @@ sp<IBinder> SurfaceFlinger::createVirtualDisplay(
+     // (Widevine/HDCP) layers — otherwise DRM video composites as SolidColor black in the mirror
+     // while playing on the secure primary display. The agent runs as shell, which cannot request
+     // VIRTUAL_DISPLAY_FLAG_SECURE (DisplayManagerService rejects it), so upgrade those two here.
+-    if (!isSecure && (displayName == "remora-mirror" || displayName == "remora-display")) {
++    // Container only: on a real boot an app could name its own virtual display this way and
++    // capture protected content while a real HDCP output exists (Remora ADR-0003).
++    if (!isSecure && (displayName == "remora-mirror" || displayName == "remora-display") &&
++        access("/dev/.remora-container", F_OK) == 0) {
+         ALOGI("remora: marking mirror display %s secure so it can capture protected layers",
+               displayName.c_str());
+         isSecure = true;
+-- 
+2.56.1
+

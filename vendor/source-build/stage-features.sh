@@ -145,6 +145,36 @@ if [ "$WITH_MESA_SOURCE" = true ] && [ ! -d "$FEATDIR/mesa_source/lib64" ]; then
     exit 1
 fi
 [ "$WITH_MESA_SOURCE" = true ] && stage "Mesa from source" mesa_source vendor/mesa_source/mesa.mk
+# THE WRAPPER IS BUILT FROM THIS SOURCE, EVERY TIME (bd remora-9roj.1). libgbm_mesa_wrapper.so is
+# Remora's code inside a payload that is otherwise Mesa's, and a payload outlives the commit that
+# built it: the wrapper's mutex never reached a binary because nothing rebuilt it, so on
+# Intel every image after it crashed its allocator (and the framework with it) when a mirror session
+# started. It is rebuilt here, after the patch pass, because it must also match THIS tree's patched
+# minigbm header, whose alloc_args layout carries linear_required. Seconds, and no NDK: stage 6 of
+# build-mesa.sh falls back to the tree's own clang. Only when that cannot run (a tree that was never
+# built has no NDK sysroot yet) does the payload's wrapper stand, and only if it is stamped with
+# this source.
+if [ "$WITH_MESA_SOURCE" = true ]; then
+    mesa_tool="$FEATDIR/../../host-prereqs/mesa-android"
+    mesa_out="$TREE/vendor/mesa_source/lib64"
+    if [ -f "$mesa_tool/gbm_mesa_wrapper_local.cpp" ]; then
+        echo "=== rebuilding libgbm_mesa_wrapper.so from source ==="
+        if ! REMORA_MESA_STAGES=6 REMORA_MESA_TREE="$TREE" REMORA_MESA_OUT="$mesa_out" \
+                bash "$mesa_tool/build-mesa.sh"; then
+            want=$(sha256sum "$mesa_tool/gbm_mesa_wrapper_local.cpp" | cut -d' ' -f1)
+            have=$(cat "$mesa_out/libgbm_mesa_wrapper.src-sha256" 2>/dev/null || true)
+            if [ "$want" != "$have" ]; then
+                echo "stage-features: libgbm_mesa_wrapper.so could not be rebuilt, and the payload's copy" >&2
+                echo "  was not built from this source (${have:-no stamp}; this source is $want)." >&2
+                echo "  Build it with an NDK, then rebuild the image:" >&2
+                echo "    REMORA_MESA_NDK=<ndk> REMORA_MESA_STAGES=6 REMORA_MESA_TREE=$TREE \\" >&2
+                echo "        REMORA_MESA_OUT=$FEATDIR/mesa_source/lib64 $mesa_tool/build-mesa.sh" >&2
+                exit 1
+            fi
+            echo "  rebuild failed; the payload's wrapper is stamped with this source, so it stands"
+        fi
+    fi
+fi
 
 # c2-va (the VAAPI Codec2 HW video component: HEVC encode for the mirror, AVC + HEVC hardware
 # decode) is a full SOURCE component rather than a prebuilt feature, and it is in no repo

@@ -6,6 +6,8 @@
 ; What installing does: copies the folder to Program Files, adds a Start-menu shortcut to
 ; remora-gui.exe and an Apps & features entry, and — because Remora runs Android in a Linux guest
 ; that needs it — turns on the Windows Hypervisor Platform when it is off, which takes a restart.
+; It also installs the Virtual Display Driver, whose monitors are a phone's screens for this PC's
+; own apps, and leaves them detached until a phone uses one.
 ; Uninstalling stops the guest, removes the Start-menu folders Remora wrote for its profiles and
 ; then the program, and leaves %LOCALAPPDATA%\remora alone: the guest's data disk holds every
 ; Android image and every profile's /data, and is the user's to delete.
@@ -64,7 +66,17 @@ FunctionEnd
         nsExec::ExecToLog '"$INSTDIR\adb.exe" kill-server'
         Pop $0
     ${EndIf}
+    ; The host agent holds its program open, and a phone's monitor attached.
+    nsExec::ExecToLog 'taskkill.exe /f /im remora-host-agent.exe'
+    Pop $0
+    ${If} ${FileExists} "$INSTDIR\remora-host-agent.exe"
+        nsExec::ExecToLog '"$INSTDIR\remora-host-agent.exe" detach'
+        Pop $0
+    ${EndIf}
 !macroend
+
+!define VDD_KEY "SOFTWARE\MikeTheTech\VirtualDisplayDriver"
+!define VDD_DEVICE "--hardware-id Root\MttVDD --class-guid 4D36E968-E325-11CE-BFC1-08002BE10318"
 
 Section "Remora"
     SetOutPath "$INSTDIR"
@@ -111,8 +123,63 @@ Section "Windows Hypervisor Platform"
     ${EndIf}
 SectionEnd
 
+; A phone's screens for this PC's own apps (bd remora-cwgw): the Virtual Display Driver, with
+; Remora's settings (the phone shapes it offers) kept under Program Files, where only an
+; administrator can change them. A Virtual Display Driver someone installed for themselves is left
+; as it is: its monitors serve a phone at the modes it has.
+Section "Virtual Display Driver"
+    ReadRegStr $1 HKLM "${VDD_KEY}" "VDDPATH"
+    ${If} $1 != ""
+    ${AndIf} $1 != "$INSTDIR\vdd"
+        DetailPrint "A Virtual Display Driver is already set up ($1): Remora uses it as it is."
+        Return
+    ${EndIf}
+    nsExec::ExecToLog '"$INSTDIR\remora-host-agent.exe" vdd-settings "$INSTDIR\vdd"'
+    Pop $0
+    WriteRegStr HKLM "${VDD_KEY}" "VDDPATH" "$INSTDIR\vdd"
+    ; Windows asks before it installs a driver from a publisher it does not yet trust, and a silent
+    ; install, with nobody to ask, fails (0xE0000242). So the driver's signer, SignPath Foundation,
+    ; is a trusted publisher for the install alone, unless it already was.
+    FileOpen $2 "$INSTDIR\vdd\signpath.sha1" r
+    FileRead $2 $3 40
+    FileClose $2
+    nsExec::ExecToStack 'certutil.exe -verifystore TrustedPublisher $3'
+    Pop $4
+    Pop $5
+    ${If} $4 != 0
+        nsExec::ExecToLog 'certutil.exe -addstore TrustedPublisher "$INSTDIR\vdd\signpath.cer"'
+        Pop $0
+    ${EndIf}
+    DetailPrint "Installing the Virtual Display Driver (a phone's screen for this PC's apps)..."
+    nsExec::ExecToLog '"$INSTDIR\vdd\nefconc.exe" --remove-device-node ${VDD_DEVICE}'
+    Pop $0
+    nsExec::ExecToLog '"$INSTDIR\vdd\nefconc.exe" --create-device-node --class-name Display ${VDD_DEVICE}'
+    Pop $0
+    nsExec::ExecToLog '"$INSTDIR\vdd\nefconc.exe" --install-driver --inf-path "$INSTDIR\vdd\driver\MttVDD.inf"'
+    Pop $0
+    ${If} $0 != 0
+        DetailPrint "The driver did not install (exit $0): the phone app cannot show this PC's apps."
+    ${EndIf}
+    ${If} $4 != 0
+        nsExec::ExecToLog 'certutil.exe -delstore TrustedPublisher $3'
+        Pop $0
+    ${EndIf}
+    ; Windows extends the desk onto a new monitor; nobody sees this one until a phone does.
+    nsExec::ExecToLog '"$INSTDIR\remora-host-agent.exe" detach'
+    Pop $0
+SectionEnd
+
 Section "Uninstall"
     !insertmacro StopRemora
+    ; The driver Remora installed, not one someone set up for themselves.
+    ReadRegStr $1 HKLM "${VDD_KEY}" "VDDPATH"
+    ${If} $1 == "$INSTDIR\vdd"
+        nsExec::ExecToLog '"$INSTDIR\vdd\nefconc.exe" --remove-device-node ${VDD_DEVICE}'
+        Pop $0
+        nsExec::ExecToLog '"$INSTDIR\vdd\nefconc.exe" --uninstall-driver --inf-path "$INSTDIR\vdd\driver\MttVDD.inf"'
+        Pop $0
+        DeleteRegKey HKLM "${VDD_KEY}"
+    ${EndIf}
     ; The profiles' Start-menu folders (`remora apps`) are the user's, under their own Start menu:
     ; remora.exe runs as that user and removes what its records say it wrote.
     nsExec::ExecToLog '"$INSTDIR\remora.exe" apps --remove-all'

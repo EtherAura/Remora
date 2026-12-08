@@ -235,8 +235,8 @@ an isolated UEFI VM. The physical test waits for host maintenance to finish.
 
 ## The phone app
 
-A paired phone can open the Android apps of every profile that is running on this PC
-([Installation](Installation.md#the-phone-app) has the app). In the workspace's **Phone** page:
+A paired phone can open this PC's own apps, and the Android apps of every profile that is running
+on it ([Installation](Installation.md#the-phone-app) has the app). In the workspace's **Phone** page:
 
 1. **Start** lets phones in, until you sign out of Windows. The first time, Windows asks "Do you want
    to allow public and private networks to access this app?" for Remora. Choose **Allow**, or no
@@ -244,9 +244,32 @@ A paired phone can open the Android apps of every profile that is running on thi
    a terminal with `remora link serve` instead.
 2. **New code** shows a QR code. Scan it with the phone app; it works once, for ten minutes.
 
-The phone's apps are encoded in software, like the mirror's video, so they are slower than on a
-Linux PC with a GPU. Your PC's own Windows apps are not offered to the phone: that part of the app
-needs a Linux PC with KDE Plasma.
+### This PC's apps
+
+The phone lists the apps the Start menu's **All apps** lists, desktop programs and Store apps
+alike. An app you open from the phone gets a screen of the phone's shape: a monitor beside your
+desktop, which Remora's installer adds as the **Virtual Display Driver** (open source, signed by
+SignPath Foundation) and keeps detached while no phone uses it. The app's window moves onto it,
+maximized, at a display scale close to the phone's, and its sound plays on the phone.
+
+- **One desk.** The phone shares your keyboard and focus: a key typed on the phone goes to the
+  window that has focus, and the phone's pointer mode moves the PC's own pointer. A locked PC shows
+  nothing until it is unlocked.
+- **The sound stays on the PC too.** Windows has no way to move one app's sound off its speakers
+  that is not the app's own volume.
+- **Shapes, not sizes.** The driver can only switch among the screen sizes it lists, so the phone
+  gets the closest of 48 phone and tablet shapes. Windows also limits a small screen's scale (a
+  1080-pixel-wide phone gets at most 175%), so a Windows app may look smaller than an Android one.
+- **A driver already there.** If you installed the Virtual Display Driver yourself, Remora uses it
+  as you set it up and leaves it installed when Remora is uninstalled.
+- **The picture's encoder.** The GPU's own encoder (NVIDIA, Intel or AMD) where the PC has one,
+  else Windows' own. A phone that asks for H.265 gets H.264 when no H.265 encoder here works, as
+  in most virtual machines.
+- **When a phone's app closes at once**, the reason is in `%LOCALAPPDATA%\remora\host-agent.log`,
+  along with which encoders were tried.
+
+The phone's Android apps are encoded in software, like the mirror's video, so they are slower than
+on a Linux PC with a GPU.
 
 ## What differs from Linux
 

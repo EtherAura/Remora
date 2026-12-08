@@ -8,6 +8,7 @@
 #include <QSysInfo>
 #include <QTcpSocket>
 #include <QFile>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -24,6 +25,7 @@
 #include "core/Config.h"
 #include "core/Features.h"
 #include "core/Gating.h"
+#include "core/HostAgentAddress.h"
 #include "core/ImageBuild.h"
 #include "core/Parsers.h"
 #include "core/Prereqs.h"
@@ -1354,10 +1356,7 @@ static int cmdApp(const QStringList &a) {
 //   pair  [--port N]   a one-time pairing code, as a URI and (with qrencode) a QR code
 //   devices            the paired phones
 //   forget <name>      unpair one
-static QString hostAgentSocketPath() {
-    return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) +
-           QStringLiteral("/remora-host-agent/agent.sock");
-}
+static QString hostAgentSocketPath() { return hostAgentAddress(); }
 
 // A profile's adb target with its device answering, as `connect` resolves it — or empty with the
 // reason. With `connect`, adb is linked to it first, as `remora shell` does.
@@ -1405,11 +1404,19 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
         auto sp = std::make_shared<RealSpawner>();
         link::SourceProvider sources;
         sources.hostAgentSocket = hostAgentSocketPath();
-        sources.list = [sp, socket = sources.hostAgentSocket] {
+#ifdef Q_OS_WIN
+        // This PC's own apps (remora-host-agent.exe, beside this program), started in this desktop
+        // session, where the apps and their windows are: with the link, and again whenever a phone
+        // finds it gone.
+        if (const QString agent = QCoreApplication::applicationDirPath() +
+                                  QStringLiteral("/remora-host-agent.exe");
+            QFileInfo::exists(agent))
+            sources.startHostAgent = [sp, agent] { sp->spawnDetached({agent, QStringLiteral("serve")}, {}); };
+#endif
+        sources.list = [sp, socket = sources.hostAgentSocket, start = sources.startHostAgent] {
             QList<link::Source> list;
             QLocalSocket probe;
-            probe.connectToServer(socket);
-            if (probe.waitForConnected(300))
+            if (link::connectHostAgent(&probe, socket, start))
                 list << link::Source{link::kComputerSourceId,
                                      QSysInfo::machineHostName(), QStringLiteral("computer")};
             for (const QString &inst : listInstances(defaultRemorarcPath())) {
@@ -1450,15 +1457,27 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
                     if (arg.startsWith(QLatin1String("--video-encoder=")))
                         video->encoder = arg.mid(16);
                 }
-                qInfo().noquote() << QStringLiteral("link: %1 sessions asking %2 get %3%4")
+                // The software H.264 encoder takes no side past 2048 (measured: a 1080x2404
+                // display streamed at 944x2048, its right side cut off), and a phone at its full
+                // size asks for more (remora-zdpt).
+                if (video->encoder == QLatin1String("c2.android.avc.encoder")) video->maxSide = 2048;
+                qInfo().noquote() << QStringLiteral("link: %1 sessions asking %2 get %3%4%5")
                                          .arg(inst, codec, video->codec,
                                               video->encoder.isEmpty()
                                                   ? QString()
-                                                  : QStringLiteral(" on ") + video->encoder);
+                                                  : QStringLiteral(" on ") + video->encoder,
+                                              video->maxSide > 0
+                                                  ? QStringLiteral(", %1 px a side at most")
+                                                        .arg(video->maxSide)
+                                                  : QString());
             }
             chosen->insert(key, video);
             return video;
         };
+        if (sources.startHostAgent) {
+            QLocalSocket probe;
+            link::connectHostAgent(&probe, sources.hostAgentSocket, sources.startHostAgent);
+        }
         link::LinkServer server(sources);
         if (!server.listen(port, &why)) {
             err << "remora link: " << why << "\n";

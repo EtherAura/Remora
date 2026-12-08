@@ -1,0 +1,44 @@
+diff --git a/gbm_mesa_driver/gbm_mesa_internals.cpp b/gbm_mesa_driver/gbm_mesa_internals.cpp
+--- a/gbm_mesa_driver/gbm_mesa_internals.cpp
++++ b/gbm_mesa_driver/gbm_mesa_internals.cpp
+@@ -342,6 +342,10 @@ struct GbmMesaDriver {
+ 	struct gbm_ops *wrapper = nullptr;
+ 	struct gbm_device *gbm_dev = nullptr;
+ 	void *dl_handle = nullptr;
++	/* Whether a spoofed YUV buffer's planes are re-stacked onto 64 KiB boundaries (patch 0007):
++	 * what NVIDIA's Vulkan needs from the vtest wrapper, and what Intel's VA driver refuses from
++	 * the local one. Decided once, from the wrapper that loaded. */
++	bool restack_yuv_planes = true;
+ 
+ 	UniqueFd gbm_node_fd;
+ 	UniqueFd gpu_node_fd;
+@@ -471,6 +475,18 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver
+ 			return nullptr;
+ 		}
+ 
++		/*
++		 * The 64 KiB plane re-stack (0007) exists for NVIDIA's Vulkan, which only the vtest
++		 * wrapper serves. The local wrapper (Intel, AMD) exports remora_gbm_wrapper_local, and
++		 * there the re-stack breaks hardware decode: Intel's VA driver writes NV12 chroma right
++		 * after luma whatever offset the import names, so a 64 KiB-aligned chroma plane in the
++		 * metadata sent every CPU reader of a decoded frame to the wrong bytes (bd remora-9roj).
++		 * A wrapper without the symbol, the prebuilt vtest one included, keeps the re-stack
++		 * exactly as before.
++		 */
++		gbm_mesa_drv->restack_yuv_planes =
++		    dlsym(gbm_mesa_drv->dl_handle, "remora_gbm_wrapper_local") == nullptr;
++
+ 		gbm_mesa_drv->gbm_dev =
+ 		    gbm_mesa_drv->wrapper->dev_create(gbm_mesa_drv->gbm_node_fd.Get());
+ 		if (!gbm_mesa_drv->gbm_dev) {
+@@ -682,7 +698,9 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t
+ 		 * host allocator (venus-nvidia patch 0026) accepts these imports
+ 		 * precisely because the offsets are aligned.
+ 		 */
+-		for (size_t plane = 1; plane < drv_num_planes_from_format(format); plane++) {
++		for (size_t plane = 1; drv->restack_yuv_planes &&
++				       plane < drv_num_planes_from_format(format);
++		     plane++) {
+ 			uint32_t prev_end =
+ 			    bo->meta.offsets[plane - 1] + bo->meta.sizes[plane - 1];
+ 			bo->meta.offsets[plane] = ALIGN(prev_end, 64 * 1024);

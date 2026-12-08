@@ -15,23 +15,51 @@ vendor/source-build/apply-container-patches.sh <TREE> \
 
 (`git am --3way`, falling back to `git apply --3way`; re-applying is a no-op.)
 
+## Container-only, at run time
+
+The same `system.img` is also meant to boot on a real PC (the `installed` target, Remora ADR-0003),
+so a patch here must not change what a real boot does. Two mechanisms keep it that way:
+
+- **`REMORA_CONTAINER`**, a compile-time define on `init_second_stage` only. It covers what runs
+  before anything else exists: the container's first stage. The ramdisk's `init_first_stage` is
+  built without it and keeps the stock first stage (tmpfs `/dev`, fatal setup errors, first-stage
+  mount, `selinux_setup`).
+- **`/dev/.remora-container`**, a file the container's first stage creates in the container's own
+  `/dev`. Everything else keys off it: libselinux's short-circuits, minijail's seccomp skip, the
+  libvintf kernel-mismatch tolerance, the binder SID overrides in libbinder, libhwbinder and
+  hwservicemanager, netd's and the BPF loader's tolerances, clat's permission check, the
+  mirror-display secure upgrade, the SurfaceView secure-flag bypass (in `vendor/source-patches`),
+  the Trust warning defaults, and init's `/proc/self/cmdline` boot args. A file rather than an
+  environment variable, so a process `docker exec` starts sees it too. Nothing on a real boot
+  creates it.
+
+Where the original patch is someone else's (libselinux, minijail, libvintf, libhwbinder,
+hwservicemanager, libbinder), the gate is a separate Remora patch on top of it, so the original
+stays as its author wrote it. A new container-only change follows the same rule: gate it on one of
+the two, never compile it in unconditionally.
+
+Not yet gated, because a file in `rootdir/` cannot test a marker: `init.rc`'s `remora_binder_alloc`
+exec and missing `fusectl` mount, `ueventd.rc`'s removed `input` stanza, and the sysrq/modprobe
+writes `vendor/source-patches/system-core-a17` drops. The PC's vendor half restores what a real
+boot needs from its own rc files.
+
 ## What each patch does
 
 | Project | Fix |
 |---------|-----|
-| `system/core` | Split-init routing (`REMORA_CONTAINER` → `FirstStageMain`, first-stage built into second-stage binary); own cgroup ns + `/system/etc`→`/etc` bind; skip ramdisk first-stage-mount; first-stage errors non-fatal; second-stage re-exec forwarding `/proc/self/cmdline`; `/dev/ashmem` opened directly; cgroup v1 controllers `Optional`, v2 mount tolerates `EBUSY`; SELinux context computation short-circuited (`se_hack1`); `boot_config` reads `/proc/self/cmdline`; `init.rc`/`ueventd.rc` container tweaks. A second `0001` makes `property_service` parse `androidboot.*` from `/proc/self/cmdline` — in a container `/proc/cmdline` is the host kernel's, so without it no `ro.boot.*` value arrives at all. **0002**: libcutils memfd detection made sandbox-proof — `is_memfd_fd()` asks the fd via `F_GET_SEALS` before the `readlink(/proc/self/fd/*)` probe that Chromium's renderer sandbox denies, and the ashmem rdev probe uses the plain `/dev/ashmem` instead of the never-created `boot_id`-suffixed node; sandboxed WebView renderers failed every region validity check and composited black (bd remora-4ei.76) |
+| `system/core` | Split-init routing (`REMORA_CONTAINER` → `FirstStageMain`, first-stage built into second-stage binary); own cgroup ns + `/system/etc`→`/etc` bind; skip ramdisk first-stage-mount; first-stage errors non-fatal; second-stage re-exec forwarding `/proc/self/cmdline`; `/dev/ashmem` opened directly; cgroup v1 controllers `Optional`, v2 mount tolerates `EBUSY`; SELinux context computation short-circuited (`se_hack1`); `boot_config` reads `/proc/self/cmdline`; `init.rc`/`ueventd.rc` container tweaks. A second `0001` makes `property_service` parse `androidboot.*` from `/proc/self/cmdline` — in a container `/proc/cmdline` is the host kernel's, so without it no `ro.boot.*` value arrives at all. There `androidboot.ro.<key>` sets `ro.<key>` itself, which is how a profile's `ro_overrides` reach Android. **0002**: libcutils memfd detection made sandbox-proof — `is_memfd_fd()` asks the fd via `F_GET_SEALS` before the `readlink(/proc/self/fd/*)` probe that Chromium's renderer sandbox denies, and the ashmem rdev probe uses the plain `/dev/ashmem` instead of the never-created `boot_id`-suffixed node; sandboxed WebView renderers failed every region validity check and composited black (bd remora-4ei.76) |
 | `system/apex` | `apexd` creates the loop device node unconditionally + `mkdir /dev/block` (no `use_fiemap` data-APEX path) |
 | `system/netd` | Make netd tolerate the container's iptables/BPF limits (mirrors the A16 container-compat netd fix): `IptablesRestoreController::execute` ignores iptables errors (`res=0`) so `networkAddInterface`'s incoming-mark rule succeeds and `eth0` gets its routes; `Controllers::init()` iptables + bandwidth non-fatal; `BandwidthController::updateQuota` non-fatal; `TetherController::getTetherStats` returns empty (stops `NetworkStatsService` throwing during `systemReady`, which aborted the ethernet NetworkAgent registration → no route → no adb); `main.cpp` `libnetd_updatable_init` non-fatal. Pairs with the host netfilter modules below. |
 | `system/bpf` | bpf `Loader` failures non-fatal (BPF is global/partial in a container) |
 | `system/vold` | ignore project-quota `ioctl` error |
-| `system/hwservicemanager`, `system/libhwbinder` | boot fixes for the HIDL service manager and binder in a container |
-| `system/libvintf` | skip the VINTF compatibility check, and tolerate a failed `/proc/config.gz` read |
-| `external/minijail` | seccomp disabled |
-| `external/selinux` | libselinux treats SELinux as disabled — the container runs without `/sys/fs/selinux` |
+| `system/hwservicemanager`, `system/libhwbinder` | boot fixes for the HIDL service manager and binder in a container; **0002** limits them to the container |
+| `system/libvintf` | skip the VINTF compatibility check, and tolerate a failed `/proc/config.gz` read; **0003** limits the skip to the container |
+| `external/minijail` | seccomp disabled; **0002** only in the container |
+| `external/selinux` | libselinux treats SELinux as disabled — the container runs without `/sys/fs/selinux`; **0002** only in the container |
 | `packages/modules/Connectivity` | `NetBpfLoad` proc-write / progId checks non-fatal; `ClatCoordinator::verifyClatPerms()` `abort()` → log (clat 464xlat BPF maps aren't pinned in the container, which has no NAT64) |
 | `packages/modules/Telephony` | `framework-telecom` `min_sdk_version` 37 → 36 so `derive_classpath` keeps it on the runtime BOOTCLASSPATH at device SDK 36, matching the build boot image (49 == 49) — otherwise `boot.art` component layout mismatches and zygote dies |
 | `frameworks/av` | bring back OMX; `SoftAVCEnc` build flags; the software-renderer colour-format workaround for Mesa video playback |
-| `frameworks/native` | (0) binder boot fixes in `libbinder`. (1) SurfaceFlinger skips an invalid HWC colour mode (`-22`) instead of failing on it. (2) SurfaceFlinger marks the mirror agent's capture displays — `remora-mirror` and `remora-display` — secure, so protected (Widevine/HDCP) layers composite into the capture instead of blanking to black; DRM video otherwise plays on the secure primary display and shows black in the mirror. The agent runs as `shell` and cannot request `VIRTUAL_DISPLAY_FLAG_SECURE` itself, and the container has no real external output to protect (bd remora-wes) |
+| `frameworks/native` | (0) binder boot fixes in `libbinder`. (1) SurfaceFlinger skips an invalid HWC colour mode (`-22`) instead of failing on it. (2) SurfaceFlinger marks the mirror agent's capture displays — `remora-mirror` and `remora-display` — secure, so protected (Widevine/HDCP) layers composite into the capture instead of blanking to black; DRM video otherwise plays on the secure primary display and shows black in the mirror. The agent runs as `shell` and cannot request `VIRTUAL_DISPLAY_FLAG_SECURE` itself, and the container has no real external output to protect (bd remora-wes). (3)–(6) the mirror path in SurfaceFlinger. **0007** limits libbinder's SID overrides and **0008** the secure upgrade to the container |
 | `frameworks/base` | `ProcessList` cgroup write tolerance |
 | `build/make` | keep `framework-telecom` on the bootclasspath as a platform `/system` jar (`default_art_config.mk` `RELEASE_TELECOM_MAINLINE_MODULE` else-branch) — `SystemServiceRegistry` hard-references `TelecomManager`, which lives only in that jar |
 | `build/release` | cp2a: disable `require_gralloc4_or_newer`, so SurfaceFlinger keeps the gralloc 2 mapper the image's gralloc modules implement |

@@ -479,6 +479,14 @@ QByteArray streamStartRecord(quint8 codec) {
     return record(quint8(StreamRecord::Start), body);
 }
 
+QByteArray streamFormatRecord(quint32 width, quint32 height, bool resized) {
+    QByteArray body;
+    putU32(body, width);
+    putU32(body, height);
+    putU8(body, resized ? 1 : 0);
+    return record(quint8(StreamRecord::Format), body);
+}
+
 QByteArray streamConfigRecord(const QByteArray &config) {
     return record(quint8(StreamRecord::Config), config);
 }

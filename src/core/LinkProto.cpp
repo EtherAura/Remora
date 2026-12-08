@@ -8,6 +8,8 @@
 #include <QUrlQuery>
 #include <QtEndian>
 
+#include <cmath>
+
 namespace remora::link {
 
 namespace {
@@ -232,12 +234,57 @@ std::optional<QByteArray> amendSessionRequest(const QByteArray &afterHello,
     lines.removeIf([](const QString &l) { return l.startsWith(QLatin1String("video_codec=")); });
     lines << QStringLiteral("video_codec=") + video->codec;
     if (!video->encoder.isEmpty()) lines << QStringLiteral("video_encoder=") + video->encoder;
+    if (video->maxSide > 0) {
+        for (QString &l : lines) {
+            if (!l.startsWith(QLatin1String("new_display="))) continue;
+            // new_display=WxH[/dpi]: an empty one follows the main display, which is not ours to
+            // size.
+            const QString v = l.mid(12), dims = v.section(QLatin1Char('/'), 0, 0);
+            const int x = int(dims.indexOf(QLatin1Char('x')));
+            if (x <= 0) continue;
+            const DisplaySize fitted = fitDisplay(
+                {dims.left(x).toInt(), dims.mid(x + 1).toInt(),
+                 v.contains(QLatin1Char('/')) ? v.section(QLatin1Char('/'), 1).toInt() : 0},
+                video->maxSide);
+            l = QStringLiteral("new_display=%1x%2").arg(fitted.width).arg(fitted.height);
+            if (fitted.dpi > 0) l += QStringLiteral("/%1").arg(fitted.dpi);
+        }
+    }
     const QByteArray opts = (lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
     if (opts.size() > 0xffff) return afterHello;
     QByteArray out = afterHello.left(2);
     putU16(out, quint16(opts.size()));
     out += opts;
     out += afterHello.mid(4 + optLen);
+    return out;
+}
+
+DisplaySize fitDisplay(DisplaySize asked, int maxSide) {
+    const int longSide = qMax(asked.width, asked.height);
+    if (maxSide <= 0 || longSide <= maxSide) return asked;
+    const double f = double(maxSide) / longSide;
+    DisplaySize out;
+    out.width = qMax(2, int(std::lround(asked.width * f)) & ~1);
+    out.height = qMax(2, int(std::lround(asked.height * f)) & ~1);
+    out.dpi = asked.dpi > 0 ? qMax(1, int(std::lround(asked.dpi * f))) : 0;
+    return out;
+}
+
+QByteArray fitResizeRecord(const QByteArray &record, int maxSide) {
+    // u32 size (type + body), u8 type 0x08, u16 width, u16 height[, u16 dpi]
+    constexpr quint8 kResize = 0x08;
+    if (maxSide <= 0 || record.size() < 9 || quint8(record[4]) != kResize) return record;
+    const auto *raw = reinterpret_cast<const uchar *>(record.constData());
+    const bool hasDpi = record.size() >= 11;
+    const DisplaySize asked{qFromBigEndian<quint16>(raw + 5), qFromBigEndian<quint16>(raw + 7),
+                            hasDpi ? qFromBigEndian<quint16>(raw + 9) : 0};
+    const DisplaySize fitted = fitDisplay(asked, maxSide);
+    if (fitted == asked) return record;
+    QByteArray out = record.left(5);
+    putU16(out, quint16(fitted.width));
+    putU16(out, quint16(fitted.height));
+    if (hasDpi) putU16(out, quint16(fitted.dpi));
+    out += record.mid(hasDpi ? 11 : 9);
     return out;
 }
 

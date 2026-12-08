@@ -143,7 +143,14 @@ const QVector<SourcePatch> &sourcePatches() {
           "0012-gbm_mesa-skip-glob-hits-that-are-not-DRM-devices.patch",
           // Software-rendered app surfaces are CPU writers too. Read-only maps
           // still use shadow detiling; GPU-only scanout retains its modifiers.
-          "0013-gbm_mesa-CPU-writers-require-linear-buffers.patch"},
+          "0013-gbm_mesa-CPU-writers-require-linear-buffers.patch",
+          // 0007's 64 KiB plane re-stack is for NVIDIA's Vulkan, which only the vtest wrapper
+          // serves. Under the local wrapper (Intel, AMD) Intel's VA driver writes NV12 chroma right
+          // after luma whatever offset it is handed, so the re-stacked metadata sent every CPU
+          // reader of a hardware-decoded frame to the wrong bytes: exact luma, garbage chroma
+          // (bd remora-9roj). The local wrapper exports remora_gbm_wrapper_local; with it present
+          // the planes stay tight. The prebuilt vtest wrapper lacks it, so NVIDIA is unchanged.
+          "0014-gbm_mesa-re-stack-YUV-planes-only-for-the-vtest-wrapper.patch"},
          false, false, "gpu", {17}, {.venus = true}},
         // ITS OWN ENTRY, not a fourth file in the minigbm_rendernode series, for two reasons. The
         // series resolves per version and the -a<ver> directory REPLACES the shared one rather than

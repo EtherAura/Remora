@@ -1,0 +1,58 @@
+From b13f041782d291ca407854e411dffeba75017dc5 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:56:32 -0500
+Subject: [PATCH] libselinux: take the container short-circuits only in a
+ Remora container
+
+The ignore-selinux patch makes every se_hack site unconditional: SELinux reads as disabled,
+access checks allow, context reads answer "HACKED". Built into the same system image a real boot
+uses, that would leave a device with no userspace SELinux at all.
+
+se_hack() and se_hack1() now test selinux_remora_container(): /dev/.remora-container, which the
+container's first-stage init creates and nothing on a real boot does (Remora ADR-0003). It is a
+file rather than an environment variable so that processes docker exec starts, which do not
+descend from init, still see it. Inline in the header, so libselinux exports nothing new.
+
+Change-Id: I01ea7e8c048759fb0b99736550cb65d948b970ec
+---
+ libselinux/include/selinux/selinux.h | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/libselinux/include/selinux/selinux.h b/libselinux/include/selinux/selinux.h
+index 01e4a3f6..abe7715f 100644
+--- a/libselinux/include/selinux/selinux.h
++++ b/libselinux/include/selinux/selinux.h
+@@ -3,10 +3,28 @@
+ 
+ #include <sys/types.h>
+ #include <stdarg.h>
++#include <unistd.h>
++
++/*
++ * In a Remora container SELinux is off, and these short-circuits stand in for it: an access check
++ * allows, a context read answers "HACKED", a context write succeeds. Only there. The container's
++ * first-stage init creates /dev/.remora-container; on a real boot nothing does, and every call
++ * takes its stock path (Remora ADR-0003). Inline, so libselinux exports nothing new.
++ */
++static inline int selinux_remora_container(void)
++{
++	static int cached = -1;
++	int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++	if (v < 0) {
++		v = access("/dev/.remora-container", F_OK) == 0;
++		__atomic_store_n(&cached, v, __ATOMIC_RELAXED);
++	}
++	return v;
++}
+ 
+ #define SE_HACK
+-#define se_hack() if (1) return
+-#define se_hack1(p) if (1) return p
++#define se_hack() if (selinux_remora_container()) return
++#define se_hack1(p) if (selinux_remora_container()) return p
+ 
+ #ifdef __cplusplus
+ extern "C" {
+-- 
+2.56.1
+

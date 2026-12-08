@@ -7,8 +7,21 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Added
+
+- The phone app opens this Windows PC's own apps, as it does a Linux PC's: everything in the Start
+  menu's All apps, each on a screen of the phone's shape with its sound, and touch and keys from the
+  phone. The installer adds the Virtual Display Driver, whose monitors are those screens and stay
+  detached while no phone uses one ([Windows](docs/user/Windows.md#this-pcs-apps)). The picture
+  comes from the GPU's encoder where the PC has one and from Windows' own otherwise, in H.264 when
+  no H.265 encoder on the PC works.
+
 ### Fixed
 
+- A phone at its full size no longer gets an Android app cut off on its right side, on Windows
+  and wherever the software H.264 encoder serves it: that encoder takes no side past 2048 pixels,
+  and the picture was the display cropped to it. The link now asks for a display that fits, with
+  its density scaled to match, so the app looks the same and nothing is cut off.
 - The phone app can pair with a Windows PC. On Windows, `remora link pair`, `remora link serve` and
   the Phone page stopped at "the link's identity is made with the openssl command, which is not
   installed". With a key in place, every phone's connection still failed, because Windows' own TLS
@@ -21,6 +34,21 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   Remora uses for the profile's own app windows.
 - A pairing code made on Windows no longer starts with an address no phone can reach: an IPv6
   site-local one, named after the loopback interface.
+- A profile's `ro_overrides` take effect on Android 17. Each entry reached Android as
+  `ro.boot.ro.<key>`, which nothing reads, so none of them changed anything. It now sets
+  `ro.<key>` itself, over the image's own value. The fix is in the image, so it needs a rebuilt
+  one.
+- On Intel and AMD graphics, connecting to Android no longer sometimes restarts it. Two buffer
+  allocations at once could crash its graphics allocator, which took the whole interface down
+  with it; connecting makes several at once. The fix had been written in November but never
+  reached an image, because the component is built with Mesa and Mesa was not rebuilt. Image
+  builds now build it from source every time. Images need to be rebuilt to pick up the fix.
+- On Intel and AMD graphics, software video decoding works. The CPU could not read or write any
+  buffer in a YUV format, so every software decoder produced nothing: video in a format the
+  hardware decoders do not cover, and any app decoding into memory rather than onto the screen.
+  On Intel, video the hardware decodes into memory has the right colours as well: the decoder
+  writes each frame's colour straight after its brightness, and the frame told apps to look
+  further on. Images need to be rebuilt to pick up the fix.
 
 ### Changed
 

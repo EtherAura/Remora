@@ -20,7 +20,9 @@
 #include <QSysInfo>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QThread>
 #include <QTimer>
+#include <QtEndian>
 #include <utility>
 
 #include <openssl/err.h>
@@ -99,6 +101,22 @@ QString pairingAddress(const QHostAddress &address, quint16 port) {
     QHostAddress bare = address;
     bare.setScopeId({});
     return QStringLiteral("[%1]:%2").arg(bare.toString()).arg(port);
+}
+
+bool connectHostAgent(QLocalSocket *sock, const QString &address, const std::function<void()> &start) {
+    sock->connectToServer(address);
+    if (sock->waitForConnected(2000)) return true;
+    if (!start) return false;
+    start();
+    // A missing pipe fails at once rather than waiting, so this asks again until the new agent
+    // is listening.
+    for (int i = 0; i < 20; ++i) {
+        QThread::msleep(250);
+        sock->abort();
+        sock->connectToServer(address);
+        if (sock->waitForConnected(250)) return true;
+    }
+    return false;
 }
 
 namespace {
@@ -258,14 +276,22 @@ bool forgetDevice(const QString &name) {
 
 // --- splice ------------------------------------------------------------------------------------
 
-void splice(QIODevice *a, QIODevice *b, QObject *owner) {
+void splice(QIODevice *a, QIODevice *b, QObject *owner,
+            std::function<QByteArray(QByteArray &held)> aToB) {
     // Bounded on both sides, so a stalled reader stalls its writer instead of filling this
     // process's memory.
     limitReadBuffer(a, kSpliceHigh);
     limitReadBuffer(b, kSpliceHigh);
-    auto pump = [](QIODevice *from, QIODevice *to) {
-        while (to->bytesToWrite() < kSpliceHigh && from->bytesAvailable() > 0)
-            to->write(from->read(std::min(from->bytesAvailable(), kSpliceChunk)));
+    auto held = std::make_shared<QByteArray>();
+    auto pump = [=](QIODevice *from, QIODevice *to) {
+        while (to->bytesToWrite() < kSpliceHigh && from->bytesAvailable() > 0) {
+            QByteArray chunk = from->read(std::min(from->bytesAvailable(), kSpliceChunk));
+            if (aToB && from == a) {
+                *held += chunk;
+                chunk = aToB(*held);
+            }
+            to->write(chunk);
+        }
     };
     QObject::connect(a, &QIODevice::readyRead, owner, [=] { pump(a, b); });
     QObject::connect(b, &QIODevice::readyRead, owner, [=] { pump(b, a); });
@@ -288,15 +314,39 @@ void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, Q
     struct Head {
         QByteArray held;
         bool helloPassed = false;
+        int maxSide = 0;  // the chosen encoder's: later RESIZEs are fitted to it too
         QList<QMetaObject::Connection> connections;
     };
     auto head = std::make_shared<Head>();
     head->held = std::move(held);
+    VideoChooser noting = [head, choose](const QString &codec) {
+        const auto video = choose ? choose(codec) : std::nullopt;
+        if (video) head->maxSide = video->maxSide;
+        return video;
+    };
     auto finish = [=](const QByteArray &rest) {
         for (const auto &c : std::as_const(head->connections)) QObject::disconnect(c);
         head->connections.clear();
         agent->write(rest);
-        splice(phone, agent, owner);
+        if (head->maxSide <= 0) return splice(phone, agent, owner);
+        // The control connection's records from here on, a RESIZE fitted like the request.
+        // Records past any control record's size are not ours to judge: they pass as they are.
+        const int maxSide = head->maxSide;
+        splice(phone, agent, owner, [maxSide](QByteArray &pending) {
+            QByteArray out;
+            while (pending.size() >= 4) {
+                const quint32 size = qFromBigEndian<quint32>(pending.constData());
+                if (size == 0 || size > mirror::kControlRecordMax) {
+                    out += pending;
+                    pending.clear();
+                    break;
+                }
+                if (pending.size() < qsizetype(4 + size)) break;
+                out += fitResizeRecord(pending.left(4 + size), maxSide);
+                pending.remove(0, 4 + size);
+            }
+            return out;
+        });
     };
     auto feed = [=] {
         head->held += phone->readAll();
@@ -312,7 +362,7 @@ void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, Q
             head->helloPassed = true;
         }
         if (head->held.size() > kMostHeld) return finish(std::exchange(head->held, {}));
-        if (const auto out = amendSessionRequest(head->held, choose)) {
+        if (const auto out = amendSessionRequest(head->held, noting)) {
             head->held.clear();
             finish(*out);
         }
@@ -475,8 +525,7 @@ void LinkServer::connectSource(QSslSocket *sock, const QString &sourceId, const 
     QString error;
     if (sourceId == kComputerSourceId) {
         auto *local = new QLocalSocket(sock);
-        local->connectToServer(sources_.hostAgentSocket);
-        if (!local->waitForConnected(2000))
+        if (!connectHostAgent(local, sources_.hostAgentSocket, sources_.startHostAgent))
             return refuse(sock, QStringLiteral("this computer's apps are not being served — start "
                                                "remora-host-agent"));
         target = local;

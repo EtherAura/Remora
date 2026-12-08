@@ -255,6 +255,9 @@ private slots:
         // control records. A separate reader parses these, so they are pinned here rather than
         // only round-tripped through this codebase's readers.
         QCOMPARE(streamStartRecord(kCodecOpus), hex("00000002" "01" "81"));
+        // FORMAT: u32 width, u32 height, u8 flags (bit 0: after a resize).
+        QCOMPARE(streamFormatRecord(1080, 2400), hex("0000000a" "02" "00000438" "00000960" "00"));
+        QCOMPARE(streamFormatRecord(2400, 1080, true), hex("0000000a" "02" "00000960" "00000438" "01"));
         QCOMPARE(streamConfigRecord(hex("4f707573")), hex("00000005" "03" "4f707573"));
         QCOMPARE(streamFrameRecord(20000, true, hex("aa")),
                  hex("0000000b" "04" "0000000000004e20" "01" "aa"));

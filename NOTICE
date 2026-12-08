@@ -59,6 +59,15 @@ FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) — the F
     LGPL v2.1 or later; a build configured with GPL components is GPL v2 or later.
     https://ffmpeg.org/  ·  Used by the mirror client to decode and record the device stream.
 
+Virtual Display Driver — VirtualDrivers. MIT License.
+    https://github.com/VirtualDrivers/Virtual-Display-Driver  ·  The Windows installer carries its
+    signed driver package (26.12.3) and installs it: its monitors are a phone's screens for the PC's
+    own apps. Its licence is beside it as vdd\VirtualDisplayDriver-LICENSE.txt.
+
+nefcon — Nefarius Software Solutions e.U. MIT License.
+    https://github.com/nefarius/nefcon  ·  The Windows installer carries nefconc.exe to create the
+    driver's device; its licence is beside it as vdd\nefcon-LICENSE.txt.
+
 OpenSSL (libcrypto; libssl through Qt) — the OpenSSL Project. Apache License 2.0.
     https://www.openssl.org/  ·  Remora links libcrypto dynamically to make the phone link's key
     and certificate. The Windows installer carries OpenSSL 3.5's two DLLs, built from the release

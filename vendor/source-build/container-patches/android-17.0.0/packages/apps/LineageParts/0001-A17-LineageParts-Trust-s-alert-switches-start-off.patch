@@ -1,4 +1,4 @@
-From f8aa037d80d198c2cab450de46595d5eac2bfd8b Mon Sep 17 00:00:00 2001
+From d9c20b525c42e7932efa35281b6504cf70991fc1 Mon Sep 17 00:00:00 2001
 From: Remora <remora@localhost>
 Date: Tue, 24 Nov 2026 09:55:33 -0500
 Subject: [PATCH] A17 LineageParts: Trust's alert switches start off
@@ -9,33 +9,46 @@ no warnings, because a container fails both checks (SELinux, test keys)
 by construction. Read the same default here, so the Alerts switches
 show what the service does, and turning one on writes only that bit.
 
+Only in a Remora container (the /dev/.remora-container marker, Remora
+ADR-0003): on a real boot the upstream default stands, as it does in
+the service.
+
 Change-Id: I9d0ef4e503f2595a124cf76c0a91770d5bd36c9c
 ---
- src/org/lineageos/lineageparts/trust/TrustPreferences.java | 6 ++++--
- 1 file changed, 4 insertions(+), 2 deletions(-)
+ .../lineageparts/trust/TrustPreferences.java        | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/src/org/lineageos/lineageparts/trust/TrustPreferences.java b/src/org/lineageos/lineageparts/trust/TrustPreferences.java
-index c76357c..c3019a3 100644
+index c76357c..445177e 100644
 --- a/src/org/lineageos/lineageparts/trust/TrustPreferences.java
 +++ b/src/org/lineageos/lineageparts/trust/TrustPreferences.java
-@@ -93,8 +93,10 @@ public class TrustPreferences extends SettingsPreferenceFragment {
+@@ -93,8 +93,11 @@ public class TrustPreferences extends SettingsPreferenceFragment {
          setupSecurityPatches(secPLevel, secVLevel);
          setupEncryption(encryptLevel);
  
-+        // Remora: unset means no warnings, as in TrustInterfaceService (a container fails both
-+        // checks by construction).
++        // Remora: in a container unset means no warnings, as in TrustInterfaceService (a
++        // container fails both checks by construction); on a real boot the upstream default
++        // stands.
          int currentFeatures = LineageSettings.Secure.getInt(getContext().getContentResolver(),
 -                LineageSettings.Secure.TRUST_WARNINGS, TrustInterface.TRUST_WARN_MAX_VALUE);
-+                LineageSettings.Secure.TRUST_WARNINGS, 0);
++                LineageSettings.Secure.TRUST_WARNINGS, defaultTrustWarnings());
          mWarnSELinuxPref.setChecked((currentFeatures & TrustInterface.TRUST_WARN_SELINUX) != 0);
          mWarnKeysPref.setChecked((currentFeatures & TrustInterface.TRUST_WARN_PUBLIC_KEY) != 0);
  
-@@ -212,7 +214,7 @@ public class TrustPreferences extends SettingsPreferenceFragment {
+@@ -210,9 +213,15 @@ public class TrustPreferences extends SettingsPreferenceFragment {
+         return true;
+     }
  
++    // /dev/.remora-container exists only in a Remora container (Remora ADR-0003).
++    private static int defaultTrustWarnings() {
++        return new java.io.File("/dev/.remora-container").exists()
++                ? 0 : TrustInterface.TRUST_WARN_MAX_VALUE;
++    }
++
      private boolean onWarningChanged(Boolean value, int feature) {
          int original = LineageSettings.Secure.getInt(requireContext().getContentResolver(),
 -                LineageSettings.Secure.TRUST_WARNINGS, TrustInterface.TRUST_WARN_MAX_VALUE);
-+                LineageSettings.Secure.TRUST_WARNINGS, 0);
++                LineageSettings.Secure.TRUST_WARNINGS, defaultTrustWarnings());
          int newValue = value ? (original | feature) : (original & ~feature);
          boolean success = LineageSettings.Secure.putInt(requireContext().getContentResolver(),
                  LineageSettings.Secure.TRUST_WARNINGS,

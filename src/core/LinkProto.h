@@ -70,7 +70,24 @@ std::optional<QString> profileFromSourceId(const QString &id);
 struct SessionVideo {
     QString codec;    // h264, h265 or av1
     QString encoder;  // empty: leave the agent's choice
+    // The encoder's largest side, when a client may ask past it (0: none). The agent then makes the
+    // stream smaller but keeps the display at the size asked, and the picture is the display cut
+    // off rather than scaled (remora-zdpt): so a display asked larger is made this size, its
+    // density scaled with it, which keeps the app's layout and cuts nothing.
+    int maxSide = 0;
 };
+
+// A display's size and density, as new_display and RESIZE carry them (dpi 0: not given).
+struct DisplaySize {
+    int width = 0, height = 0, dpi = 0;
+    bool operator==(const DisplaySize &) const = default;
+};
+// The display a client asking for `asked` gets when no side may pass `maxSide`: the same shape and
+// the same layout (the density scaled by the same factor), sides even. As asked when it fits.
+DisplaySize fitDisplay(DisplaySize asked, int maxSide);
+// One control record (u32 size, u8 type, body) as it must reach the agent: a RESIZE fitted to
+// `maxSide`, anything else as it came.
+QByteArray fitResizeRecord(const QByteArray &record, int maxSide);
 using VideoChooser = std::function<std::optional<SessionVideo>(const QString &askedCodec)>;
 
 // The phone→agent bytes of a connected Android source pass in two steps. The hello, the 8 bytes a

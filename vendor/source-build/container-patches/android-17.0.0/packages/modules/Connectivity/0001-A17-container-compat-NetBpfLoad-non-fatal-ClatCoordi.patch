@@ -1,45 +1,70 @@
-From 845b93384420a7f6d683d67c57cef5d5bf3aad0c Mon Sep 17 00:00:00 2001
+From 465b65c65e34980750a2af3f6c6d825da6c13982 Mon Sep 17 00:00:00 2001
 From: Remora <noreply@localhost>
 Date: Tue, 21 Jul 2026 12:11:15 -0400
 Subject: [PATCH] A17 container-compat: NetBpfLoad non-fatal + ClatCoordinator
  BPF verify non-fatal
 
+Each tolerance applies only in a Remora container (the /dev/.remora-container marker,
+Remora ADR-0003), which shares the host's kernel: its BPF state is global and its
+sysctls are not Android's to write. On a real boot the loader's failures and a clat
+object with the wrong permissions are fatal again, as upstream has it.
+
 Change-Id: I0746cf5c1e61406857640b92443770fa5a2baef2
 ---
- bpf/loader/NetBpfLoad.cpp                      | 18 ++++++++++++++----
- ...oid_server_connectivity_ClatCoordinator.cpp |  8 +++++++-
- 2 files changed, 21 insertions(+), 5 deletions(-)
+ bpf/loader/NetBpfLoad.cpp                     | 37 +++++++++++++++----
+ ...id_server_connectivity_ClatCoordinator.cpp | 13 ++++++-
+ 2 files changed, 42 insertions(+), 8 deletions(-)
 
 diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
-index 7ba3247..e5c4898 100644
+index 7ba3247dcc..d5854fd858 100644
 --- a/bpf/loader/NetBpfLoad.cpp
 +++ b/bpf/loader/NetBpfLoad.cpp
-@@ -1754,12 +1754,15 @@ static int doLoad(char** argv, char * const envp[]) {
+@@ -82,6 +82,15 @@ using std::chrono::duration_cast;
+ using std::chrono::milliseconds;
+ using std::chrono::steady_clock;
+ 
++// The loader's container-compat tolerances apply only in a Remora container, which shares the
++// host's kernel: its BPF state is global and its sysctls are not Android's to write.
++// /dev/.remora-container exists only there; on a real boot each failure is fatal again, as
++// upstream has it (Remora ADR-0003).
++static bool isRemoraContainer() {
++    static const bool container = access("/dev/.remora-container", F_OK) == 0;
++    return container;
++}
++
+ namespace android {
+ namespace bpf {
+ 
+@@ -1754,12 +1763,19 @@ static int doLoad(char** argv, char * const envp[]) {
          //  kernel does not have CONFIG_BPF_JIT=y)
          // BPF_JIT is required by R VINTF (which means 4.14/4.19/5.4 kernels),
          // but 4.14/4.19 were released with P & Q, and only 5.4 is new in R+.
 -        if (!writeFile("/proc/sys/net/core/bpf_jit_enable", "1\n")) return 24;
 +        // /proc/sys/net/core is read-only / not writable in the container — log, don't fail.
-+        if (!writeFile("/proc/sys/net/core/bpf_jit_enable", "1\n"))
++        if (!writeFile("/proc/sys/net/core/bpf_jit_enable", "1\n")) {
 +            ALOGE("write 1 to /proc/sys/net/core/bpf_jit_enable FAILED");
++            if (!isRemoraContainer()) return 24;
++        }
  
          // Enable JIT kallsyms export for privileged users only
          // (Note: this (open) will fail with ENOENT 'No such file or directory' if
          //  kernel does not have CONFIG_HAVE_EBPF_JIT=y)
 -        if (!writeFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n")) return 25;
-+        if (!writeFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n"))
++        if (!writeFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n")) {
 +            ALOGE("write 1 to /proc/sys/net/core/bpf_jit_kallsyms FAILED");
++            if (!isRemoraContainer()) return 25;
++        }
      }
  
      // Create all the pin subdirectories
-@@ -1785,13 +1788,16 @@ static int doLoad(char** argv, char * const envp[]) {
+@@ -1785,13 +1801,16 @@ static int doLoad(char** argv, char * const envp[]) {
          uint32_t progId = bpfGetNextProgId(0);  // expect 0 with errno == ENOENT
          if (progId || errno != ENOENT) {
              ALOGE("bpfGetNextProgId(zero) returned %u (errno %d)", progId, errno);
 -            return 32;
 +            // BPF programs/maps are global (kernel-wide, not namespaced); in a container
 +            // the host kernel may already have some loaded, so this is not fatal here.
-+            // return 32;
++            if (!isRemoraContainer()) return 32;
          }
          errno = 0;
          uint32_t mapId = bpfGetNextMapId(0);  // expect 0 with errno == ENOENT
@@ -47,29 +72,32 @@ index 7ba3247..e5c4898 100644
              ALOGE("bpfGetNextMapId(zero) returned %u (errno %d)", mapId, errno);
 -            return 33;
 +            // See above — pre-existing global BPF maps are not fatal in a container.
-+            // return 33;
++            if (!isRemoraContainer()) return 33;
          }
      } else if (isAtLeastKernelVersion(4, 14)) {  // implies S through U QPR2
          // bpfGetNext{Prog,Map}Id require 4.14+
-@@ -1836,9 +1842,13 @@ static int doLoad(char** argv, char * const envp[]) {
+@@ -1836,9 +1855,13 @@ static int doLoad(char** argv, char * const envp[]) {
          ALOGE("If this triggers reliably, you're probably missing kernel options or patches.");
          ALOGE("If this triggers randomly, you might be hitting some memory allocation "
                "problems or startup script race.");
+-        ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
+-        sleep(20);
+-        return 38;
 +        // The container kernel may lack some BPF features; don't hard-fail the loader
 +        // (reboot_on_failure would boot-loop) — log and continue.
-+#if 0
-         ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
-         sleep(20);
-         return 38;
-+#endif
++        if (!isRemoraContainer()) {
++            ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
++            sleep(20);
++            return 38;
++        }
      }
  
      auto end = steady_clock::now();
 diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
-index 70991eb..de30af8 100644
+index 70991ebad3..a31fcd6206 100644
 --- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
 +++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
-@@ -132,7 +132,13 @@ static void verifyClatPerms() {
+@@ -132,7 +132,18 @@ static void verifyClatPerms() {
  
  #undef V2
  
@@ -80,10 +108,15 @@ index 70991eb..de30af8 100644
 +    // abort() takes down system_server during NetworkStatsService JNI_OnLoad -> boot never
 +    // completes. The container has no NAT64/464xlat path (IPv4 via macvlan), so clat is unused; downgrade
 +    // the abort to a log so ClatCoordinator still registers and boot proceeds.
-+    if (fatal) ALOGE("clat bpf verification failed; continuing without clat (container)");
++    // Only in the container (/dev/.remora-container, Remora ADR-0003): on a real boot a clat
++    // object with the wrong permissions is fatal, as upstream has it.
++    if (fatal) {
++        if (access("/dev/.remora-container", F_OK) != 0) abort();
++        ALOGE("clat bpf verification failed; continuing without clat (container)");
++    }
  }
  
  #undef V
 -- 
-2.54.0
+2.56.1
 

@@ -1,0 +1,47 @@
+From 873f26cec4f5ace47078526509b211fc3ff72fc1 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:57:01 -0500
+Subject: [PATCH] libvintf: a kernel that fails the framework matrix is
+ incompatible outside a Remora container
+
+The ignore-compatibility-check patch drops the INCOMPATIBLE return for a runtime-info mismatch.
+In a container the runtime info is the host's kernel, so that is right there. Built into the same
+system image a real boot uses, it would let an Android kernel that fails the framework matrix
+pass the check silently.
+
+The return is back, and skipped only when /dev/.remora-container exists, which the container's
+first-stage init creates and nothing on a real boot does (Remora ADR-0003).
+
+Change-Id: I22e3ac0da3a295920ad52f27f02dba9897e00e27
+---
+ VintfObject.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/VintfObject.cpp b/VintfObject.cpp
+index d46ec97..429755f 100644
+--- a/VintfObject.cpp
++++ b/VintfObject.cpp
+@@ -16,6 +16,7 @@
+ #include "VintfObject.h"
+ 
+ #include <dirent.h>
++#include <unistd.h>
+ 
+ #include <algorithm>
+ #include <functional>
+@@ -744,6 +745,12 @@ int32_t VintfObject::checkCompatibility(std::string* error, CheckFlags::Type fla
+                 error->insert(0,
+                               "Runtime info and framework compatibility matrix are incompatible: ");
+             }
++            // In a Remora container the runtime info is the host's kernel, which the framework
++            // matrix has no reason to match, so the mismatch is reported and boot goes on. On a
++            // real boot it is Android's own kernel, and the mismatch counts (Remora ADR-0003).
++            if (access("/dev/.remora-container", F_OK) != 0) {
++                return INCOMPATIBLE;
++            }
+         }
+     }
+ 
+-- 
+2.56.1
+

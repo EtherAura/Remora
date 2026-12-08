@@ -1,4 +1,4 @@
-From 580879a6ce125f9a547b5defebef92e733426bc6 Mon Sep 17 00:00:00 2001
+From 5dd0590895c0d90d17f3bd0ce437d1126628e05f Mon Sep 17 00:00:00 2001
 From: Remora <noreply@localhost>
 Date: Tue, 21 Jul 2026 18:51:48 -0400
 Subject: [PATCH] A17 container-compat: make netd tolerate the container's
@@ -21,35 +21,46 @@ netd fix:
   ethernet NetworkAgent registration).
 - main.cpp: libnetd_updatable_init non-fatal.
 
-Pairs with loading the legacy iptables kernel modules on the guest
-(kvm-guest-guest-setup.sh) so the rules actually apply where the kernel allows.
+Each tolerance applies only in a Remora container (isRemoraContainer(), the
+/dev/.remora-container marker, Remora ADR-0003). On a real boot every one of these
+failures is fatal again, as upstream has it: a firewall or accounting rule that did
+not load must not pass silently there.
 
 Change-Id: I3d377383c3b64ec8489ed21af31fd3165e0b68f6
 ---
  server/BandwidthController.cpp       |  1 +
- server/Controllers.cpp               | 14 ++++++++++++--
+ server/Controllers.cpp               | 15 +++++++++++++--
  server/IptablesRestoreController.cpp |  7 +++++++
- server/TetherController.cpp          | 11 ++++++++---
- server/main.cpp                      |  3 ++-
- 5 files changed, 30 insertions(+), 6 deletions(-)
+ server/NetdConstants.h               |  9 +++++++++
+ server/TetherController.cpp          | 13 +++++++++++--
+ server/main.cpp                      |  4 +++-
+ 6 files changed, 44 insertions(+), 5 deletions(-)
 
 diff --git a/server/BandwidthController.cpp b/server/BandwidthController.cpp
-index 8a96738..7df76f1 100644
+index 8a967387..f1409757 100644
 --- a/server/BandwidthController.cpp
 +++ b/server/BandwidthController.cpp
 @@ -527,6 +527,7 @@ int BandwidthController::updateQuota(const std::string& quotaName, int64_t bytes
      if (!isOk(file)) {
          int res = errno;
          ALOGE("Updating quota %s failed (%s)", quotaName.c_str(), toString(file).c_str());
-+        res = 0;  // A17: bandwidth quota fs isn't writable in the container — non-fatal
++        if (android::net::isRemoraContainer()) res = 0;  // A17: the quota fs isn't writable there — non-fatal
          return -res;
      }
      // TODO: should we propagate this error?
 diff --git a/server/Controllers.cpp b/server/Controllers.cpp
-index 8a2c3be..c035abe 100644
+index 8a2c3be3..854bda93 100644
 --- a/server/Controllers.cpp
 +++ b/server/Controllers.cpp
-@@ -324,18 +324,28 @@ int Controllers::initIptablesRules() {
+@@ -29,6 +29,7 @@
+ #include "ConnmarkFlags.h"
+ #include "Controllers.h"
+ #include "IdletimerController.h"
++#include "NetdConstants.h"
+ #include "NetworkController.h"
+ #include "RouteController.h"
+ #include "XfrmController.h"
+@@ -324,18 +325,28 @@ int Controllers::initIptablesRules() {
  void Controllers::init() {
      if (initIptablesRules()) {
          gLog.error("Failed to initialize iptables rules");
@@ -61,7 +72,7 @@ index 8a2c3be..c035abe 100644
 +        // NetworkManagementService waiting for netd and boot_completed never fires. netd's binder
 +        // interface must still come up, so tolerate the failure. Firewall/accounting rules are
 +        // degraded; basic networking over the container's macvlan/host path is unaffected.
-+        // exit(1);
++        if (!android::net::isRemoraContainer()) exit(1);
      }
      Stopwatch s;
  
@@ -76,12 +87,12 @@ index 8a2c3be..c035abe 100644
          // to bootup we will trigger rollback and thus this offers us protection against
          // a mainline update breaking things.
 -        exit(2);
-+        // exit(2);
++        if (!android::net::isRemoraContainer()) exit(2);
      }
      gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
  
 diff --git a/server/IptablesRestoreController.cpp b/server/IptablesRestoreController.cpp
-index 49b48d3..263094f 100644
+index 49b48d3a..a1d53184 100644
 --- a/server/IptablesRestoreController.cpp
 +++ b/server/IptablesRestoreController.cpp
 @@ -349,6 +349,13 @@ int IptablesRestoreController::execute(const IptablesTarget target, const std::s
@@ -94,22 +105,51 @@ index 49b48d3..263094f 100644
 +    // eth0 never joins the network -> no route -> no adb. Ignore the iptables error so netd's network
 +    // setup completes; firewall/accounting is degraded but basic routing (the goal) works. This
 +    // matches the A16 container-compat netd fix.
-+    res = 0;  // ignore iptables error
++    if (android::net::isRemoraContainer()) res = 0;  // ignore iptables error
      return res;
  }
  
+diff --git a/server/NetdConstants.h b/server/NetdConstants.h
+index 69512395..f27bc2ad 100644
+--- a/server/NetdConstants.h
++++ b/server/NetdConstants.h
+@@ -20,6 +20,7 @@
+ #include <netdb.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <unistd.h>
+ 
+ #include <mutex>
+ #include <string>
+@@ -70,6 +71,14 @@ typedef std::unique_ptr<struct ifaddrs, struct IfaddrsDeleter> ScopedIfaddrs;
+ 
+ namespace android::net {
+ 
++// netd's container-compat tolerances apply only in a Remora container, whose host kernel lacks
++// Android's netfilter tables and BPF layer. /dev/.remora-container exists only there; on a real
++// boot every failure they swallow is fatal again, as upstream has it (Remora ADR-0003).
++inline bool isRemoraContainer() {
++    static const bool container = access("/dev/.remora-container", F_OK) == 0;
++    return container;
++}
++
+ /**
+  * This lock exists to make NetdNativeService RPCs (which come in on multiple Binder threads)
+  * coexist with the commands in CommandListener.cpp. These are presumed not thread-safe because
 diff --git a/server/TetherController.cpp b/server/TetherController.cpp
-index b159d95..36fa26e 100644
+index b159d958..f5fdd2e0 100644
 --- a/server/TetherController.cpp
 +++ b/server/TetherController.cpp
-@@ -907,9 +907,14 @@ StatusOr<TetherController::TetherStatsList> TetherController::getTetherStats() {
- 
+@@ -908,8 +908,17 @@ StatusOr<TetherController::TetherStatsList> TetherController::getTetherStats() {
      for (const IptablesTarget target : {V4, V6}) {
          std::string statsString;
--        if (int ret = iptablesRestoreFunction(target, GET_TETHER_STATS_COMMAND, &statsString)) {
+         if (int ret = iptablesRestoreFunction(target, GET_TETHER_STATS_COMMAND, &statsString)) {
 -            return statusFromErrno(-ret, StringPrintf("failed to fetch tether stats (%d): %d",
 -                                                      target, ret));
-+        if (iptablesRestoreFunction(target, GET_TETHER_STATS_COMMAND, &statsString)) {
++            if (!android::net::isRemoraContainer()) {
++                return statusFromErrno(-ret, StringPrintf("failed to fetch tether stats (%d): %d",
++                                                          target, ret));
++            }
 +            // A17: the container has only nf_tables loaded, so reading the legacy iptables
 +            // tether-stats chain fails with EPERM. Returning an error makes NetworkStatsService
 +            // .bootstrapStatsLocked() throw during systemReady, which then aborts ConnectivityService
@@ -121,19 +161,20 @@ index b159d95..36fa26e 100644
  
          if (int ret = addForwardChainStats(statsList, statsString, parsedIptablesOutput)) {
 diff --git a/server/main.cpp b/server/main.cpp
-index be9a1d0..45bcb7e 100644
+index be9a1d03..794e245d 100644
 --- a/server/main.cpp
 +++ b/server/main.cpp
-@@ -147,7 +147,8 @@ int main(const int argc, const char* argv[]) {
+@@ -147,7 +147,9 @@ int main(const int argc, const char* argv[]) {
  
      if (libnetd_updatable_init(cg2_path.c_str())) {
          ALOGE("libnetd_updatable_init failed");
 -        exit(1);
 +        // A17: libnetd_updatable (the BPF/cgroup network layer) can't fully init in the
 +        // container; don't exit — the rest of netd still brings up basic routing. Matches A16.
++        if (!android::net::isRemoraContainer()) exit(1);
      }
      gLog.info("libnetd_updatable_init success");
  
 -- 
-2.54.0
+2.56.1
 

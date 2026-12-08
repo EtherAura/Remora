@@ -34,6 +34,12 @@
 #                   connect. Its config directory is under Program Files: a cross-build otherwise
 #                   bakes in /usr/local/ssl, which Windows reads as C:\usr\local\ssl, a folder any
 #                   user can create and plant an openssl.cnf in.
+#   vdd/            the Virtual Display Driver 26.12.3 (VirtualDrivers, MIT, IddCx), whose monitors
+#                   are the phone's screens for this PC's own apps (bd remora-cwgw): the signed
+#                   driver-only package, signpath.cer (the catalog's signer, which the installer
+#                   trusts as a publisher only while it installs the driver: a silent install
+#                   otherwise fails 0xE0000242), and Nefarius' nefconc (MIT), which creates the
+#                   root-enumerated device the driver binds to. Their licences travel with them.
 #
 # Every archive is checked against a SHA-256 recorded here before anything is unpacked. BtbN
 # prunes old autobuilds, so its URL will eventually 404: pick a current n9.0 build from
@@ -61,9 +67,13 @@ ARCHIVES=(
     "qemu-setup.exe https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe f98a8aeb5f7faea9765b6dee28316c266cd179d80354a2fed8e50176f9a2e59f"
     "platform-tools.zip https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip 45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99"
     "openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    "vdd.zip https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
+    "vdd-LICENSE https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/26.12.3/LICENSE c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
+    "nefcon.zip https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip 28292f4b1417484db6ad23c47ffc18ea99d3de3bdb3bbbe60c8ed11703a3780a"
+    "nefcon-LICENSE https://raw.githubusercontent.com/nefarius/nefcon/v1.21.1/LICENSE 6e07dc26b416c292d55516d33f0e6fbd4567c250c65d11095b85199d98fb8e23"
 )
 
-for tool in curl sha256sum 7z bsdtar tar perl make; do
+for tool in curl sha256sum 7z bsdtar tar perl make openssl; do
     command -v "$tool" >/dev/null || { echo "windows-sdk: needs $tool" >&2; exit 1; }
 done
 
@@ -153,7 +163,27 @@ cp -r "$NEW/openssl-src/include/openssl" "$NEW/openssl/include/"
 cp "$NEW/openssl-src/LICENSE.txt" "$NEW/openssl/"
 rm -rf "$NEW/openssl-src"
 
-for d in qt host-qt llvm-mingw ffmpeg platform-tools qemu openssl; do
+# The Virtual Display Driver: its INF, catalog and DLL, the catalog's signing certificate, and
+# nefconc for the device node.
+mkdir -p "$NEW/vdd/driver" "$NEW/vdd-x"
+7z x -y -o"$NEW/vdd-x" "$DL/vdd.zip" >/dev/null
+cp "$NEW/vdd-x"/{MttVDD.inf,MttVDD.cat,MttVDD.dll} "$NEW/vdd/driver/"
+rm -rf "$NEW/vdd-x"
+openssl pkcs7 -inform DER -in "$NEW/vdd/driver/MttVDD.cat" -print_certs |
+    awk '/^subject=.*CN *= *SignPath Foundation/ { p = 1 } p { print } p && /END CERTIFICATE/ { exit }' |
+    openssl x509 -outform DER -out "$NEW/vdd/signpath.cer"
+openssl x509 -inform DER -in "$NEW/vdd/signpath.cer" -noout -subject | grep -q 'SignPath Foundation' || {
+    echo "windows-sdk: the driver's catalog is not signed by SignPath Foundation" >&2
+    exit 1
+}
+mkdir -p "$NEW/nefcon-x"
+7z x -y -o"$NEW/nefcon-x" "$DL/nefcon.zip" >/dev/null
+cp "$NEW/nefcon-x/x64/nefconc.exe" "$NEW/vdd/"
+rm -rf "$NEW/nefcon-x"
+cp "$DL/vdd-LICENSE" "$NEW/vdd/VirtualDisplayDriver-LICENSE.txt"
+cp "$DL/nefcon-LICENSE" "$NEW/vdd/nefcon-LICENSE.txt"
+
+for d in qt host-qt llvm-mingw ffmpeg platform-tools qemu openssl vdd; do
     rm -rf "${SDK:?}/$d"
     mv "$NEW/$d" "$SDK/$d"
 done

@@ -14,9 +14,12 @@
 #   3. target libdrm .pc files from the AOSP tree
 #   4. the meson cross build
 #   5. install into the payload dir under the names Android loads
+#   6. the local-gbm wrapper, Remora's own source, built against the payload's libgbm. Runs ALONE
+#      on an existing payload (REMORA_MESA_STAGES=6) and needs no NDK: see the stage for why.
 #
 # Env:
-#   REMORA_MESA_NDK      Android NDK root (r27c proven). Required.
+#   REMORA_MESA_NDK      Android NDK root (r27c proven). Required for stages 1-5; stage 6 uses
+#                        the tree's own clang and NDK sysroot when it is unset.
 #   REMORA_MESA_TREE     AOSP tree, for the TARGET libdrm. Required (else $REMORA_SOURCE_TREE).
 #   REMORA_MESA_WORK     build/cache dir. Default ~/.cache/remora/mesa-android.
 #   REMORA_MESA_OUT      payload dir. Default <repo>/vendor/source-build/features/mesa_source/lib64.
@@ -47,7 +50,7 @@ PIN="${REMORA_MESA_PIN:-mesa-26.1.0-devel}"
 GALLIUM="${REMORA_MESA_GALLIUM-iris,radeonsi}"
 VULKAN="${REMORA_MESA_VULKAN-intel,amd}"
 API="${REMORA_MESA_API:-34}"
-STAGES="${REMORA_MESA_STAGES:-1,2,3,4,5}"
+STAGES="${REMORA_MESA_STAGES:-1,2,3,4,5,6}"
 MESA_URL=https://gitlab.freedesktop.org/mesa/mesa.git
 LLVM_URL=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-20.1.8
@@ -92,17 +95,25 @@ va_capable() {
 trap 'rc=$?; [ $rc -ne 0 ] && printf "mesa-build: aborted at line %s (exit %s)\n" "$LINENO" "$rc" >&2' EXIT
 
 # --- 0. inputs -------------------------------------------------------------
+# Stages 1-5 build Mesa and need the NDK and the meson toolchain; stage 6 alone needs neither.
+mesa_stages=
+for s in 1 2 3 4 5; do want "$s" && mesa_stages=1; done
 NDK="${REMORA_MESA_NDK:-}"
-[ -n "$NDK" ] || die "REMORA_MESA_NDK is unset — point it at an Android NDK (r27c proven)"
-[ -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ] \
-    || die "REMORA_MESA_NDK does not look like an NDK: $NDK"
-NDKBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDKBIN=
+if [ -n "$mesa_stages" ] || [ -n "$NDK" ]; then
+    [ -n "$NDK" ] || die "REMORA_MESA_NDK is unset — point it at an Android NDK (r27c proven)"
+    [ -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ] \
+        || die "REMORA_MESA_NDK does not look like an NDK: $NDK"
+    NDKBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+fi
 
-missing=
-for t in git meson ninja cmake pkg-config python3; do
-    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
-done
-[ -z "$missing" ] || die "missing host tools:$missing"
+if [ -n "$mesa_stages" ]; then
+    missing=
+    for t in git meson ninja cmake pkg-config python3; do
+        command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+    done
+    [ -z "$missing" ] || die "missing host tools:$missing"
+fi
 
 mkdir -p "$WORK" "$OUT"
 
@@ -613,31 +624,7 @@ if want 5; then
     mkdir -p "$OUT/gbm"
     put "$BUILD/src/gbm/backends/dri/dri_gbm.so"               "$OUT/gbm/dri_gbm.so" || true
 
-    # THE LOCAL-GBM WRAPPER (bd remora-ykhz.1): gralloc.minigbm_gbm_mesa dlopens
-    # libgbm_mesa_wrapper.so, and until now the only provider was the venus tarball's VTEST
-    # flavor, bind-mounted at deploy on the NVIDIA path — every other host had a gralloc that
-    # dlopen-failed its allocator. This builds the LOCAL flavor (allocates through the payload's
-    # own libgbm on the fd minigbm hands it) into the payload, so it is BAKED as the image
-    # default; the venus deploy's bind-mount shadows it exactly where vtest must win.
-    #   - linked against the payload libgbm, whose SONAME (libgbm_mesa.so) differs from its
-    #     installed name — patchelf rewrites the NEEDED to libgbm.so.1, the name the image ships;
-    #   - static libc++ like every artifact here, or it joins the libc++_shared problem;
-    #   - strip FIRST, patchelf last, same reason as above.
-    if [ -f "$OUT/libgbm.so.1" ]; then
-        say "building libgbm_mesa_wrapper.so (local-gbm flavor)"
-        "$NDKBIN/x86_64-linux-android$API-clang++" -shared -O2 -fvisibility=hidden \
-            -o "$OUT/libgbm_mesa_wrapper.so" "$HERE/gbm_mesa_wrapper_local.cpp" \
-            -I"$SRC/src/gbm/main" \
-            -I"$TREE/external/minigbm/gbm_mesa_driver" \
-            -I"$TREE/external/libdrm/include/drm" \
-            -I"$TREE/system/logging/liblog/include" \
-            -L"$OUT" -l:libgbm.so.1 -llog -static-libstdc++ \
-            -Wl,-soname,libgbm_mesa_wrapper.so \
-            || die "wrapper build failed — the payload would strand every non-venus gbm_mesa host"
-        "$strip" --strip-unneeded "$OUT/libgbm_mesa_wrapper.so" 2>/dev/null || true
-        patchelf --replace-needed libgbm_mesa.so libgbm.so.1 "$OUT/libgbm_mesa_wrapper.so"
-        say "libgbm_mesa_wrapper.so  $(du -h "$OUT/libgbm_mesa_wrapper.so" | cut -f1)"
-    fi
+    # The local-gbm wrapper is stage 6: it is Remora's source, not Mesa's, and builds without this.
     # libglapi IS NOT BUILT BY MESA 26.x AT ALL — shared-glapi is gone. The 24.0.8 prebuilt has a
     # libglapi.so.0 and this build has no counterpart, so it is left to `put`'s MISSING path
     # deliberately rather than hunted for. See the bead: MESA_SRC_GL_SET still lists it.
@@ -774,4 +761,67 @@ NOTHING HERE HAS BEEN VALIDATED ON A GPU. All fifteen Mesa prebuilts read ZERO p
 NVIDIA/Venus host that can build this; on the AMD hosts they are the whole GPU stack. Build here,
 validate on amd-host-a or amd-host-b, and keep the current image tag as the rollback.
 EOF
+fi
+
+# --- 6. the local-gbm wrapper ----------------------------------------------
+# THE LOCAL-GBM WRAPPER (bd remora-ykhz.1): gralloc.minigbm_gbm_mesa dlopens libgbm_mesa_wrapper.so,
+# and until it existed the only provider was the venus tarball's VTEST flavor, bind-mounted at
+# deploy on the NVIDIA path — every other host had a gralloc that dlopen-failed its allocator. This
+# builds the LOCAL flavor (allocates through the payload's own libgbm on the fd minigbm hands it)
+# into the payload, so it is BAKED as the image default; the venus deploy's bind-mount shadows it
+# exactly where vtest must win.
+#
+# ITS OWN STAGE, AND IT HAS TO BE (bd remora-9roj.1). It used to be built inside stage 5, so it
+# changed only when Mesa was rebuilt, and Mesa is rebuilt rarely. The mutex the source gained
+# therefore never reached a binary: every image after that shipped the August build, in
+# which two Binder threads drive the allocator's one Mesa context at once. On Intel that kills the
+# allocator (DRM_IOCTL_XE_EXEC fails ENOENT and iris aborts), and with it the framework, when two
+# CPU-mappable allocations overlap — as they do when a mirror session starts. So this stage runs
+# alone on an existing payload, and it stamps the payload with the source's sha256, which
+# stage-features.sh compares before any image build uses the payload.
+#   - toolchain: the NDK when REMORA_MESA_NDK is set. Otherwise the tree's own clang with the NDK
+#     sysroot Soong generates (out/soong/ndk/sysroot) and the NDK flavor of its libc++: the same
+#     static-libc++ ABI, and nothing to install. API 31, because that sysroot carries crt objects
+#     for 29 and 31 only, and the wrapper needs nothing newer than libc and liblog;
+#   - linked against the payload libgbm, whose SONAME (libgbm_mesa.so) differs from its installed
+#     name — patchelf rewrites the NEEDED to libgbm.so.1, the name the image ships;
+#   - static libc++ like every artifact here, or it joins the libc++_shared problem;
+#   - strip FIRST, patchelf last (strip after patchelf corrupts .dynamic, as for the EGL libraries).
+if want 6; then
+    head_ "6. local-gbm wrapper -> $OUT/libgbm_mesa_wrapper.so"
+    [ -f "$OUT/libgbm.so.1" ] \
+        || die "no $OUT/libgbm.so.1 — the wrapper links the payload's own libgbm; build or seed the payload first"
+    command -v patchelf >/dev/null 2>&1 || die "missing host tool: patchelf"
+    wsrc="$HERE/gbm_mesa_wrapper_local.cpp"
+    wout="$OUT/libgbm_mesa_wrapper.so"
+    wargs=(-shared -fPIC -O2 -fvisibility=hidden -std=c++17 -o "$wout" "$wsrc"
+           -I"$SRC/src/gbm/main" -I"$TREE/external/minigbm/gbm_mesa_driver"
+           -I"$TREE/external/libdrm/include/drm" -I"$TREE/system/logging/liblog/include"
+           -L"$OUT" -l:libgbm.so.1 -llog "-Wl,-soname,libgbm_mesa_wrapper.so" "-Wl,--no-undefined")
+    if [ -n "$NDKBIN" ]; then
+        say "toolchain: the NDK at $NDK"
+        "$NDKBIN/x86_64-linux-android$API-clang++" "${wargs[@]}" -static-libstdc++ \
+            || die "wrapper build failed — the payload would strand every non-venus gbm_mesa host"
+        wstrip="$NDKBIN/llvm-strip"
+    else
+        clang_dir="$(find "$TREE/prebuilts/clang/host/linux-x86" -maxdepth 1 -name 'clang-r*' \
+            2>/dev/null | sort -V | tail -1)"
+        sysroot="$TREE/out/soong/ndk/sysroot"
+        lcxx="$clang_dir/android_libc++/ndk/x86_64"
+        [ -x "$clang_dir/bin/clang++" ] \
+            || die "no REMORA_MESA_NDK and no clang under $TREE/prebuilts/clang/host/linux-x86"
+        [ -d "$sysroot/usr/lib/x86_64-linux-android/31" ] \
+            || die "no $sysroot — build the tree once (Soong generates it), or set REMORA_MESA_NDK"
+        [ -f "$lcxx/lib/libc++_static.a" ] || die "no NDK libc++ under $lcxx — set REMORA_MESA_NDK"
+        say "toolchain: $(basename "$clang_dir") with the tree's NDK sysroot (REMORA_MESA_NDK unset)"
+        "$clang_dir/bin/clang++" --target=x86_64-linux-android31 --sysroot="$sysroot" \
+            -nostdinc++ -isystem "$lcxx/include/c++/v1" -isystem "$clang_dir/include/c++/v1" \
+            "${wargs[@]}" -nostdlib++ "$lcxx/lib/libc++_static.a" "$lcxx/lib/libc++abi.a" \
+            || die "wrapper build failed — the payload would strand every non-venus gbm_mesa host"
+        wstrip="$clang_dir/bin/llvm-strip"
+    fi
+    "$wstrip" --strip-unneeded "$wout" 2>/dev/null || true
+    patchelf --replace-needed libgbm_mesa.so libgbm.so.1 "$wout"
+    sha256sum "$wsrc" | cut -d' ' -f1 > "$OUT/libgbm_mesa_wrapper.src-sha256"
+    say "libgbm_mesa_wrapper.so  $(du -h "$wout" | cut -f1), source $(cut -c1-12 "$OUT/libgbm_mesa_wrapper.src-sha256")"
 fi

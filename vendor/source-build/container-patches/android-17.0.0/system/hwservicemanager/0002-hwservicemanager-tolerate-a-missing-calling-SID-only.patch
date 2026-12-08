@@ -1,0 +1,51 @@
+From 8d39d15fc7cf869c24b9283b2980b7bea0e52238 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:58:38 -0500
+Subject: [PATCH] hwservicemanager: tolerate a missing calling SID only in a
+ Remora container
+
+The fix-booting patch compiles out the check that a call without a SID came from the binder's
+own thread. A container never has a calling SID, so the check would abort every lookup there.
+Built into the same system image a real boot uses, it would hide a missing SID there too.
+
+The check is back, and skipped only when /dev/.remora-container exists, which the container's
+first-stage init creates and nothing on a real boot does (Remora ADR-0003).
+
+Change-Id: Iea00e2765622b4dbed38d79813eafad6fbc75747
+---
+ ServiceManager.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/ServiceManager.cpp b/ServiceManager.cpp
+index 056edbe..4f9e539 100644
+--- a/ServiceManager.cpp
++++ b/ServiceManager.cpp
+@@ -20,6 +20,7 @@
+ #include "Vintf.h"
+ 
+ #include <android-base/logging.h>
++#include <unistd.h>
+ #include <android-base/properties.h>
+ #include <hwbinder/IPCThreadState.h>
+ #include <hidl/HidlSupport.h>
+@@ -47,10 +48,13 @@ AccessControl::CallingContext getBinderCallingContext() {
+             android_errorWriteLog(0x534e4554, "121035042");
+         }
+ 
+-        #if 0 // HACKED
+-        CHECK_EQ(nullptr, self->getServingStackPointer())
+-                << "Pid " << pid << " missing service context.";
+-        #endif
++        // A Remora container never has a calling SID: its kernel offers no binder security
++        // contexts. Anywhere else a missing one is a bug (/dev/.remora-container exists only in
++        // the container, Remora ADR-0003).
++        if (access("/dev/.remora-container", F_OK) != 0) {
++            CHECK_EQ(nullptr, self->getServingStackPointer())
++                    << "Pid " << pid << " missing service context.";
++        }
+ 
+         return AccessControl::getCallingContext(pid);
+     } else {
+-- 
+2.56.1
+

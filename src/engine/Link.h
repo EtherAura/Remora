@@ -12,6 +12,7 @@
 
 class QHostAddress;
 class QIODevice;
+class QLocalSocket;
 class QLockFile;
 class QSslServer;
 class QSslSocket;
@@ -60,6 +61,10 @@ struct SourceProvider {
     std::function<QList<Source>()> list;
     std::function<QString(const QString &profile, QString *error)> adbTarget;
     QString hostAgentSocket;
+    // Starts this computer's agent (Windows: the one beside this program), so one that exited, by
+    // a crash or an upgrade, is back for the phone's next request; unset where something else
+    // keeps it running.
+    std::function<void()> startHostAgent;
     // The codec and encoder a session on `profile` must use when its client asked for `codec`
     // and named no encoder (amendSessionRequest); unset or nullopt leaves the request as it came.
     std::function<std::optional<SessionVideo>(const QString &profile, const QString &codec)>
@@ -99,7 +104,10 @@ private:
 
 // Bytes both ways between two connected devices until either closes, with backpressure: a side
 // that is not draining stops the other being read, rather than growing a buffer without bound.
-void splice(QIODevice *a, QIODevice *b, QObject *owner);
+// `aToB`, when given, sees what a sends first: it takes what it can decide on from the front of
+// `held` (whole records) and returns the bytes b gets for it.
+void splice(QIODevice *a, QIODevice *b, QObject *owner,
+            std::function<QByteArray(QByteArray &held)> aToB = {});
 
 // splice() for an Android source, once the phone's first bytes have reached its agent: the hello
 // as soon as it is in, since the phone waits for the agent's reply to it, and the role and session
@@ -113,5 +121,9 @@ void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, Q
 // no route to: loopback, link-local, and IPv6 site-local (fec0::/10, deprecated, and on Windows
 // reported with the loopback interface's name as its zone).
 QString pairingAddress(const QHostAddress &address, quint16 port);
+
+// Connects `sock` to this computer's agent at `address`, first starting it with `start` when it is
+// not answering and there is one (SourceProvider::startHostAgent). False when it does not answer.
+bool connectHostAgent(QLocalSocket *sock, const QString &address, const std::function<void()> &start);
 
 }  // namespace remora::link

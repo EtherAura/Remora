@@ -1,0 +1,46 @@
+From e9ed2642637af7a4c1116df9a608e203daee20ec Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 8 Dec 2026 09:56:44 -0500
+Subject: [PATCH] minijail: skip the seccomp filter only in a Remora container
+
+The disable-seccomp patch compiles the filter install out, so no minijail-sandboxed service
+(mediaextractor, mediacodec, the software codecs) ever gets its syscall filter, silently. Built
+into the same system image a real boot uses, that drops the sandbox there too.
+
+The install is back, and skipped only when /dev/.remora-container exists, which the container's
+first-stage init creates and nothing on a real boot does (Remora ADR-0003).
+
+Change-Id: I83507372694af32b1b1d725c730ffafddde9ea66
+---
+ libminijail.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/libminijail.c b/libminijail.c
+index 15016a1..797365b 100644
+--- a/libminijail.c
++++ b/libminijail.c
+@@ -2702,7 +2702,12 @@ static void set_seccomp_filter(const struct minijail *j)
+ 	/*
+ 	 * Install the syscall filter.
+ 	 */
+-#if 0 // HACKED
++	/*
++	 * A Remora container runs without the filter, as it always has; a real boot installs
++	 * it (/dev/.remora-container exists only in the container, Remora ADR-0003).
++	 */
++	if (access("/dev/.remora-container", F_OK) == 0)
++		return;
+ 	if (j->flags.seccomp_filter) {
+ 		if (j->flags.seccomp_filter_tsync ||
+ 		    j->flags.seccomp_filter_allow_speculation) {
+@@ -2724,7 +2729,6 @@ static void set_seccomp_filter(const struct minijail *j)
+ 			}
+ 		}
+ 	}
+-#endif
+ }
+ 
+ static pid_t forward_pid = -1;
+-- 
+2.56.1
+
