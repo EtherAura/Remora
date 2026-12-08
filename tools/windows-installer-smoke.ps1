@@ -279,17 +279,28 @@ function Test-Loads([string]$Tag, [string]$Dir) {
         @{ n = 'qemu-system-display'; f = (Join-Path $Dir 'qemu-system-x86_64.exe'); a = @('-display', 'help') },
         @{ n = 'qemu-img-version'; f = (Join-Path $Dir 'qemu-img.exe'); a = @('--version') }
     )
+    # The package's own folder and Windows, nothing else: a DLL the package lacks must not be found
+    # on this machine's PATH instead. GitHub's Windows runner has OpenSSL 3 there, so a copy of qemu\
+    # without libssl-3 still started on it while it would fail on a PC.
+    $savedPath = $env:PATH
+    $env:PATH = (@($Dir, "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem") -join ';')
     $results = @()
-    foreach ($c in $checks) {
-        $r = Invoke-Timed "$Tag-$($c.n)" $c.f $c.a $LoadBudgetSec
-        $ok = (-not $r.TimedOut) -and $r.ExitCode -eq 0 -and $r.Out.Trim().Length -gt 0
-        $results += [pscustomobject]@{ check = $c.n; ok = $ok; status = $r.Status; out = $r.Out.Trim() }
+    try {
+        foreach ($c in $checks) {
+            $r = Invoke-Timed "$Tag-$($c.n)" $c.f $c.a $LoadBudgetSec
+            $ok = (-not $r.TimedOut) -and $r.ExitCode -eq 0 -and $r.Out.Trim().Length -gt 0
+            $results += [pscustomobject]@{ check = $c.n; ok = $ok; status = $r.Status; out = $r.Out.Trim() }
+        }
+    } finally {
+        $env:PATH = $savedPath
     }
     $results
 }
 
 Invoke-Stage 'loads' {
-    $r = Invoke-Timed 'remora-version' $Remora @('--version') $LoadBudgetSec
+    $savedPath = $env:PATH
+    $env:PATH = (@($InstallDir, "$env:SystemRoot\System32", $env:SystemRoot) -join ';')
+    try { $r = Invoke-Timed 'remora-version' $Remora @('--version') $LoadBudgetSec } finally { $env:PATH = $savedPath }
     Assert-Ok $r 'remora --version'
     $receipt.versions.remora = $r.Out.Trim()
     $bad = @()
