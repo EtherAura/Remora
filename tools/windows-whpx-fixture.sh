@@ -26,7 +26,7 @@
 # that started it), and its exit code is this script's. The receipt and logs land in --out.
 set -euo pipefail
 
-host=; base=; installer=; out=whpx-results; key=$HOME/.ssh/kartend_win; user=kartend; port=2244
+host=; base=; installer=; out="whpx-results"; key=$HOME/.ssh/kartend_win; user=kartend; port=2244
 scratch=/mnt/Ark/Games; qemu_image=; mask_xsaves=1; enable_whpx=1; cpus=8; mem=12G; known_hosts=; boot_wait=900
 harness_args=(-Accel whpx -Android -NegativeControls)
 die() { echo "windows-whpx-fixture: $*" >&2; exit 2; }
@@ -131,7 +131,7 @@ wait_for_windows() {
     done
 }
 wait_for_windows
-say "Windows is up: $(winssh ver | tr -d '\r' | grep -m1 Version)"
+say "Windows is up: $(winssh ver | tr -d '\r' | awk '/Version/ && !n { print; n = 1 }')"
 if [ "$enable_whpx" = 1 ]; then
     whpx=$(winssh 'powershell -NoProfile -Command "(Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform).State"' |
         tr -d '\r' | tail -1)
