@@ -81,6 +81,11 @@ needs no per-session id — and the client reaches it through an adb **forward**
 port in 27183–27199. adb's key-based auth stays the trust boundary, and it works identically for
 `backend=remote` over ssh.
 
+The agent answers only a peer running as root or shell, which adbd always is, and closes any other
+connection unanswered (`Main.trustedPeer`). Nothing else fences the socket: an abstract name has no
+file permissions, and SELinux is off in the container, so without the check any app could capture
+the screen, inject input or attach to a session's video with the agent's shell identity.
+
 Because the agent is always listening, the client always dials in, and the connect itself is the
 probe: an image with no agent refuses the connection, and the hello reply proves what answered.
 Running out of tunnel ports is reported as a host-side problem (`could not open an adb tunnel to the

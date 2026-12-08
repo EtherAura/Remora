@@ -35,7 +35,8 @@ the design:
   address on the LAN, reachable by anything on that network. Anything that can reach the port can
   use adb against the device.
 - **The mirror agent listens on an abstract unix socket inside the container**, reached through an
-  adb forward. It trusts any client that reaches it that way.
+  adb forward. It answers only adb, which runs as root or shell, so apps inside Android cannot use
+  it; anything that can use adb can.
 - **`remote` targets are driven over ssh** with your own keys and ssh configuration.
 
 A way to cross one of these boundaries that the list does not describe — for example a process in

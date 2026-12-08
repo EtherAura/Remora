@@ -88,8 +88,25 @@ public final class Main {
         }
     }
 
+    /**
+     * Who may talk to the agent: adbd, running as root or as shell. Every Remora client arrives
+     * through an adb forward, so the peer is always adbd. Nothing else has a reason to connect,
+     * and nothing else fences the socket: an abstract name has no file permissions, and SELinux
+     * is off in the container, so without this any app could capture the screen, inject input or
+     * take over a session's video with the agent's shell identity.
+     */
+    static boolean trustedPeer(int uid) {
+        return uid == android.os.Process.ROOT_UID || uid == android.os.Process.SHELL_UID;
+    }
+
     private static void serve(LocalSocket conn) {
         try (LocalSocket c = conn) {
+            final int peerUid = c.getPeerCredentials().getUid();
+            if (!trustedPeer(peerUid)) {
+                Ln.w("refusing a connection from uid " + peerUid + ": only adb (root or shell)"
+                     + " may connect");
+                return;
+            }
             DataInputStream in = new DataInputStream(c.getInputStream());
             DataOutputStream out = new DataOutputStream(c.getOutputStream());
 

@@ -7,6 +7,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Security
+
+- Apps inside Android can no longer use the mirror agent. It answered any process in the device,
+  and with SELinux off in the container, any installed app could capture the screen, inject input
+  or take over a mirror session's video with the agent's shell rights. It now answers only adb,
+  which every Remora client goes through. The agent is part of the image, so existing images need
+  to be rebuilt to pick up the fix.
+
 ## [2026.12.3] - 2026-12-08
 
 ### Changed

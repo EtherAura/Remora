@@ -14,7 +14,7 @@ run an instance and what to put in it.
 | **The Android container runs `--privileged`.** Android's init, its binder devices and GPU access need it | Root inside the container is close to root on the docker host. Run images you built, from sources you trust, and treat a compromised Android instance as a compromised host |
 | **Docker group membership is root-equivalent** on the machine that runs the containers | Remora requires it for the `bare` target. That is Docker's model, not something Remora adds |
 | **adb is a root shell into the device**, reachable on the instance's adb port | Anything that can reach the port can use adb against the device. Control who can reach it |
-| **The mirror agent listens on an abstract unix socket inside the container**, reached through an adb forward | It trusts any client that reaches it that way. adb's own key-based authentication stays the trust boundary |
+| **The mirror agent listens on an abstract unix socket inside the container**, reached through an adb forward | It answers only adb, which runs as root or shell, so apps inside Android cannot use it. adb's own key-based authentication stays the trust boundary |
 | **`remote` targets are driven over ssh** | with your own keys and ssh configuration |
 
 ## Who can reach adb
