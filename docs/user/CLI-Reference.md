@@ -54,7 +54,7 @@ the command line is also the way to drive Remora over ssh.
 | `remora record [<profile>] [<out.mp4>]` | Relaunch the mirror with recording on. Close the mirror window to finish the file |
 | `remora shot [<profile>] [<out.png>]` | Save a device screenshot. No mirror needed |
 | `remora link serve [--port N]` | Let paired phones in (a preview, for the coming phone app): this computer's apps while `remora-host-agent serve` runs, and every profile whose device is up. TLS on port 27200, both sides pinned by certificate |
-| `remora link pair [--port N]` | Show a one-time pairing code, as a link and (with `qrencode` installed) a QR code. It works once, for ten minutes. `systemctl --user enable --now remora-link.service` keeps `link serve` running with the session |
+| `remora link pair [--port N]` | Show a one-time pairing code, as a link and a QR code. It works once, for ten minutes. On Linux, `systemctl --user enable --now remora-link.service` keeps `link serve` running with the session |
 | `remora link devices` / `remora link forget <name>` | List the paired phones / unpair one. The workspace's Phone page does all of `link` with buttons, the QR code included |
 | `remora rotate [<profile>] [landscape\|portrait\|landscape-flip\|portrait-flip\|0-3\|auto]` | Rotate the device display. With no value it prints the current rotation |
 

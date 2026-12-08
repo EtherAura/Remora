@@ -7,6 +7,26 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Fixed
+
+- The phone app can pair with a Windows PC. On Windows, `remora link pair`, `remora link serve` and
+  the Phone page stopped at "the link's identity is made with the openssl command, which is not
+  installed". With a key in place, every phone's connection still failed, because Windows' own TLS
+  could not load it. Remora now makes its key itself and the installer carries OpenSSL 3.5.
+- The pairing code is a QR code on every system: Remora draws it itself, so `qrencode` is no longer
+  needed, and Windows, which has none, showed only the link.
+- A phone gets a picture from Android on Windows, and from any profile whose image ranks its VA-API
+  H.264 encoder first. The stream ended at once with "video encoder c2.remora.vaapi.avc.encoder",
+  because the phone names no encoder and that one cannot start. The link now asks for the encoder
+  Remora uses for the profile's own app windows.
+- A pairing code made on Windows no longer starts with an address no phone can reach: an IPv6
+  site-local one, named after the loopback interface.
+
+### Changed
+
+- Building Remora from source needs OpenSSL 3's development files (`libssl-dev`, `openssl`,
+  `dev-libs/openssl`).
+
 ### Security
 
 - Apps inside Android can no longer use the mirror agent. It answered any process in the device,

@@ -5,6 +5,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -26,6 +28,7 @@ public final class QrDecoderTest {
         reedSolomon();
         cameraFrames();
         noCode();
+        if (args.length > 0) remorasOwnCode(Path.of(args[0]));
         if (failures > 0) {
             System.out.println("FAIL: " + failures + " check(s)");
             System.exit(1);
@@ -37,6 +40,24 @@ public final class QrDecoderTest {
         if (ok) return;
         failures++;
         System.out.println("  FAIL " + what);
+    }
+
+    /**
+     * The code the computer draws itself (src/core/QrCode), pinned module for module in
+     * tests/fixtures/link-qr.txt, whose first line is the text and the rest the rows, '#' dark.
+     * test_link checks Remora still draws exactly this; here the phone must read it.
+     */
+    private static void remorasOwnCode(Path fixture) throws IOException {
+        System.out.println("Remora's own pairing code");
+        List<String> lines = new ArrayList<>();
+        for (String l : Files.readAllLines(fixture, StandardCharsets.UTF_8)) if (!l.isEmpty()) lines.add(l);
+        String text = lines.get(0).substring("text: ".length());
+        int dim = lines.size() - 1;
+        boolean[][] g = new boolean[dim][dim];
+        for (int y = 0; y < dim; y++)
+            for (int x = 0; x < dim; x++) g[y][x] = lines.get(y + 1).charAt(x) == '#';
+        String got = QrDecoder.decodeGrid(g);
+        check(text.equals(got), "read " + (got == null ? "nothing" : "'" + got + "'") + " from Remora's code");
     }
 
     /** qrencode's code for {@code text}, one pixel a module and no margin. */

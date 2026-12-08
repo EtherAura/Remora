@@ -75,7 +75,7 @@ jobs:
             qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev qt6-webengine-dev \
             libgl1-mesa-dev libffmpeg-nvenc-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
-            libva-dev
+            libva-dev libssl-dev
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

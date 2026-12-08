@@ -27,6 +27,7 @@
 #include "core/ImageBuild.h"
 #include "core/Parsers.h"
 #include "core/Prereqs.h"
+#include "core/QrCode.h"
 #include "core/Resolver.h"
 #include "core/SourcePatches.h"
 #include "engine/AppTransfer.h"
@@ -1372,6 +1373,28 @@ static QString linkAdbTarget(const QString &inst, Spawner &sp, bool connect, QSt
     return target;
 }
 
+// The pairing code in half blocks and ANSI colours. A Windows console shows neither unless asked,
+// so UTF-8 output and virtual-terminal processing are on for the print alone and the console is
+// left as it was found; redirected output is written as it is anywhere else.
+static void printQr(const QString &art, QTextStream &out) {
+#ifdef Q_OS_WIN
+    const HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(console, &mode)) {
+        out.flush();
+        const UINT codePage = GetConsoleOutputCP();
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        out << art;
+        out.flush();
+        SetConsoleMode(console, mode);
+        SetConsoleOutputCP(codePage);
+        return;
+    }
+#endif
+    out << art;
+}
+
 static int cmdLink(const QStringList &a, QTextStream &out) {
     const QString sub = a.value(2);
     quint16 port = link::kDefaultPort;
@@ -1405,6 +1428,37 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             }
             return linkAdbTarget(inst, *sp, true, e);
         };
+        // A phone's app session asks for what the profile's own app windows ask for (`remora
+        // app`): the codec this computer can have it encode and the encoder pinned, from the same
+        // resolve. Once per profile and codec while the link runs: the image is asked about once.
+        auto chosen = std::make_shared<QHash<QString, std::optional<link::SessionVideo>>>();
+        sources.sessionVideo = [sp, chosen](const QString &inst, const QString &codec) {
+            const QString key = inst + QLatin1Char('\n') + codec;
+            if (const auto it = chosen->constFind(key); it != chosen->constEnd()) return *it;
+            std::optional<link::SessionVideo> video;
+            if (listInstances(defaultRemorarcPath()).contains(inst)) {
+                RemoraConfig cfg = loadInstance(defaultRemorarcPath(), inst);
+                cfg.mirror.videoCodec = codec;
+                cfg.mirror.fullscreenSeparateDisplay = true;
+                const Backend b = effectiveBackend(inferBackend(cfg));
+                RunContext ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
+                if (learnImageRoot(*sp, ctx.rc))  // a pin the registry does not know (remora-3czv)
+                    ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
+                video = link::SessionVideo{QStringLiteral("h264"), {}};
+                for (const QString &arg : std::as_const(ctx.mirrorArgv)) {
+                    if (arg.startsWith(QLatin1String("--video-codec="))) video->codec = arg.mid(14);
+                    if (arg.startsWith(QLatin1String("--video-encoder=")))
+                        video->encoder = arg.mid(16);
+                }
+                qInfo().noquote() << QStringLiteral("link: %1 sessions asking %2 get %3%4")
+                                         .arg(inst, codec, video->codec,
+                                              video->encoder.isEmpty()
+                                                  ? QString()
+                                                  : QStringLiteral(" on ") + video->encoder);
+            }
+            chosen->insert(key, video);
+            return video;
+        };
         link::LinkServer server(sources);
         if (!server.listen(port, &why)) {
             err << "remora link: " << why << "\n";
@@ -1421,11 +1475,9 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             err << "remora link: " << why << "\n";
             return 1;
         }
-        // Level M, as the Phone page draws it: a phone at an angle to a screen misreads modules.
-        QProcess qr;
-        qr.start(QStringLiteral("qrencode"), {QStringLiteral("-t"), QStringLiteral("ansiutf8"),
-                                              QStringLiteral("-l"), QStringLiteral("M"), *uri});
-        if (qr.waitForFinished(5000) && qr.exitCode() == 0) out << qr.readAllStandardOutput();
+        // The quiet zone qrencode drew around it here: four modules, the standard's.
+        if (const auto modules = qr::encode(uri->toUtf8()); !modules.isEmpty())
+            printQr(qr::terminalArt(modules, 4), out);
         out << *uri << "\n\nScan it in the Remora phone app, or open the link on the phone. "
             << "It works once, for ten minutes.\n";
         QTcpSocket probe;

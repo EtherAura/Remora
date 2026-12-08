@@ -117,6 +117,7 @@ gentoo_for() {
         ffmpeg)              echo "DEPEND,RDEPEND media-video/ffmpeg:=" ;;
         libva)               echo "DEPEND,RDEPEND media-libs/libva:=" ;;
         android-tools)       echo "RDEPEND dev-util/android-tools" ;;
+        openssl)             echo "DEPEND,RDEPEND dev-libs/openssl:=" ;;
         cmake|ninja)         echo "eclass cmake" ;;
         ffnvcodec-headers)   echo "DEPEND media-libs/nv-codec-headers" ;;
         vulkan-headers)      echo "DEPEND dev-util/vulkan-headers" ;;

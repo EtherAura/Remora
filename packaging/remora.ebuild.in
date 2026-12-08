@@ -27,8 +27,10 @@ RESTRICT="!test? ( test )"
 
 # Qt 6: Core Widgets Test Network Sql+SQLite DBus OpenGLWidgets (qtbase), Multimedia, WebEngineWidgets. The
 # mirror decodes and records with FFmpeg; the host frame encoder and decoder link it too, and
-# remora-frame-decoder (host_decode) exports VA surfaces itself.
+# remora-frame-decoder (host_decode) exports VA surfaces itself. The phone link makes its key and
+# certificate with OpenSSL's libcrypto.
 COMMON_DEPEND="
+	dev-libs/openssl:=
 	dev-qt/qtbase:6[dbus,gui,network,opengl,sql,sqlite,widgets]
 	dev-qt/qtmultimedia:6
 	dev-qt/qtwebengine:6[widgets]

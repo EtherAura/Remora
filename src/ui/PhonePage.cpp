@@ -9,13 +9,15 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QImage>
+#include <QPainter>
 #include <QPixmap>
-#include <QProcess>
 #include <QPushButton>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "core/QrCode.h"
 #include "engine/Engine.h"
 #include "engine/Link.h"
 
@@ -30,20 +32,22 @@ bool linkServing() {
     return probe.waitForConnected(300);
 }
 
-// The QR code as qrencode draws it. Nothing in Qt makes one, and the CLI already depends on
-// qrencode for the same picture; without it the page shows the link alone. Error correction at
-// level M rather than qrencode's L: a phone held at an angle to the screen misreads modules, and
-// M survives twice as many for one size step (phone/test measures it).
+// The QR code at 8 pixels a module inside a 2-module quiet zone: the picture `qrencode -s 8 -m 2`
+// drew before Remora drew its own (core/QrCode), at the same level M.
 QPixmap qrFor(const QString &text) {
-    QProcess p;
-    p.start(QStringLiteral("qrencode"), {QStringLiteral("-t"), QStringLiteral("PNG"),
-                                         QStringLiteral("-s"), QStringLiteral("8"),
-                                         QStringLiteral("-m"), QStringLiteral("2"),
-                                         QStringLiteral("-l"), QStringLiteral("M"),
-                                         QStringLiteral("-o"), QStringLiteral("-"), text});
-    QPixmap pm;
-    if (p.waitForFinished(5000) && p.exitCode() == 0) pm.loadFromData(p.readAllStandardOutput(), "PNG");
-    return pm;
+    const QList<QList<bool>> modules = qr::encode(text.toUtf8());
+    if (modules.isEmpty()) return {};
+    constexpr int kScale = 8, kMargin = 2;
+    const int side = int(modules.size() + 2 * kMargin) * kScale;
+    QImage img(side, side, QImage::Format_Grayscale8);
+    img.fill(Qt::white);
+    QPainter p(&img);
+    for (int y = 0; y < modules.size(); ++y)
+        for (int x = 0; x < modules.size(); ++x)
+            if (modules[y][x])
+                p.fillRect((x + kMargin) * kScale, (y + kMargin) * kScale, kScale, kScale, Qt::black);
+    p.end();
+    return QPixmap::fromImage(img);
 }
 }  // namespace
 
@@ -91,8 +95,13 @@ PhonePage::PhonePage(QWidget *parent) : QWidget(parent) {
     linkState_->setWordWrap(true);
     startLink_ = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playback-start")),
                                  QStringLiteral("Start"));
+#ifdef Q_OS_WIN
+    startLink_->setToolTip(QStringLiteral("Run `remora link serve` in the background, until you "
+                                          "sign out of Windows."));
+#else
     startLink_->setToolTip(QStringLiteral("Run `remora link serve` in the background. "
                                           "remora-link.service keeps it running with the session."));
+#endif
     connect(startLink_, &QPushButton::clicked, this, &PhonePage::startLink);
     sv->addWidget(linkState_, 1);
     sv->addWidget(startLink_);
@@ -136,7 +145,11 @@ void PhonePage::refresh() {
         item->setData(Qt::UserRole, d.name);
         item->setToolTip(QStringLiteral("Certificate %1").arg(d.fingerprint));
     }
-    if (devices_->count() == 0) devices_->addItem(QStringLiteral("No phone is paired yet."));
+    if (devices_->count() == 0) {
+        // Not selectable: selecting it enabled Forget, with nothing to forget.
+        auto *none = new QListWidgetItem(QStringLiteral("No phone is paired yet."), devices_);
+        none->setFlags(Qt::NoItemFlags);
+    }
     forget_->setEnabled(false);
 }
 
@@ -150,7 +163,7 @@ void PhonePage::newCode() {
     uri_->setText(*uri);
     copy_->setEnabled(true);
     const QPixmap pm = qrFor(*uri);
-    if (pm.isNull()) qr_->setText(QStringLiteral("Install qrencode to show this as a QR code."));
+    if (pm.isNull()) qr_->setText(QStringLiteral("This link is too long for a QR code: copy it."));
     else qr_->setPixmap(pm);
     expiresAtMs_ = QDateTime::currentMSecsSinceEpoch() + kCodeLifetimeMs;
     countdown_->start();

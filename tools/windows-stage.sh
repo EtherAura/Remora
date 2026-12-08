@@ -18,7 +18,7 @@
 #
 # remora.exe (the CLI) and remora-gui.exe (the same program as a Windows-subsystem app: what a
 # shortcut starts), plus every DLL they need, found by walking PE import tables recursively through the SDK
-# (Qt, FFmpeg, the llvm-mingw runtime) — the list cannot go stale the way a hand-kept one does.
+# (Qt, FFmpeg, OpenSSL, the llvm-mingw runtime) — the list cannot go stale the way a hand-kept one does.
 # Qt's plugins are loaded at run time, invisible to that walk, so their directories are copied
 # whole and walked in turn. adb comes from the SDK's platform-tools. Windows' own DLLs are left out.
 set -euo pipefail
@@ -35,7 +35,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GUEST="${3:-$ROOT/build-guest}"
 SDK="${REMORA_WINDOWS_SDK:-$HOME/.cache/remora-windows-sdk}"
 OBJDUMP="$SDK/llvm-mingw/bin/llvm-objdump"
-SEARCH=("$SDK/qt/bin" "$SDK/ffmpeg/bin" "$SDK/llvm-mingw/x86_64-w64-mingw32/bin")
+SEARCH=("$SDK/qt/bin" "$SDK/ffmpeg/bin" "$SDK/openssl/bin" "$SDK/llvm-mingw/x86_64-w64-mingw32/bin")
 # sqldrivers: qsqlite.dll, which the Reddit sign-in edits account databases with (bd remora-7oih.3).
 PLUGINS=(platforms styles imageformats iconengines tls multimedia networkinformation sqldrivers)
 # The suites are Qt Core, Network and Sql, with no GUI: the engine's network and database plugins.
@@ -63,6 +63,11 @@ done
 # with (21 MB). Remora's only multimedia is QAudioSink, which Qt serves without either backend, so
 # only the native Windows one ships.
 rm -f "$OUT/multimedia/ffmpegmediaplugin.dll"
+# Qt's TLS loads libssl-3-x64.dll by name, so no import table names it; libcrypto comes with the
+# walk below, which remora.exe imports. Without libssl beside the program Qt falls back to
+# Schannel, which cannot load the phone link's key, and every phone's handshake fails. The tests
+# need it as much: test_link makes a real TLS connection.
+cp "$SDK/openssl/bin/libssl-3-x64.dll" "$OUT/"
 if ((TESTS)); then
     cp "$BUILD"/test_*.exe "$OUT/"
     # CRLF: cmd misreads a batch file with LF line ends, and the checkout keeps this one LF.
@@ -72,6 +77,8 @@ else
     cp "$SDK/platform-tools"/{adb.exe,AdbWinApi.dll,AdbWinUsbApi.dll} "$OUT/"
     # Loaded by name at run time when the system OpenGL is too old for Qt, so no import names it.
     cp "$SDK/qt/bin/opengl32sw.dll" "$OUT/"
+    # OpenSSL's Apache 2.0 licence travels with its DLLs (NOTICE).
+    cp "$SDK/openssl/LICENSE.txt" "$OUT/OpenSSL-LICENSE.txt"
     # The guest's hypervisor front end, already trimmed by tools/windows-sdk.sh. Its own directory:
     # its DLLs (an older libstdc++, GLib, GTK) must not be the ones remora.exe finds first.
     cp -r "$SDK/qemu" "$OUT/qemu"

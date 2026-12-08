@@ -22,7 +22,8 @@ not required: it needs a desktop session and, under TCG, cannot show the screen 
 -NegativeControls copies the installed qemu\ folder once per runtime DLL it must not run without
 (SDL, OpenSSL 3) with that DLL removed, and requires each copy to fail its load check before the
 deadline. An earlier QEMU archive passed its integrity checks while missing both; only running it
-on Windows caught that.
+on Windows caught that. It does the same for remora.exe without libssl-3, which must still load
+but refuse to let phones in.
 #>
 param(
     [Parameter(Mandatory = $true)] [string]$Installer,
@@ -314,6 +315,53 @@ Invoke-Stage 'loads' {
     "$($receipt.versions.remora); $($receipt.versions.qemu); accelerators $($receipt.versions.qemuAccelerators)"
 }
 
+# The phone link (bd remora-lmrb): `link pair` makes the link's key in process with libcrypto, and
+# `link serve` must find Qt's TLS to be OpenSSL's, which only libssl-3 beside remora.exe gives it
+# (Windows' own Schannel cannot use the key, so every phone's handshake would fail). Run with the
+# package's folder and Windows alone on PATH, as the load checks are: GitHub's runner has an
+# OpenSSL 3 on its PATH that a PC does not.
+function Test-PhoneLink([string]$Tag, [string]$Exe, [int]$Port) {
+    $savedPath = $env:PATH
+    $env:PATH = (@((Split-Path -Parent $Exe), "$env:SystemRoot\System32", $env:SystemRoot) -join ';')
+    try {
+        $pair = Invoke-Timed "$Tag-link-pair" $Exe @('link', 'pair', '--port', "$Port") $LoadBudgetSec
+        $out = Join-Path $Raw "$Tag-link-serve.out.txt"
+        $err = Join-Path $Raw "$Tag-link-serve.err.txt"
+        $serve = Start-Process -FilePath $Exe -ArgumentList @('link', 'serve', '--port', "$Port") -PassThru `
+            -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+    } finally {
+        $env:PATH = $savedPath
+    }
+    $null = $serve.Handle
+    $deadline = (Get-Date).AddSeconds($LoadBudgetSec)
+    $serving = $false
+    while ((Get-Date) -lt $deadline -and -not $serve.HasExited) {
+        if ((Read-Shared $out) -match 'serving paired phones') { $serving = $true; break }
+        Start-Sleep -Milliseconds 250
+    }
+    $listening = $false
+    if ($serving) {
+        $tcp = New-Object Net.Sockets.TcpClient
+        try { $tcp.Connect('127.0.0.1', $Port); $listening = $tcp.Connected } catch { } finally { $tcp.Dispose() }
+    }
+    if (-not $serve.HasExited) { & taskkill.exe /T /F /PID $serve.Id 2>&1 | Out-Null; $null = $serve.WaitForExit(15000) }
+    $serveText = ((Read-Shared $out) + "`n" + (Read-Shared $err)).Trim()
+    Save-Bounded $serveText (Join-Path $Logs "$Tag-link-serve.txt")
+    [pscustomobject]@{
+        pairOk = (-not $pair.TimedOut) -and $pair.ExitCode -eq 0 -and $pair.Out -match 'remora-link://pair\?'
+        pairStatus = $pair.Status
+        serving = $serving -and $listening
+        serve = (($serveText -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' | ')
+    }
+}
+
+Invoke-Stage 'phone-link' {
+    $t = Test-PhoneLink 'installed' $Remora 27298
+    if (-not $t.pairOk) { throw "remora link pair failed: $($t.pairStatus)" }
+    if (-not $t.serving) { throw "remora link serve did not let phones in: $($t.serve)" }
+    "pairing link made, and the link listens with OpenSSL's TLS: $($t.serve)"
+}
+
 if ($NegativeControls) {
     # The same load checks on a copy of qemu\ that lacks one runtime DLL each: every copy must
     # FAIL, inside the deadline. A copy that still passes means these checks cannot see that DLL.
@@ -347,6 +395,25 @@ if ($NegativeControls) {
             [void]$receipt.negativeControls.Add($entry)
             $notes += "$label $($entry.status)"
         }
+        # remora.exe without libssl-3 still loads (Qt loads it by name, at run time), so the phone
+        # link is the check that must see it: Qt falls back to Schannel and `link serve` refuses.
+        $entry = [ordered]@{ runtime = 'OpenSSL 3 (libssl) for remora.exe'; dll = 'libssl-3-x64.dll'; status = ''; detail = '' }
+        $fixture = Join-Path ([IO.Path]::GetTempPath()) 'remora-smoke-no-libssl'
+        if (Test-Path -LiteralPath $fixture) { Remove-Item -Recurse -Force -LiteralPath $fixture }
+        New-Item -ItemType Directory -Path $fixture | Out-Null
+        Get-ChildItem -LiteralPath $InstallDir | Where-Object { $_.Name -notin @('qemu', 'guest', 'vendor') } |
+            ForEach-Object { Copy-Item -Recurse -LiteralPath $_.FullName -Destination $fixture }
+        Remove-Item -Force -LiteralPath (Join-Path $fixture 'libssl-3-x64.dll')
+        $t = Test-PhoneLink 'without-libssl' (Join-Path $fixture 'remora.exe') 27297
+        Remove-Item -Recurse -Force -LiteralPath $fixture
+        if (-not $t.serving -and $t.serve -match 'not OpenSSL') {
+            $entry.status = 'failed as required'
+        } else {
+            $entry.status = 'NOT CAUGHT'
+        }
+        $entry.detail = $t.serve
+        [void]$receipt.negativeControls.Add($entry)
+        $notes += "$($entry.runtime) $($entry.status)"
         $missed = @($receipt.negativeControls | Where-Object { $_.status -eq 'NOT CAUGHT' })
         if ($missed.Count) { throw "the load checks cannot see: $(($missed | ForEach-Object { $_.dll }) -join ', ')" }
         $notes -join '; '

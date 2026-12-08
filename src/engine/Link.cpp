@@ -21,6 +21,12 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
+#include <utility>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include "core/MirrorProto.h"
 #include "engine/MirrorRegistry.h"
@@ -76,17 +82,26 @@ QStringList reachableAddresses(quint16 port) {
         if (std::any_of(skip.begin(), skip.end(),
                         [&](const QString &p) { return iface.name().startsWith(p); }))
             continue;
-        for (const QNetworkAddressEntry &e : iface.addressEntries()) {
-            const QHostAddress a = e.ip();
-            if (a.isLinkLocal() || a.isLoopback()) continue;
-            if (a.protocol() == QAbstractSocket::IPv4Protocol)
-                out << QStringLiteral("%1:%2").arg(a.toString()).arg(port);
-            else if (a.protocol() == QAbstractSocket::IPv6Protocol)
-                out << QStringLiteral("[%1]:%2").arg(a.toString()).arg(port);
-        }
+        for (const QNetworkAddressEntry &e : iface.addressEntries())
+            if (const QString h = pairingAddress(e.ip(), port); !h.isEmpty()) out << h;
     }
     return out;
 }
+
+}  // namespace
+
+QString pairingAddress(const QHostAddress &address, quint16 port) {
+    if (address.isLinkLocal() || address.isLoopback() || address.isSiteLocal()) return {};
+    if (address.protocol() == QAbstractSocket::IPv4Protocol)
+        return QStringLiteral("%1:%2").arg(address.toString()).arg(port);
+    if (address.protocol() != QAbstractSocket::IPv6Protocol) return {};
+    // A zone means something only for link-local, which is out; any other is noise in a link.
+    QHostAddress bare = address;
+    bare.setScopeId({});
+    return QStringLiteral("[%1]:%2").arg(bare.toString()).arg(port);
+}
+
+namespace {
 
 void closeDevice(QIODevice *d) {
     if (auto *s = qobject_cast<QAbstractSocket *>(d)) s->disconnectFromHost();
@@ -118,28 +133,80 @@ QString linkDir() {
     return dir;
 }
 
+namespace {
+
+// What libcrypto queued for its last failure, so the message says why and not only that.
+QString cryptoError(const char *step) {
+    char why[256] = "no reason given";
+    if (const unsigned long e = ERR_get_error()) ERR_error_string_n(e, why, sizeof why);
+    ERR_clear_error();
+    return QStringLiteral("could not make the link's identity (%1): %2")
+        .arg(QLatin1String(step), QLatin1String(why));
+}
+
+QByteArray toPem(const std::function<int(BIO *)> &write) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
+    if (!bio || write(bio.get()) != 1) return {};
+    char *data = nullptr;
+    const long size = BIO_get_mem_data(bio.get(), &data);
+    return QByteArray(data, qsizetype(size));
+}
+
+}  // namespace
+
+std::optional<Identity> makeIdentity(const QString &commonName, int days, QString *error) {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_EC_gen("P-256"), &EVP_PKEY_free);
+    if (!key) {
+        *error = cryptoError("key");
+        return std::nullopt;
+    }
+    std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
+    // 63 random bits: positive in DER, and no two identities share a serial.
+    const quint64 serial = QRandomGenerator::system()->generate64() >> 1;
+    // X.520 bounds a common name at 64 characters, and libcrypto refuses a longer one: a long host
+    // name is cut rather than costing the link its identity.
+    const QByteArray cn = commonName.left(64).toUtf8();
+    X509_NAME *name = cert ? X509_get_subject_name(cert.get()) : nullptr;
+    const bool made =
+        name && X509_set_version(cert.get(), X509_VERSION_3) == 1 &&
+        ASN1_INTEGER_set_uint64(X509_get_serialNumber(cert.get()), serial) == 1 &&
+        X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0) &&
+        X509_gmtime_adj(X509_getm_notAfter(cert.get()), long(days) * 86400L) &&
+        X509_set_pubkey(cert.get(), key.get()) == 1 &&
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+                                   reinterpret_cast<const unsigned char *>(cn.constData()), -1,
+                                   -1, 0) == 1 &&
+        X509_set_issuer_name(cert.get(), name) == 1 &&
+        X509_sign(cert.get(), key.get(), EVP_sha256()) > 0;
+    if (!made) {
+        *error = cryptoError("certificate");
+        return std::nullopt;
+    }
+    Identity id;
+    // PKCS#8, unencrypted: what `openssl req -nodes` wrote before this, so an identity made by an
+    // older Remora reads the same.
+    id.keyPem = toPem([&](BIO *b) {
+        return PEM_write_bio_PrivateKey(b, key.get(), nullptr, nullptr, 0, nullptr, nullptr);
+    });
+    id.certPem = toPem([&](BIO *b) { return PEM_write_bio_X509(b, cert.get()); });
+    if (id.keyPem.isEmpty() || id.certPem.isEmpty()) {
+        *error = cryptoError("PEM");
+        return std::nullopt;
+    }
+    return id;
+}
+
 bool ensureHostIdentity(QString *error) {
     if (QFile::exists(keyPath()) && QFile::exists(certPath())) return true;
-    QProcess p;
-    p.setProcessChannelMode(QProcess::MergedChannels);
-    p.start(QStringLiteral("openssl"),
-            {QStringLiteral("req"), QStringLiteral("-x509"), QStringLiteral("-newkey"),
-             QStringLiteral("ec"), QStringLiteral("-pkeyopt"),
-             QStringLiteral("ec_paramgen_curve:prime256v1"), QStringLiteral("-nodes"),
-             QStringLiteral("-keyout"), keyPath(), QStringLiteral("-out"), certPath(),
-             QStringLiteral("-days"), QStringLiteral("3650"), QStringLiteral("-subj"),
-             QStringLiteral("/CN=Remora link on %1").arg(QSysInfo::machineHostName())});
-    if (!p.waitForFinished(30'000) || p.exitCode() != 0) {
-        *error = p.error() == QProcess::FailedToStart
-                     ? QStringLiteral("the link's identity is made with the openssl command, "
-                                      "which is not installed")
-                     : QStringLiteral("openssl could not make the link's identity: %1")
-                           .arg(QString::fromLocal8Bit(p.readAll()).trimmed());
+    const auto id = makeIdentity(
+        QStringLiteral("Remora link on %1").arg(QSysInfo::machineHostName()), 3650, error);
+    if (!id) return false;
+    if (!writeFile(keyPath(), id->keyPem, true) || !writeFile(certPath(), id->certPem, false)) {
+        *error = QStringLiteral("could not write the link's identity to %1").arg(linkDir());
         QFile::remove(keyPath());
         QFile::remove(certPath());
         return false;
     }
-    QFile::setPermissions(keyPath(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return true;
 }
 
@@ -215,6 +282,49 @@ void splice(QIODevice *a, QIODevice *b, QObject *owner) {
     pump(b, a);
 }
 
+void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, QByteArray held,
+                           VideoChooser choose) {
+    constexpr qsizetype kMostHeld = 70 << 10;  // a u16-sized request and its header, with room
+    struct Head {
+        QByteArray held;
+        bool helloPassed = false;
+        QList<QMetaObject::Connection> connections;
+    };
+    auto head = std::make_shared<Head>();
+    head->held = std::move(held);
+    auto finish = [=](const QByteArray &rest) {
+        for (const auto &c : std::as_const(head->connections)) QObject::disconnect(c);
+        head->connections.clear();
+        agent->write(rest);
+        splice(phone, agent, owner);
+    };
+    auto feed = [=] {
+        head->held += phone->readAll();
+        if (!head->helloPassed) {
+            if (head->held.size() < kHelloSize) {
+                if (QByteArray("RMRA").startsWith(head->held.left(4))) return;
+                return finish(std::exchange(head->held, {}));
+            }
+            if (!isV3Hello(head->held.left(kHelloSize)))
+                return finish(std::exchange(head->held, {}));
+            agent->write(head->held.left(kHelloSize));
+            head->held.remove(0, kHelloSize);
+            head->helloPassed = true;
+        }
+        if (head->held.size() > kMostHeld) return finish(std::exchange(head->held, {}));
+        if (const auto out = amendSessionRequest(head->held, choose)) {
+            head->held.clear();
+            finish(*out);
+        }
+    };
+    head->connections << QObject::connect(phone, &QIODevice::readyRead, owner, feed);
+    head->connections << QObject::connect(agent, &QIODevice::readyRead, owner,
+                                          [=] { phone->write(agent->readAll()); });
+    onDisconnected(phone, owner, [=] { closeDevice(agent); });
+    onDisconnected(agent, owner, [=] { closeDevice(phone); });
+    feed();
+}
+
 // --- server ------------------------------------------------------------------------------------
 
 LinkServer::LinkServer(SourceProvider sources, QObject *parent)
@@ -233,6 +343,15 @@ LinkServer::~LinkServer() {
 bool LinkServer::listen(quint16 port, QString *error) {
     if (!QSslSocket::supportsSsl()) {
         *error = QStringLiteral("this Qt has no TLS backend");
+        return false;
+    }
+    // Only OpenSSL's TLS uses the link's key. Qt falls back to Windows' Schannel when it cannot
+    // load libssl, and Schannel cannot import the key: the listen succeeded and then every phone's
+    // handshake failed, with nothing saying why.
+    if (QSslSocket::activeBackend() != QLatin1String("openssl")) {
+        *error = QStringLiteral("Qt's TLS here is %1, not OpenSSL, and only OpenSSL's can use the "
+                                "link's key (is libssl-3 missing beside remora?)")
+                     .arg(QSslSocket::activeBackend());
         return false;
     }
     if (!ensureHostIdentity(error)) return false;
@@ -381,8 +500,16 @@ void LinkServer::connectSource(QSslSocket *sock, const QString &sourceId, const 
     // A kernel send buffer left to grow on its own holds seconds of video on a slow phone link.
     sock->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, kPhoneSendBuffer);
     sock->write(okReply());
-    if (!rest.isEmpty()) target->write(rest);  // a client may send its hello behind the request
     connect(sock, &QSslSocket::disconnected, sock, &QObject::deleteLater);
+    const auto profile = profileFromSourceId(sourceId);
+    if (profile && sources_.sessionVideo) {
+        // The session request may need the encoder this computer knows the profile can run.
+        auto choose = [video = sources_.sessionVideo, p = *profile](const QString &codec) {
+            return video(p, codec);
+        };
+        return spliceAmendingRequest(sock, target, sock, rest, choose);
+    }
+    if (!rest.isEmpty()) target->write(rest);  // a client may send its hello behind the request
     splice(sock, target, sock);
 }
 

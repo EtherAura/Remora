@@ -7,7 +7,8 @@ at the phone's own size and density ([docs/PHONE_APP.md](../docs/PHONE_APP.md)).
   code from the app: *Scan the code*, or *Pair another computer* once one is paired. The phone's
   own camera app works too, since the code is a link this app opens, and the scan screen takes
   the link pasted. The QR decoder is the app's own (`QrDecoder.java`, no libraries), and
-  `phone/test/run.sh` tests it on the computer against qrencode. The phone's key is made in the
+  `phone/test/run.sh` tests it on the computer against qrencode and against the code Remora
+  itself draws (`tests/fixtures/link-qr.txt`). The phone's key is made in the
   Android Keystore and never leaves it; each side pins the other's certificate
   ([LINK_PROTOCOL.md](../docs/LINK_PROTOCOL.md)).
 - **Sources** — this computer's apps while `remora-host-agent serve` runs, and every profile whose

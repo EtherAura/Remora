@@ -27,6 +27,13 @@
 #                   firmware a direct kernel boot reads. It runs the Linux guest Android lives in
 #                   (bd remora-7oih.5). GPLv2: its COPYING travels with it, and the source is the
 #                   tagged QEMU release this build names.
+#   openssl/        OpenSSL 3.5 (the LTS line), built here from the release tarball with this
+#                   llvm-mingw: the phone link makes its identity with libcrypto, and Qt's TLS
+#                   loads libssl-3-x64.dll and libcrypto-3-x64.dll by those names. Without them Qt
+#                   falls back to Schannel, which cannot load the link's key, so no phone could
+#                   connect. Its config directory is under Program Files: a cross-build otherwise
+#                   bakes in /usr/local/ssl, which Windows reads as C:\usr\local\ssl, a folder any
+#                   user can create and plant an openssl.cnf in.
 #
 # Every archive is checked against a SHA-256 recorded here before anything is unpacked. BtbN
 # prunes old autobuilds, so its URL will eventually 404: pick a current n9.0 build from
@@ -53,9 +60,10 @@ ARCHIVES=(
     "nv-codec-headers.tar.gz https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.0/nv-codec-headers-13.0.19.0.tar.gz 13da39edb3a40ed9713ae390ca89faa2f1202c9dda869ef306a8d4383e242bee"
     "qemu-setup.exe https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe f98a8aeb5f7faea9765b6dee28316c266cd179d80354a2fed8e50176f9a2e59f"
     "platform-tools.zip https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip 45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99"
+    "openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 )
 
-for tool in curl sha256sum 7z bsdtar tar; do
+for tool in curl sha256sum 7z bsdtar tar perl make; do
     command -v "$tool" >/dev/null || { echo "windows-sdk: needs $tool" >&2; exit 1; }
 done
 
@@ -120,7 +128,32 @@ while ((${#queue[@]})); do
 done
 rm -rf "$NEW/qemu-all"
 
-for d in qt host-qt llvm-mingw ffmpeg platform-tools qemu; do
+# OpenSSL: the two DLLs, their import libraries and the headers, nothing else. No modules or
+# engines, so nothing is ever loaded from a directory at run time. OpenSSL's Configure takes a
+# "C:/..." openssldir for a relative one on a Linux build machine, so it is named relative to the
+# prefix: C:/Program Files/OpenSSL/ssl, which only an administrator can write.
+mkdir -p "$NEW/openssl-src"
+tar -xzf "$DL/openssl.tar.gz" -C "$NEW/openssl-src" --strip-components=1
+(
+    cd "$NEW/openssl-src"
+    export PATH="$NEW/llvm-mingw/bin:$PATH"
+    ./Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- CC=clang \
+        "--prefix=C:/Program Files/OpenSSL" --openssldir=ssl --libdir=lib \
+        shared no-module no-legacy no-engine no-docs no-tests no-apps >/dev/null
+    make -j"$(nproc)" build_libs >/dev/null
+)
+grep -q '^OPENSSLDIR=C:/Program Files/OpenSSL/ssl$' "$NEW/openssl-src/Makefile" || {
+    echo "windows-sdk: OpenSSL's config directory is not the one under Program Files" >&2
+    exit 1
+}
+mkdir -p "$NEW/openssl/bin" "$NEW/openssl/lib" "$NEW/openssl/include"
+cp "$NEW/openssl-src"/{libcrypto-3-x64.dll,libssl-3-x64.dll} "$NEW/openssl/bin/"
+cp "$NEW/openssl-src"/{libcrypto.dll.a,libssl.dll.a} "$NEW/openssl/lib/"
+cp -r "$NEW/openssl-src/include/openssl" "$NEW/openssl/include/"
+cp "$NEW/openssl-src/LICENSE.txt" "$NEW/openssl/"
+rm -rf "$NEW/openssl-src"
+
+for d in qt host-qt llvm-mingw ffmpeg platform-tools qemu openssl; do
     rm -rf "${SDK:?}/$d"
     mv "$NEW/$d" "$SDK/$d"
 done

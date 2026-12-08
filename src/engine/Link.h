@@ -10,6 +10,7 @@
 
 #include "core/LinkProto.h"
 
+class QHostAddress;
 class QIODevice;
 class QLockFile;
 class QSslServer;
@@ -19,7 +20,8 @@ class QSslSocket;
 // way into this computer. It listens for TLS on every interface, pins both certificates by
 // fingerprint, answers pair / sources / connect, and splices a connected connection to the source
 // it asked for — the host agent's unix socket, or a Remora instance's in-image agent through an
-// adb forward — so protocol v3 runs end to end with nothing in between that reads it.
+// adb forward — so protocol v3 runs end to end. The one thing it reads is an Android session
+// request, to pin the encoder the profile can run (amendSessionRequest).
 
 namespace remora::link {
 
@@ -27,11 +29,19 @@ namespace remora::link {
 // pairing. The directory is the owner's alone (0700); the key is 0600.
 QString linkDir();
 
-// The host's identity, made on first use with the openssl CLI (Qt cannot generate a key): an
-// ECDSA P-256 key and a self-signed certificate. Nothing about it is secret but the key, and
-// nothing about trust rests on a CA — each side pins the other's fingerprint.
+// The host's identity, made on first use: an ECDSA P-256 key and a self-signed certificate.
+// Nothing about it is secret but the key, and nothing about trust rests on a CA — each side pins
+// the other's fingerprint.
 bool ensureHostIdentity(QString *error);
 QString hostFingerprint(QString *error);
+
+// A P-256 key (PKCS#8) and a self-signed certificate for `commonName`, valid for `days`, as PEM.
+// Made in process with libcrypto: Qt cannot generate a key, and Windows has no openssl command.
+struct Identity {
+    QByteArray keyPem;
+    QByteArray certPem;
+};
+std::optional<Identity> makeIdentity(const QString &commonName, int days, QString *error);
 
 // A one-time pairing token, valid for ten minutes and stored only as its hash, and the URI a phone
 // scans to use it: every address this computer can be reached on, the port, the fingerprint and
@@ -50,6 +60,10 @@ struct SourceProvider {
     std::function<QList<Source>()> list;
     std::function<QString(const QString &profile, QString *error)> adbTarget;
     QString hostAgentSocket;
+    // The codec and encoder a session on `profile` must use when its client asked for `codec`
+    // and named no encoder (amendSessionRequest); unset or nullopt leaves the request as it came.
+    std::function<std::optional<SessionVideo>(const QString &profile, const QString &codec)>
+        sessionVideo;
 };
 
 class LinkServer : public QObject {
@@ -86,5 +100,18 @@ private:
 // Bytes both ways between two connected devices until either closes, with backpressure: a side
 // that is not draining stops the other being read, rather than growing a buffer without bound.
 void splice(QIODevice *a, QIODevice *b, QObject *owner);
+
+// splice() for an Android source, once the phone's first bytes have reached its agent: the hello
+// as soon as it is in, since the phone waits for the agent's reply to it, and the role and session
+// request once amendSessionRequest can say what they become. `held` is what came with the connect.
+// The agent's side passes at once throughout. Bytes that are not a v3 hello, or a request past any
+// sane size, pass as they came.
+void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, QByteArray held,
+                           VideoChooser choose);
+
+// A pairing link's host part for one of this computer's addresses, or empty for one a phone has
+// no route to: loopback, link-local, and IPv6 site-local (fec0::/10, deprecated, and on Windows
+// reported with the loopback interface's name as its zone).
+QString pairingAddress(const QHostAddress &address, quint16 port);
 
 }  // namespace remora::link

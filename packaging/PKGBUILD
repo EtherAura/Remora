@@ -24,6 +24,8 @@ depends=(
   'libva'
   # adb is how Remora reaches every device it deploys, local or remote.
   'android-tools'
+  # The phone link makes its key and certificate with libcrypto.
+  'openssl'
 )
 makedepends=(
   'cmake'

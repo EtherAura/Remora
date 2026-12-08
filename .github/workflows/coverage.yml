@@ -53,7 +53,7 @@ jobs:
             qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev qt6-webengine-dev
             libgl1-mesa-dev libffmpeg-nvenc-dev
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-            libva-dev lcov
+            libva-dev libssl-dev lcov
 
       # Debug, so lines map to the source as written, and instrumented through the compiler flags
       # alone: the build files stay free of a coverage mode nobody else uses.

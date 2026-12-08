@@ -3,13 +3,15 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <functional>
 #include <optional>
 
 // The link: how a paired phone reaches this computer (docs/PHONE_APP.md §2,
 // docs/LINK_PROTOCOL.md). TLS with both certificates pinned by fingerprint; inside it, one short
 // request per connection — pair, list the sources, or connect to one — after which a connected
-// connection carries protocol v3 unchanged, byte for byte, to the source's agent. Pure: bytes and
-// strings in and out; sockets and certificates live in the engine.
+// connection carries protocol v3 to the source's agent, byte for byte but for one amendment: the
+// video encoder of an Android session request (amendSessionRequest). Pure: bytes and strings in
+// and out; sockets and certificates live in the engine.
 
 namespace remora::link {
 
@@ -59,6 +61,31 @@ inline const QString kComputerSourceId = QStringLiteral("computer");
 // address changing.
 QString androidSourceId(const QString &profile);
 std::optional<QString> profileFromSourceId(const QString &id);
+
+// The video a session on an Android source must ask for: the codec this computer can encode for
+// that profile's app windows and the encoder to pin, as `remora app` puts them in its own argv.
+// The image's automatic pick can be an encoder that cannot start (the VAAPI AVC entry the -hwc2
+// image ranks first, or any VAAPI one in a guest with no GPU, as on Windows), and the agent ends
+// the stream rather than try another, so a phone that named none got no video.
+struct SessionVideo {
+    QString codec;    // h264, h265 or av1
+    QString encoder;  // empty: leave the agent's choice
+};
+using VideoChooser = std::function<std::optional<SessionVideo>(const QString &askedCodec)>;
+
+// The phone→agent bytes of a connected Android source pass in two steps. The hello, the 8 bytes a
+// v3 client opens with, passes at once: the client waits for the agent's reply before it sends
+// more. kHelloSize bytes in, isV3Hello says whether the link can read past it; if not, the rest
+// passes untouched too.
+inline constexpr qsizetype kHelloSize = 8;
+bool isV3Hello(const QByteArray &hello);
+// Then the role byte and, on a control connection, the session request. A mirror or new-display
+// request that names no video_encoder gets `choose`'s codec and encoder; anything else — another
+// role or kind, a request that names its encoder, a chooser with no answer — is returned as it
+// came. nullopt while `afterHello` is not yet enough to decide. The result is all of
+// `afterHello`, amended or not; after it the stream passes untouched.
+std::optional<QByteArray> amendSessionRequest(const QByteArray &afterHello,
+                                              const VideoChooser &choose);
 
 // What `remora link pair` shows, as a QR code and as text: every address the host listens on,
 // its certificate's SHA-256 fingerprint, a one-time token and the host's name.

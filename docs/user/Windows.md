@@ -233,6 +233,21 @@ through the test. Select the regular Gentoo entry to return to the desktop.
 The signed image displayed the prompt and unlocked a disposable LUKS disk in
 an isolated UEFI VM. The physical test waits for host maintenance to finish.
 
+## The phone app
+
+A paired phone can open the Android apps of every profile that is running on this PC
+([Installation](Installation.md#the-phone-app) has the app). In the workspace's **Phone** page:
+
+1. **Start** lets phones in, until you sign out of Windows. The first time, Windows asks "Do you want
+   to allow public and private networks to access this app?" for Remora. Choose **Allow**, or no
+   phone on your network can connect. Windows asks again for `remora.exe` if you start the link from
+   a terminal with `remora link serve` instead.
+2. **New code** shows a QR code. Scan it with the phone app; it works once, for ten minutes.
+
+The phone's apps are encoded in software, like the mirror's video, so they are slower than on a
+Linux PC with a GPU. Your PC's own Windows apps are not offered to the phone: that part of the app
+needs a Linux PC with KDE Plasma.
+
 ## What differs from Linux
 
 - **Rendering and video are software.** The guest has no GPU, so Android renders with

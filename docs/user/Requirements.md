@@ -106,6 +106,7 @@ built.
 | Qt 6 | the `Core`, `Widgets`, `Test`, `Network`, `Sql` (with its SQLite driver), `DBus`, `OpenGLWidgets`, `Multimedia` and `WebEngineWidgets` modules |
 | FFmpeg development libraries | `libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample` |
 | FFmpeg's NVIDIA codec headers (`ffnvcodec`) | headers only. The mirror loads the driver at runtime, so you do not need an NVIDIA GPU to build |
+| OpenSSL 3 development files (`libcrypto`) | the phone link makes its key and certificate with it |
 | Your C library's static archive (`libc.a`) | two of the small native helpers in `vendor/native` are static. On most distributions it is part of glibc's development files |
 | Python 3 and `openssl` | only to run the test suites. Without Python, CMake still builds Remora and says which suites it left out |
 
@@ -121,13 +122,15 @@ built.
 
 ```sh
 sudo emerge -av "dev-qt/qtbase:6[sqlite]" dev-qt/qtmultimedia:6 dev-qt/qtwebengine:6 \
-    dev-build/cmake media-video/ffmpeg media-libs/nv-codec-headers dev-util/android-tools
+    dev-build/cmake media-video/ffmpeg media-libs/nv-codec-headers dev-libs/openssl \
+    dev-util/android-tools
 ```
 
 ### Arch
 
 ```sh
-sudo pacman -S qt6-base qt6-multimedia qt6-webengine cmake ffmpeg ffnvcodec-headers android-tools
+sudo pacman -S qt6-base qt6-multimedia qt6-webengine cmake ffmpeg ffnvcodec-headers openssl \
+    android-tools
 ```
 
 ### Debian and Ubuntu
@@ -135,7 +138,7 @@ sudo pacman -S qt6-base qt6-multimedia qt6-webengine cmake ffmpeg ffnvcodec-head
 ```sh
 sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev \
     qt6-webengine-dev libgl1-mesa-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-    libswresample-dev libffmpeg-nvenc-dev adb
+    libswresample-dev libffmpeg-nvenc-dev libssl-dev adb
 ```
 
 Then follow [Installation](Installation.md#from-source).

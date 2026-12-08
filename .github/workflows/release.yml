@@ -446,7 +446,7 @@ jobs:
             qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev qt6-webengine-dev \
             libgl1-mesa-dev libffmpeg-nvenc-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
-            libva-dev
+            libva-dev libssl-dev
 
       # The suites run from a development tree, not from the packaged one below: they read the vendor
       # tree their build was configured against, and the packaged build points at

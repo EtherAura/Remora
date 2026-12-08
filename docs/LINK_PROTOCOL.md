@@ -11,8 +11,9 @@ the server in `src/engine/Link.cpp`. All integers are big-endian.
 Both sides present a self-signed certificate, and neither trusts a CA: each pins the other's
 **SHA-256 fingerprint of the DER certificate**, written as 64 lowercase hex digits.
 
-- The computer's key and certificate are made on first use (ECDSA P-256) and kept in
-  `$XDG_DATA_HOME/remora/link/`. The phone pins the fingerprint it was given when pairing and
+- The computer's key and certificate are made on first use (ECDSA P-256, with OpenSSL's
+  libcrypto, in process) and kept in `$XDG_DATA_HOME/remora/link/` (`%LOCALAPPDATA%\remora\link`
+  on Windows). The phone pins the fingerprint it was given when pairing and
   refuses any other.
 - The phone presents its own certificate on every connection. The computer accepts a request
   other than *pair* only from a certificate whose fingerprint it has paired.
@@ -22,7 +23,10 @@ TLS 1.3 only.
 ## Pairing
 
 `remora link pair` makes a one-time token, good for ten minutes and stored only as its hash, and
-shows it as a URI, and as a QR code at error-correction level M when `qrencode` is installed:
+shows it as a URI and as a QR code at error-correction level M, which Remora draws itself
+(`src/core/QrCode`, from Project Nayuki's encoder). `tests/fixtures/link-qr.txt` pins one such code
+module for module: `test_link` checks Remora still draws it, and `phone/test/run.sh` that the phone
+app reads it.
 
 ```
 remora-link://pair?h=192.168.0.10:27200&h=[fd00::1]:27200&fp=<fingerprint>&t=<token>&n=<host name>
@@ -53,7 +57,7 @@ u8 status (0 ok)  u32 length  payload
 |---|---|---|
 | pair | the name the device was saved under (a number is added to a name already taken) | closed |
 | sources | a JSON array of `{"id", "name", "kind"}` | closed |
-| connect | empty | **the connection is the source's**: bytes pass both ways untouched |
+| connect | empty | **the connection is the source's**: bytes pass both ways untouched, but for one amendment (below) |
 
 A refusal's payload is a UTF-8 reason fit to show the person, and the connection closes after it.
 A request with the wrong magic, another version or an unknown kind is refused the same way.
@@ -72,3 +76,13 @@ After a *connect*, the phone speaks protocol v3 as if it had reached the agent d
 `RMRA` hello, the role byte, the session request or attach. Each of a session's connections
 (control, video, audio) is its own TLS connection with its own *connect*. A phone may send its
 hello right behind the *connect*; it is delivered once the source is reached.
+
+The one amendment: on an `android` source, a *mirror* or *new-display* session request that names
+no `video_encoder` gets the `video_codec` and `video_encoder` this computer resolves for that
+profile's own app windows (what `remora app` asks for). The image's automatic pick can be an
+encoder that cannot start: the VA-API AVC entry the `-hwc2` image ranks first, or any VA-API one
+in a guest with no GPU, as on Windows. The agent then ends the stream, so a phone that named no
+encoder got no picture. The phone reads the codec from the stream's `START` record, so it decodes
+whichever it gets. The hello passes at once, because the phone waits for the agent's reply to it.
+A request that names its encoder, and every other connection, passes as it came.
+`src/core/LinkProto` (`amendSessionRequest`) does it, and `tests/test_link.cpp` pins it.

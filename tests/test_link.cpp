@@ -1,5 +1,6 @@
 // The link's wire format and records (core/LinkProto, docs/LINK_PROTOCOL.md): what a phone sends
 // and receives before a connection becomes a source's.
+#include <QHostAddress>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QProcess>
@@ -8,7 +9,9 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "TestPlatform.h"
 #include "core/LinkProto.h"
+#include "core/QrCode.h"
 #include "engine/Link.h"
 
 using namespace remora;
@@ -16,6 +19,15 @@ using namespace remora;
 class TestLink : public QObject {
     Q_OBJECT
 private slots:
+    // The server makes its identity, pairs and records phones in linkDir(): test data, never the
+    // real one, where a phone this machine has paired would be forgotten and its pairing replaced.
+    void initTestCase() {
+        QStandardPaths::setTestModeEnabled(true);
+        QVERIFY2(link::linkDir().contains(QLatin1String("qttest")), qPrintable(link::linkDir()));
+        QVERIFY(QDir(link::linkDir()).removeRecursively());
+    }
+    void cleanupTestCase() { QDir(link::linkDir()).removeRecursively(); }
+
     void requestsRoundTrip() {
         int consumed = 0;
         QString error;
@@ -105,19 +117,206 @@ private slots:
                  QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     }
 
+    // A phone's session request on an Android source gets the codec and encoder the computer
+    // chose for that profile, unless it named an encoder; every other connection passes as it came.
+    void amendsSessionRequest() {
+        auto request = [](quint8 role, quint8 kind, const QByteArray &opts) {
+            QByteArray b;
+            b.append(char(role));
+            b.append(char(kind));
+            b.append(char(opts.size() >> 8));
+            b.append(char(opts.size() & 0xff));
+            return b + opts;
+        };
+        QStringList asked;
+        const link::VideoChooser choose = [&](const QString &codec) {
+            asked << codec;
+            return std::optional(link::SessionVideo{QStringLiteral("h264"),
+                                                    QStringLiteral("c2.android.avc.encoder")});
+        };
+        // What SessionActivity sends: new-display, its size and app, and h265 when it can decode it.
+        const QByteArray phone = request(0, 3, "new_display=1080x2340/420\nstart_app=org.x\n"
+                                               "close_on_app_exit=true\nvideo_codec=h265\n");
+        const QByteArray want = request(0, 3, "new_display=1080x2340/420\nstart_app=org.x\n"
+                                              "close_on_app_exit=true\nvideo_codec=h264\n"
+                                              "video_encoder=c2.android.avc.encoder\n");
+        // Undecided at every shorter length, then amended, with what followed it kept.
+        for (qsizetype n = 0; n < phone.size(); ++n)
+            QVERIFY2(!link::amendSessionRequest(phone.left(n), choose), qPrintable(QString::number(n)));
+        QCOMPARE(link::amendSessionRequest(phone + "next", choose), want + "next");
+        QCOMPARE(asked.value(0), QStringLiteral("h265"));
+        // No video_codec: the agent's default, h264, is what was asked.
+        asked.clear();
+        QVERIFY(link::amendSessionRequest(request(0, 1, "max_size=1920\n"), choose));
+        QCOMPARE(asked, QStringList{QStringLiteral("h264")});
+
+        const QByteArray pinned = request(0, 3, "video_codec=h265\nvideo_encoder=c2.x\n");
+        QCOMPARE(link::amendSessionRequest(pinned, choose), pinned);
+        const QByteArray listApps = request(0, 4, "");
+        QCOMPARE(link::amendSessionRequest(listApps, choose), listApps);
+        QCOMPARE(link::amendSessionRequest(QByteArray("\x01\x00\x00\x00\x07", 5), choose),
+                 QByteArray("\x01\x00\x00\x00\x07", 5));  // a video attach
+        const link::VideoChooser none = [](const QString &) { return std::optional<link::SessionVideo>(); };
+        QCOMPARE(link::amendSessionRequest(phone, none), phone);
+        QCOMPARE(link::amendSessionRequest(phone, {}), phone);
+
+        QVERIFY(link::isV3Hello(QByteArray("RMRA\x00\x03\x00\x00", 8)));
+        QVERIFY(!link::isV3Hello(QByteArray("RMRA\x00\x04\x00\x00", 8)));
+        QVERIFY(!link::isV3Hello(QByteArray("GET / HT", 8)));
+        QVERIFY(!link::isV3Hello(QByteArray("RMRA\x00\x03", 6)));
+    }
+
+    // The same, between sockets: the hello reaches the agent before the request is complete (the
+    // phone waits for the agent's answer to it), the request arrives amended, and afterwards bytes
+    // pass both ways untouched.
+    void splicesAmendedRequest() {
+        QTemporaryDir dir;
+        QLocalServer agentServer, phoneServer;
+        QVERIFY(agentServer.listen(dir.filePath(QStringLiteral("agent"))));
+        QVERIFY(phoneServer.listen(dir.filePath(QStringLiteral("phone"))));
+        QByteArray atAgent;
+        QLocalSocket *agentEnd = nullptr;
+        connect(&agentServer, &QLocalServer::newConnection, this, [&] {
+            agentEnd = agentServer.nextPendingConnection();
+            connect(agentEnd, &QLocalSocket::readyRead, agentEnd, [&] {
+                atAgent += agentEnd->readAll();
+                if (atAgent.size() == 8) agentEnd->write(QByteArray("RMRA\x00\x03\x00\x00", 8));
+            });
+        });
+        QLocalSocket toAgent, phone;
+        toAgent.connectToServer(agentServer.fullServerName());
+        phone.connectToServer(phoneServer.fullServerName());
+        QVERIFY(toAgent.waitForConnected(2000) && phone.waitForConnected(2000));
+        QTRY_VERIFY(phoneServer.hasPendingConnections());
+        QLocalSocket *linkSide = phoneServer.nextPendingConnection();
+        QObject owner;
+        link::spliceAmendingRequest(linkSide, &toAgent, &owner, QByteArray("RMRA", 4),
+                                    [](const QString &) {
+                                        return std::optional(link::SessionVideo{
+                                            QStringLiteral("h264"), QStringLiteral("enc")});
+                                    });
+        phone.write(QByteArray("\x00\x03\x00\x00", 4));  // the rest of the hello
+        QByteArray atPhone;
+        QTRY_COMPARE((atPhone += phone.readAll()), QByteArray("RMRA\x00\x03\x00\x00", 8));
+        phone.write(QByteArray("\x00\x03\x00\x11", 4));  // control, new-display, 17 bytes of options
+        phone.write("video_codec=");
+        phone.flush();
+        QTest::qWait(100);
+        QCOMPARE(atAgent.size(), 8);  // held: the request is not complete
+        phone.write("h265\n" "after");
+        QTRY_COMPARE(atAgent, QByteArray("RMRA\x00\x03\x00\x00", 8) +
+                                  QByteArray("\x00\x03\x00\x23", 4) +
+                                  "video_codec=h264\nvideo_encoder=enc\nafter");
+        agentEnd->write("reply");
+        atPhone.clear();
+        QTRY_COMPARE((atPhone += phone.readAll()), QByteArray("reply"));
+        phone.write("more");
+        QTRY_VERIFY(atAgent.endsWith("aftermore"));
+    }
+
+    // What a pairing link offers a phone: addresses it can route to, with no zone.
+    void pairingAddresses() {
+        QCOMPARE(link::pairingAddress(QHostAddress(QStringLiteral("192.168.0.10")), 27200),
+                 QStringLiteral("192.168.0.10:27200"));
+        QCOMPARE(link::pairingAddress(QHostAddress(QStringLiteral("2001:db8::1")), 27200),
+                 QStringLiteral("[2001:db8::1]:27200"));
+        QHostAddress ula(QStringLiteral("fd00::1"));
+        ula.setScopeId(QStringLiteral("loopback_0"));
+        QCOMPARE(link::pairingAddress(ula, 27200), QStringLiteral("[fd00::1]:27200"));
+        // What Windows reported in a QEMU guest: slirp's site-local address, zoned to loopback.
+        QHostAddress siteLocal(QStringLiteral("fec0::f356:4b0d:563:fd40"));
+        siteLocal.setScopeId(QStringLiteral("loopback_0"));
+        QVERIFY(link::pairingAddress(siteLocal, 27200).isEmpty());
+        QVERIFY(link::pairingAddress(QHostAddress(QStringLiteral("fe80::1%eth0")), 27200).isEmpty());
+        QVERIFY(link::pairingAddress(QHostAddress::LocalHost, 27200).isEmpty());
+        QVERIFY(link::pairingAddress(QHostAddress::LocalHostIPv6, 27200).isEmpty());
+    }
+
+    // The identity a phone pins, made in process: a P-256 key Qt reads as EC, the certificate
+    // for it, self-signed under the name it was given, cut to the 64 characters X.520 allows.
+    void identity() {
+        QString why;
+        const auto id = link::makeIdentity(QStringLiteral("Remora link on desk"), 3650, &why);
+        QVERIFY2(id, qPrintable(why));
+        QVERIFY(id->keyPem.startsWith("-----BEGIN PRIVATE KEY-----"));
+        const QSslCertificate cert(id->certPem);
+        QVERIFY(!cert.isNull());
+        QCOMPARE(cert.subjectInfo(QSslCertificate::CommonName).value(0),
+                 QStringLiteral("Remora link on desk"));
+        QCOMPARE(cert.issuerInfo(QSslCertificate::CommonName), cert.subjectInfo(QSslCertificate::CommonName));
+        QVERIFY(cert.expiryDate() > QDateTime::currentDateTimeUtc().addDays(3649));
+        // That the key is the certificate's is what serverEndToEnd's handshakes prove, both ways.
+        if (QSslSocket::supportsSsl()) {
+            QVERIFY(!QSslKey(id->keyPem, QSsl::Ec).isNull());
+            QCOMPARE(cert.publicKey().algorithm(), QSsl::Ec);
+        }
+        const auto other = link::makeIdentity(QStringLiteral("Remora link on desk"), 1, &why);
+        QVERIFY(other && other->keyPem != id->keyPem);
+        QVERIFY(QSslCertificate(other->certPem).serialNumber() != cert.serialNumber());
+
+        const auto longName = link::makeIdentity(QString(100, QLatin1Char('n')), 1, &why);
+        QVERIFY2(longName, qPrintable(why));
+        QCOMPARE(QSslCertificate(longName->certPem).subjectInfo(QSslCertificate::CommonName).value(0),
+                 QString(64, QLatin1Char('n')));
+
+        // What the server makes on first use, and keeps.
+        QVERIFY2(link::ensureHostIdentity(&why), qPrintable(why));
+        const QString fp = link::hostFingerprint(&why);
+        QCOMPARE(fp.size(), 64);
+        QVERIFY(link::ensureHostIdentity(&why));
+        QCOMPARE(link::hostFingerprint(&why), fp);
+    }
+
+    // The pairing code Remora draws for a pairing link, module for module. The fixture is also
+    // what phone/test decodes with the phone app's own decoder, so the two ends are pinned to the
+    // same code: a change of encoder or level that the phone could not read fails one of them.
+    void pairingQrCode() {
+        QFile f(sourcePath(QStringLiteral("tests/fixtures/link-qr.txt")));
+        QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(f.fileName()));
+        const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QVERIFY(lines.size() > 21 && lines[0].startsWith(QLatin1String("text: ")));
+
+        link::PairingInfo info;
+        info.addresses = {QStringLiteral("192.168.0.10:27200"), QStringLiteral("[fd00::1]:27200")};
+        info.fingerprint = link::fingerprintOf("remora");
+        info.token = QStringLiteral("0123456789abcdef0123456789abcdef");
+        info.hostName = QStringLiteral("desk");
+        const QString uri = link::pairingUri(info);
+        QCOMPARE(lines[0].mid(6), uri);
+
+        const QList<QList<bool>> modules = qr::encode(uri.toUtf8());
+        QStringList drawn;
+        for (const auto &row : modules) {
+            QString r;
+            for (bool dark : row) r += dark ? QLatin1Char('#') : QLatin1Char('.');
+            drawn << r;
+        }
+        QCOMPARE(drawn, lines.mid(1));
+        QVERIFY(qr::encode(QByteArray(3000, 'x')).isEmpty());  // past version 40 at level M
+    }
+
+    // Two module rows a line, a light module lit, inside the quiet zone, white on black forced.
+    void qrTerminalArt() {
+        const QList<QList<bool>> modules{{true, false}, {false, true}};
+        const QString art = qr::terminalArt(modules, 1);
+        const QStringList lines = art.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QCOMPARE(lines.size(), 2);
+        const QString on = QStringLiteral("\x1b[40;37m"), off = QStringLiteral("\x1b[0m");
+        // Rows 0 (margin) and 1 (dark, light) then rows 2 (light, dark) and 3 (margin).
+        const QChar full(0x2588), upper(0x2580), lower(0x2584);
+        QCOMPARE(lines[0], on + full + upper + full + full + off);
+        QCOMPARE(lines[1], on + full + full + lower + full + off);
+    }
+
     // The whole link in one process: real TLS, a phone certificate, and a stand-in agent behind
     // the "computer" source that echoes what reaches it. Pins what a phone sees before and after
     // pairing, that a pairing code works once, and that a connected connection is the source's.
     void serverEndToEnd() {
         if (!QSslSocket::supportsSsl()) QSKIP("no TLS backend");
         QTemporaryDir dir;
-        QProcess openssl;
-        openssl.setWorkingDirectory(dir.path());
-        openssl.start(QStringLiteral("openssl"),
-                      {"req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                       "-nodes", "-keyout", "phone.key", "-out", "phone.crt", "-days", "1", "-subj",
-                       "/CN=test phone"});
-        if (!openssl.waitForFinished(30000) || openssl.exitCode() != 0) QSKIP("no openssl command");
+        QString why;
+        const auto phone = link::makeIdentity(QStringLiteral("test phone"), 1, &why);
+        QVERIFY2(phone, qPrintable(why));
 
         QLocalServer agent;
         const QString agentPath = dir.filePath(QStringLiteral("agent.sock"));
@@ -138,7 +337,6 @@ private slots:
             return QString();
         };
         link::LinkServer server(sources);
-        QString why;
         QVERIFY2(server.listen(0, &why), qPrintable(why));
         // The suites run offline (no address but loopback), and the phone below dials 127.0.0.1.
         const auto uri = link::beginPairing(
@@ -147,10 +345,9 @@ private slots:
         const auto info = link::parsePairingUri(*uri);
         QVERIFY(info);
 
-        QFile crt(dir.filePath(QStringLiteral("phone.crt"))), key(dir.filePath(QStringLiteral("phone.key")));
-        QVERIFY(crt.open(QIODevice::ReadOnly) && key.open(QIODevice::ReadOnly));
-        const QSslCertificate phoneCert(crt.readAll());
-        const QSslKey phoneKey(key.readAll(), QSsl::Ec);
+        const QSslCertificate phoneCert(phone->certPem);
+        const QSslKey phoneKey(phone->keyPem, QSsl::Ec);
+        QVERIFY(!phoneCert.isNull() && !phoneKey.isNull());
         // One request on its own connection, as a phone makes them; the reply, and whatever the
         // connection carries after it.
         auto ask = [&](const QByteArray &request, const QByteArray &after = {}) {

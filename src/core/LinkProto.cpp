@@ -202,4 +202,43 @@ QList<Device> parseDevicesJson(const QByteArray &json) {
     return out;
 }
 
+bool isV3Hello(const QByteArray &hello) {
+    // "RMRA" u16 version u16 flags (docs/MIRROR_AGENT.md).
+    return hello.size() >= kHelloSize && hello.startsWith("RMRA") &&
+           qFromBigEndian<quint16>(reinterpret_cast<const uchar *>(hello.constData()) + 4) == 3;
+}
+
+std::optional<QByteArray> amendSessionRequest(const QByteArray &afterHello,
+                                              const VideoChooser &choose) {
+    // u8 role; for a control connection u8 kind, u16 optLen, optLen bytes of "key=value\n".
+    constexpr quint8 kRoleControl = 0, kKindMirror = 1, kKindNewDisplay = 3;
+    if (afterHello.isEmpty()) return std::nullopt;
+    const auto *raw = reinterpret_cast<const uchar *>(afterHello.constData());
+    if (raw[0] != kRoleControl) return afterHello;
+    if (afterHello.size() < 4) return std::nullopt;
+    if (raw[1] != kKindMirror && raw[1] != kKindNewDisplay) return afterHello;
+    const quint16 optLen = qFromBigEndian<quint16>(raw + 2);
+    if (afterHello.size() < 4 + optLen) return std::nullopt;
+
+    QStringList lines =
+        QString::fromUtf8(afterHello.mid(4, optLen)).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    QString asked = QStringLiteral("h264");  // the agent's default
+    for (const QString &l : lines) {
+        if (l.startsWith(QLatin1String("video_encoder="))) return afterHello;  // the client chose
+        if (l.startsWith(QLatin1String("video_codec="))) asked = l.mid(12);
+    }
+    const auto video = choose ? choose(asked) : std::nullopt;
+    if (!video) return afterHello;
+    lines.removeIf([](const QString &l) { return l.startsWith(QLatin1String("video_codec=")); });
+    lines << QStringLiteral("video_codec=") + video->codec;
+    if (!video->encoder.isEmpty()) lines << QStringLiteral("video_encoder=") + video->encoder;
+    const QByteArray opts = (lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    if (opts.size() > 0xffff) return afterHello;
+    QByteArray out = afterHello.left(2);
+    putU16(out, quint16(opts.size()));
+    out += opts;
+    out += afterHello.mid(4 + optLen);
+    return out;
+}
+
 }  // namespace remora::link

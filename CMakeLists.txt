@@ -50,6 +50,11 @@ else()
     message(STATUS "Qt6WebEngineWidgets: not found")
 endif()
 
+# libcrypto makes the phone link's identity (engine/Link.cpp): its key and the self-signed
+# certificate a phone pins. In process, because Windows has no openssl command to run; the
+# Windows SDK builds OpenSSL for it (tools/windows-sdk.sh).
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+
 include(GNUInstallDirs)
 
 # Installed builds read the vendored scripts from the share dir; dev builds from the source tree.
@@ -86,11 +91,15 @@ add_library(remora_core STATIC
     src/core/OutputLayout.cpp
     src/core/Parsers.cpp
     src/core/Prereqs.cpp
+    src/core/QrCode.cpp
     src/core/RedditSession.cpp
     src/core/SessionStreams.cpp
     src/core/SourcePatches.cpp
     src/core/SplashFormats.cpp
     src/core/StartMenu.cpp
+    # Project Nayuki's QR Code generator, v1.8.0 unmodified (MIT; NOTICE): core/QrCode draws the
+    # phone's pairing code with it.
+    src/third_party/qrcodegen/qrcodegen.cpp
 )
 target_include_directories(remora_core PUBLIC src)
 target_link_libraries(remora_core PUBLIC Qt6::Core)
@@ -124,7 +133,8 @@ target_include_directories(remora_engine PUBLIC src)
 # and the image side fetches over HTTP with Qt. Sql: the Reddit sign-in edits account databases
 # with Qt. Both replace a local curl and sqlite3, which a Windows client does not have
 # (bd remora-7oih.3).
-target_link_libraries(remora_engine PUBLIC remora_core Qt6::Core Qt6::Network Qt6::Sql)
+target_link_libraries(remora_engine PUBLIC remora_core Qt6::Core Qt6::Network Qt6::Sql
+    OpenSSL::Crypto)
 # Start-menu shortcuts are written through the shell's COM objects (Spawner::writeShortcut).
 if(WIN32)
     target_link_libraries(remora_engine PUBLIC ole32 uuid)

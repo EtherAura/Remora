@@ -44,7 +44,7 @@ jobs:
             qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev qt6-webengine-dev
             libgl1-mesa-dev libffmpeg-nvenc-dev
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-            libva-dev
+            libva-dev libssl-dev
       # Test-only, and this job only: phone_qr checks the phone app's QR decoder against
       # qrencode's codes (the runner's own JDK compiles it). Elsewhere it reports itself skipped.
       - name: Install qrencode
@@ -91,7 +91,7 @@ jobs:
             qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev qt6-webengine-dev
             libgl1-mesa-dev libffmpeg-nvenc-dev
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-            libva-dev
+            libva-dev libssl-dev
 
       - name: Configure
         run: |

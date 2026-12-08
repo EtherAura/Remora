@@ -44,6 +44,11 @@ PlayIntegrityFork — osm0sis and contributors. GPL v3.
     https://github.com/osm0sis/PlayIntegrityFork  ·  vendor/source-build/features/zygisk_pif/pifork/
     The module scripts of v17.
 
+QR Code generator library (C++) — Project Nayuki. MIT License (in its banner).
+    https://www.nayuki.io/page/qr-code-generator-library  ·  src/third_party/qrcodegen/
+    qrcodegen.cpp and qrcodegen.hpp from the v1.8.0 release, unmodified. Draws the phone's
+    pairing code.
+
 
 == Linked libraries (runtime dependencies, not distributed here) ==
 
@@ -53,6 +58,11 @@ Qt 6 — The Qt Company and contributors. LGPL v3 / GPL v3.
 FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) — the FFmpeg developers.
     LGPL v2.1 or later; a build configured with GPL components is GPL v2 or later.
     https://ffmpeg.org/  ·  Used by the mirror client to decode and record the device stream.
+
+OpenSSL (libcrypto; libssl through Qt) — the OpenSSL Project. Apache License 2.0.
+    https://www.openssl.org/  ·  Remora links libcrypto dynamically to make the phone link's key
+    and certificate. The Windows installer carries OpenSSL 3.5's two DLLs, built from the release
+    source by tools/windows-sdk.sh, with its licence beside them as OpenSSL-LICENSE.txt.
 
 
 == Android platform work ==
