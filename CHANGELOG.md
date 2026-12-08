@@ -14,7 +14,13 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   phone. The installer adds the Virtual Display Driver, whose monitors are those screens and stay
   detached while no phone uses one ([Windows](docs/user/Windows.md#this-pcs-apps)). The picture
   comes from the GPU's encoder where the PC has one and from Windows' own otherwise, in H.264 when
-  no H.265 encoder on the PC works.
+  no H.265 encoder on the PC works. When the session ends the app's window is minimized on the
+  desktop, and the next time the phone opens that app it takes the same window back.
+- The phone app's session panel has a *Taskbar* setting, off by default: on, the app's screen shows
+  the system's taskbar — Windows' taskbar, a Plasma panel, or an Android device's status and
+  navigation bars — and the app fits above it. An Android app opened on the phone always had the
+  status and navigation bars; on an image built with this version they show only when asked for,
+  from the next time an app is opened ([Installation](docs/user/Installation.md#the-phone-app)).
 
 ### Fixed
 

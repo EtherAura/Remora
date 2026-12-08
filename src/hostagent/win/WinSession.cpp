@@ -61,6 +61,7 @@ std::optional<WinSessionParams> WinSessionParams::fromOptions(const QHash<QStrin
     p.startApp = o.value(QStringLiteral("start_app"));
     if (p.startApp.startsWith(QLatin1Char('+'))) p.startApp.remove(0, 1);
     p.closeOnAppExit = o.value(QStringLiteral("close_on_app_exit")) == QLatin1String("true");
+    p.taskbar = o.value(QStringLiteral("taskbar")) == QLatin1String("true");
     return p;
 }
 
@@ -95,17 +96,40 @@ bool WinSession::start(QString *error) {
     thread_->start();
     QMetaObject::invokeMethod(stream_, &WinStream::start, Qt::QueuedConnection);
 
+    taskbarTimer_ = new QTimer(this);
+    taskbarTimer_->setInterval(400);
+    connect(taskbarTimer_, &QTimer::timeout, this, &WinSession::keepTaskbar);
+    taskbarTimer_->start();
+    keepTaskbar();
+
     if (!params_.startApp.isEmpty()) {
         before_ = appWindows();
         launchedAt_ = QDateTime::currentMSecsSinceEpoch();
-        QString why;
-        const auto pid = launchApp(params_.startApp, &why);
-        if (!pid) {
-            *error = why;
-            return false;
+        // The app's windows an earlier session parked, still minimized at the desk: taken back
+        // rather than starting the app again, which for an app that opens a window a start
+        // (Calculator) would leave one more running after every session, and the app comes back
+        // as it was left.
+        for (const Hwnd w : std::as_const(adopted_)) {
+            if (!windowAlive(w) || !windowMinimized(w)) continue;
+            ours_.insert(w);
+            if (const quint32 pid = windowAppProcess(w)) pids_.insert(pid);
         }
-        if (*pid) pids_.insert(*pid);
-        launchedPid_ = *pid;
+        if (ours_.isEmpty()) {
+            QString why;
+            const auto pid = launchApp(params_.startApp, &why);
+            if (!pid) {
+                *error = why;
+                return false;
+            }
+            if (*pid) pids_.insert(*pid);
+            launchedPid_ = *pid;
+        } else {
+            for (const Hwnd w : std::as_const(ours_)) place(w);
+            activate(*ours_.cbegin());
+            if (!pids_.isEmpty()) launchedPid_ = *pids_.cbegin();
+            qInfo("host agent: session %u: took back %lld window(s) parked on the desk", id_,
+                  qint64(ours_.size()));
+        }
         windowTimer_ = new QTimer(this);
         windowTimer_->setInterval(kWindowPollMs);
         connect(windowTimer_, &QTimer::timeout, this, &WinSession::followWindows);
@@ -122,14 +146,13 @@ bool WinSession::start(QString *error) {
 void WinSession::followWindows() {
     const QSet<Hwnd> now = appWindows();
     const bool launching = QDateTime::currentMSecsSinceEpoch() - launchedAt_ < kLaunchWindowMs;
-    const QRect bounds = monitor_.bounds();
     for (const Hwnd w : now) {
         if (ours_.contains(w) || before_.contains(w)) continue;
-        const quint32 pid = windowProcess(w);
+        const quint32 pid = windowAppProcess(w);
         if (!(launching && ours_.isEmpty()) && !pids_.contains(pid)) continue;
         ours_.insert(w);
-        pids_.insert(pid);
-        placeOn(w, bounds);
+        if (pid) pids_.insert(pid);
+        place(w);
         activate(w);
         qInfo("host agent: session %u: placed \"%s\" (pid %u)", id_, qUtf8Printable(windowTitle(w)), pid);
     }
@@ -139,6 +162,30 @@ void WinSession::followWindows() {
     ours_.subtract(gone);
     if (params_.closeOnAppExit && !gone.isEmpty() && ours_.isEmpty())
         end(QStringLiteral("the app closed"));
+}
+
+void WinSession::place(Hwnd w) {
+    if (params_.taskbar) placeOn(w, monitor_.bounds());
+    else placeOver(w, monitor_.bounds());
+}
+
+void WinSession::setTaskbar(bool shown) {
+    if (shown == params_.taskbar) return;
+    params_.taskbar = shown;
+    keepTaskbar();
+    for (const Hwnd w : std::as_const(ours_)) place(w);
+}
+
+void WinSession::keepTaskbar() {
+    if (ended_ || !monitor_.attached()) return;
+    const Hwnd bar = monitorTaskbar(monitor_.bounds());
+    if (params_.taskbar) {
+        if (bar && !windowShown(bar)) showWindow(bar, true);
+        return;
+    }
+    if (bar && windowShown(bar)) showWindow(bar, false);
+    for (const Hwnd w : std::as_const(ours_))
+        if (windowMaximized(w)) placeOver(w, monitor_.bounds());
 }
 
 void WinSession::takeControl(QLocalSocket *control, const QByteArray &pending) {
@@ -161,6 +208,10 @@ void WinSession::onControlData() {
     while (const auto m = parser_.next()) {
         if (m->type == ControlRecord::Resize) {
             resize(QSize(m->width, m->height), m->dpi);
+            continue;
+        }
+        if (m->type == ControlRecord::Taskbar) {
+            setTaskbar(m->taskbarShown);
             continue;
         }
         if (m->type == ControlRecord::Clipboard) {
@@ -194,7 +245,7 @@ void WinSession::inject(const QList<hostinput::InputOp> &ops) {
     const bool releasesOnly = std::all_of(ops.begin(), ops.end(), [](const Op &o) {
         return (o.kind != Op::Key && o.kind != Op::Keysym) || !o.pressed;
     });
-    if (keys && !releasesOnly && !pids_.contains(windowProcess(foregroundWindow()))) {
+    if (keys && !releasesOnly && !pids_.contains(windowAppProcess(foregroundWindow()))) {
         QList<Op> rest;
         for (const Op &o : ops)
             if (o.kind != Op::Key && o.kind != Op::Keysym) rest << o;
@@ -221,9 +272,9 @@ void WinSession::resize(QSize pixels, int dpi) {
     // windows are placed again once it has settled, twice, as the shell settles in two steps.
     auto replace = [this] {
         if (ended_) return;
-        const QRect bounds = monitor_.bounds();
-        translator_.setOutput(QRectF(bounds));
-        for (const Hwnd w : std::as_const(ours_)) placeOn(w, bounds);
+        translator_.setOutput(QRectF(monitor_.bounds()));
+        keepTaskbar();
+        for (const Hwnd w : std::as_const(ours_)) place(w);
     };
     replace();
     QTimer::singleShot(500, this, replace);
@@ -271,7 +322,7 @@ void WinSession::startAudio(int attempt) {
     quint32 pid = launchedPid_;
     if (!pid) {
         for (const Hwnd w : std::as_const(ours_)) {
-            pid = windowProcess(w);
+            pid = windowAppProcess(w);
             break;
         }
     }
@@ -342,6 +393,7 @@ void WinSession::teardown() {
     ended_ = true;
     inject(translator_.releaseAll());
     if (windowTimer_) windowTimer_->stop();
+    if (taskbarTimer_) taskbarTimer_->stop();
     stopAudio();
     if (audioSock_) audioSock_->disconnectFromServer();
     if (stream_) {
@@ -354,8 +406,15 @@ void WinSession::teardown() {
     }
     if (video_) video_->disconnectFromServer();
     if (control_) control_->disconnectFromServer();
-    // The app's windows go back to the desk, where the monitor they were on no longer is: Windows
-    // moves them itself when the monitor is detached.
+    // The app's windows go back to the desk, minimized, where the next session of the same app
+    // takes them back from. Left on the monitor, Windows would move them onto the desk's main
+    // monitor as it is detached, and back onto the phone's screen whenever a monitor came there
+    // again. The taskbar goes with the monitor.
+    for (const Hwnd w : std::as_const(ours_)) {
+        if (!windowAlive(w)) continue;
+        parkOnDesk(w);
+        parked_ << w;
+    }
     monitor_.detach();
 }
 

@@ -92,6 +92,7 @@ On the session's control connection. Every type here is one the agent acts on.
 | 0x08 | RESIZE | `u16 width, u16 height[, u16 dpi]` — reflows a new-display session; a mirror ignores it |
 | 0x09 | WINDOW | `u8 width, u8 height, u8 desktop` — the app's window's sides as percentages of the display's, centred; 100 and 100 fill it |
 | 0x0A | DESK | `u8 extend` — 1: the display extends the computer's desk; 0: it stands apart from it |
+| 0x0B | TASKBAR | `u8 shown` — 1: the display shows the system's taskbar; 0: it does not |
 
 - **x, y** are **fractions of the frame the client is showing**: 0 is the left or top edge, 1 the
   right or bottom. The agent multiplies by the session display's current size, so the client never
@@ -113,6 +114,14 @@ On the session's control connection. Every type here is one the agent acts on.
   display untouched when both sides are 100. The host agent takes the same as the session's
   `window=<percent>` or `window=<width>x<height>`, `desktop=true|false` and
   `extend_desk=true|false` options, and keeps a side no smaller than 25% or the app's minimum.
+- **TASKBAR** is the system's taskbar on a new display: Windows' taskbar, a Plasma panel, or
+  Android's status and navigation bars. The session's `taskbar=true|false` option sets it when the
+  session opens; the phone app always sends it. Without it the host agents show none, and the
+  in-image agent shows the bars, as the desktop's app windows and its Android desktop session,
+  which send no such option, need the display, and its launcher, as they always were. The host
+  agents apply the message at once. Android fixes a display's system bars when the display is
+  made, so the in-image agent answers it with a NOTICE that the change comes the next time the app
+  opens.
 
 ## 4. Device messages, agent → client
 

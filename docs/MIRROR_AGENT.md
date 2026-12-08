@@ -136,7 +136,7 @@ u16 optLen     then optLen bytes of UTF-8 "key=value\n" lines
 
 The options the agent reads: `video_codec` (`h264`, `h265`, `av1`; default h264),
 `video_encoder`, `video_bit_rate`, `max_size`, `max_fps`, `display_id`, `new_display`
-(`WxH[/dpi]`, or empty to follow the main display), `start_app`, `close_on_app_exit`,
+(`WxH[/dpi]`, or empty to follow the main display), `start_app`, `close_on_app_exit`, `taskbar`,
 `video_compose` and `audio_bit_rate`. Unknown keys are ignored, so new options are
 forward-compatible. Because the block is length-prefixed, values carry none of the shell-escaping
 limits of a command line.
@@ -207,7 +207,12 @@ that has no video connection at all — neither side ever needs the other's reso
 - **new-display** — creates a virtual display (`new_display` size/dpi, or the main display's), optionally
   starts `start_app` on it, reflows it when the client sends `RESIZE` (at the density it names, if
   it names one), ends the session when the watched app exits if `close_on_app_exit=true`, and
-  destroys the display's content on close.
+  destroys the display's content on close. Unless `taskbar=false`, the display has system
+  decorations: the status and navigation bars, and a launcher, whose coming to the top is how the
+  agent sees the app was left. With `taskbar=false` (the phone app's default) the app is all the
+  display shows; the agent keeps the keyboard on the display itself (`DISPLAY_IME_POLICY_LOCAL`),
+  and the app was left once the display has no task or its top one is no longer visible, for three
+  seconds.
   The agent drives composition itself, because a fresh display composes nothing until something
   does. `video_compose=true` sends its frames to the host encoder, as compose does.
 

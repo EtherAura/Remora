@@ -98,6 +98,10 @@ public final class ControlReader {
                 m.height = b.getShort() & 0xffff;
                 if (body.length >= 6) m.dpi = b.getShort() & 0xffff;
                 break;
+            case ControlMessage.TYPE_TASKBAR:
+                need(type, body, 1);
+                m.shown = b.get() != 0;
+                break;
             default:
                 return null;
         }

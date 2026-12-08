@@ -250,8 +250,12 @@ The phone lists the apps the Start menu's **All apps** lists, desktop programs a
 alike. An app you open from the phone gets a screen of the phone's shape: a monitor beside your
 desktop, which Remora's installer adds as the **Virtual Display Driver** (open source, signed by
 SignPath Foundation) and keeps detached while no phone uses it. The app's window moves onto it,
-maximized, at a display scale close to the phone's, and its sound plays on the phone.
+filling it, at a display scale close to the phone's, and its sound plays on the phone. When you
+end the session the app's window is minimized on your desktop, and opening the app from the phone
+again takes that window back rather than starting another.
 
+- **The taskbar.** Windows' taskbar is hidden on the phone's screen. Turn on *Taskbar* in the
+  phone's session panel to see it there, with the app above it.
 - **One desk.** The phone shares your keyboard and focus: a key typed on the phone goes to the
   window that has focus, and the phone's pointer mode moves the PC's own pointer. A locked PC shows
   nothing until it is unlocked.

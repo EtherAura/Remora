@@ -14,6 +14,7 @@ public final class ControlMessage {
     public static final int TYPE_PANEL = 0x06;
     public static final int TYPE_CLIPBOARD = 0x07;
     public static final int TYPE_RESIZE = 0x08;
+    public static final int TYPE_TASKBAR = 0x0B;
 
     public static final int TOOL_FINGER = 0;
     public static final int TOOL_MOUSE = 1;
@@ -42,4 +43,5 @@ public final class ControlMessage {
     public boolean paste;
     public int width, height;   // RESIZE
     public int dpi;             // RESIZE: 0, or absent, follows the long side
+    public boolean shown;       // TASKBAR
 }

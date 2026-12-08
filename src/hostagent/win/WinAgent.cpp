@@ -163,6 +163,7 @@ void WinAgent::startSession(QLocalSocket *sock, const ConnectionRequest &req,
     if (!params) return refuse(error);
     const quint32 id = nextSession_++;
     auto *s = new WinSession(id, *params, clipboard_, this);
+    s->adopt(parked_.take(params->startApp));
     if (!s->start(&error)) {
         delete s;
         return refuse(error);
@@ -170,7 +171,10 @@ void WinAgent::startSession(QLocalSocket *sock, const ConnectionRequest &req,
     sessions_.insert(id, s);
     connect(s, &WinSession::ended, this, [this](quint32 sid, const QString &why) {
         qInfo("host agent: session %u ended: %s", sid, qUtf8Printable(why));
-        if (WinSession *gone = sessions_.take(sid)) gone->deleteLater();
+        if (WinSession *gone = sessions_.take(sid)) {
+            if (!gone->parked().isEmpty()) parked_[gone->app()] += gone->parked();
+            gone->deleteLater();
+        }
     });
     sock->write(sessionAccepted(id));
     sock->flush();

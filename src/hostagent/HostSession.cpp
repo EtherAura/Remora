@@ -80,6 +80,7 @@ std::optional<SessionParams> SessionParams::fromOptions(const QHash<QString, QSt
     }
     p.windowDesktop = o.value(QStringLiteral("desktop")) == QLatin1String("true");
     p.extendDesk = o.value(QStringLiteral("extend_desk")) != QLatin1String("false");
+    p.taskbar = o.value(QStringLiteral("taskbar")) == QLatin1String("true");
     return p;
 }
 
@@ -172,6 +173,7 @@ void HostSession::onOutputReady(quint64 serial) {
 
 void HostSession::onDeskSettled(bool ok, const QString &detail) {
     refreshGeometry();
+    applyTaskbar();
     if (std::exchange(rescaleWaiting_, false)) {
         // Placed again at the new scale: a window that did not fit before was left on the desk,
         // and one that did is maximized to the output's new extent. Or the output moved, to stand
@@ -196,6 +198,19 @@ void HostSession::onDeskSettled(bool ok, const QString &detail) {
 
 void HostSession::refreshGeometry() {
     if (const auto g = s_.desk->geometryOf(outputName())) input_.setOutput(QRectF(*g));
+}
+
+void HostSession::applyTaskbar() {
+    if (ended_) return;
+    if (!params_.taskbar) return panel_.remove();
+    const auto g = s_.desk->geometryOf(outputName());
+    QString error;
+    if (g && !panel_.showOn(*g, &error)) {
+        qWarning("host agent: session %u: no panel: %s", id_, qUtf8Printable(error));
+        if (control_)
+            control_->write(mirror::deviceNoticeRecord(
+                QStringLiteral("No taskbar: the computer's desktop would not show a panel there.")));
+    }
 }
 
 void HostSession::startEncoder() {
@@ -311,6 +326,11 @@ void HostSession::onControlData() {
         }
         if (m->type == ControlRecord::Desk) {
             setExtendDesk(m->extendDesk);
+            continue;
+        }
+        if (m->type == ControlRecord::Taskbar) {
+            params_.taskbar = m->taskbarShown;
+            applyTaskbar();
             continue;
         }
         if (m->type == ControlRecord::Clipboard) {
@@ -650,6 +670,7 @@ void HostSession::end(const QString &why) {
     delete audio_;  // first: its streams go back to the desk's speakers
     audio_ = nullptr;
     s_.placer->release(id_);
+    panel_.remove();
     if (capture_) capture_->stop();
     if (nextCapture_) nextCapture_->stop();
     delete nextOutput_;

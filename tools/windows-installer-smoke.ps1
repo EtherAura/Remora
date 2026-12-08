@@ -247,6 +247,8 @@ Invoke-Stage 'clean-profile' {
 
 # What the Virtual Display Driver's install must leave (bd remora-cwgw.8): the device up, its
 # settings Remora's, and SignPath Foundation no more a trusted publisher than it was before.
+# PowerShell unrolls the array a function returns, to nothing when it is empty, so every caller
+# takes it as @(Get-VirtualDisplay): .Count on nothing is an error under strict mode.
 function Get-VirtualDisplay {
     @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
       Where-Object { $_.FriendlyName -eq 'Virtual Display Driver' -and $_.Present })
@@ -255,7 +257,7 @@ function Get-SignPathPublishers {
     @(Get-ChildItem Cert:\LocalMachine\TrustedPublisher | Where-Object Subject -like '*SignPath Foundation*').Count
 }
 $script:publishersBefore = Get-SignPathPublishers
-$script:vddBefore = (Get-VirtualDisplay).Count
+$script:vddBefore = @(Get-VirtualDisplay).Count
 
 Invoke-Stage 'install' {
     if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir already exists; refusing to install over it" }
@@ -269,9 +271,9 @@ Invoke-Stage 'install' {
 # Optional while it proves itself on GitHub's runner: a phone's screens are not what the rest of
 # Remora needs, and a release must not wait on them before they have been seen to install there.
 Invoke-Stage 'virtual-display' -Optional {
-    $dev = Get-VirtualDisplay
+    $dev = @(Get-VirtualDisplay)
     if ($dev.Count -lt 1) { throw 'no Virtual Display Driver device after the install' }
-    if (($dev | Where-Object Status -ne 'OK').Count) { throw "the Virtual Display Driver is $($dev[0].Status)" }
+    if (@($dev | Where-Object Status -ne 'OK').Count) { throw "the Virtual Display Driver is $($dev[0].Status)" }
     $path = (Get-ItemProperty 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver' -ErrorAction SilentlyContinue).VDDPATH
     $expected = Join-Path $InstallDir 'vdd'
     if ($script:vddBefore -eq 0 -and $path -ne $expected) { throw "the driver's settings are at '$path', not $expected" }
@@ -618,7 +620,7 @@ if (-not $KeepInstalled) {
         if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there" }
         # The driver Remora installed goes with it; one that was here before stays. Said, not yet
         # required, as virtual-display is not.
-        $left = (Get-VirtualDisplay).Count
+        $left = @(Get-VirtualDisplay).Count
         $vdd = if ($script:vddBefore -eq 0 -and $left -ne 0) { '; the Virtual Display Driver device is STILL THERE' } else { '' }
         "removed in $($r.Seconds) s$vdd"
     }

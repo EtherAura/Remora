@@ -126,6 +126,12 @@ The phone app opens this computer's apps, and the Android apps of your devices, 
 a computer with `adb install`. Then pair it: `remora link pair`, or *New code* on the workspace's
 Phone page, shows the code the app scans ([CLI Reference](CLI-Reference.md)).
 
+In a session, the panel behind the floating button holds the session's settings. *Taskbar* shows
+the system's taskbar on the app's screen: Windows' taskbar, a Plasma panel, or an Android device's
+status and navigation bars. It is off by default, so the phone shows only the app. On Android the
+change takes effect the next time you open the app, and only on an image built with a Remora
+newer than 2026.12.3; an older image keeps the bars.
+
 Every release's APK is signed with the same key, so a newer release installs over an older one. The
 key's certificate has this SHA-256 fingerprint, which `phone/release-cert.sha256` in the source
 also holds:

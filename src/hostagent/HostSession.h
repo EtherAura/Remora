@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 
+#include "PlasmaPanel.h"
 #include "core/HostInput.h"
 #include "core/OutputLayout.h"
 #include "core/MirrorProto.h"
@@ -45,6 +46,7 @@ struct SessionParams {
     int windowWidth = 100, windowHeight = 100;
     bool windowDesktop = false;    // desktop=true: a desk window like any other (see WINDOW)
     bool extendDesk = true;        // extend_desk=false: the output stands apart from the desk
+    bool taskbar = false;          // taskbar=true: a Plasma panel on the output (PlasmaPanel)
 
     // nullopt with *error for options this agent cannot serve.
     static std::optional<SessionParams> fromOptions(const QHash<QString, QString> &options,
@@ -119,6 +121,9 @@ private:
     void deliver(const QList<hostinput::InputOp> &ops);  // straight to KWin
     void dropHeldKeys();  // keys another window has focus for: dropped, and the client told
     void setExtendDesk(bool extend);
+    // The panel on the output, or none, as the client asked; after every desk layout, since a
+    // reflow brings a new output and another session moves this one.
+    void applyTaskbar();
     void returnPointer();
     void fail(const QString &why);
 
@@ -136,6 +141,7 @@ private:
     mirror::ControlMessageParser parser_;
     hostinput::Translator input_;
     hostinput::KeyGate keys_;
+    PlasmaPanel panel_;
     QTimer *focusSettle_ = nullptr;  // focus regained, not yet usable
     QElapsedTimer noticed_;          // since the client was last told its keys were dropped
     // Where the desk's pointer was when the phone took it, and how long the phone's pointer may

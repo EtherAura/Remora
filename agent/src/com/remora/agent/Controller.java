@@ -46,6 +46,7 @@ public final class Controller {
     // Device→client message types (docs/MIRROR_PROTOCOL.md §4).
     private static final int DEVICE_MSG_CLIPBOARD = 0x01;
     private static final int DEVICE_MSG_CLIPBOARD_ACK = 0x02;
+    private static final int DEVICE_MSG_NOTICE = 0x03;
 
     // How long the first event waits for a new display to exist before giving up on it.
     private static final int DISPLAY_WAIT_MS = 5000;
@@ -162,6 +163,12 @@ public final class Controller {
                 // The client's window was resized; reflow a new display to match (a mirror
                 // ignores this — its size follows its source).
                 session.requestResize(m.width, m.height, m.dpi);
+                break;
+            case ControlMessage.TYPE_TASKBAR:
+                // A display's system bars are fixed when it is made (NewDisplayCapture): the
+                // client is told the change waits for the app to open again.
+                notice(m.shown ? "The status and navigation bars show the next time you open this app."
+                               : "The status and navigation bars go the next time you open this app.");
                 break;
         }
     }
@@ -417,6 +424,14 @@ public final class Controller {
         String text = readClipboardText();
         if (text == null || text.equals(lastClipboardSync)) return;
         sendClipboard(text);
+    }
+
+    private void notice(String text) {
+        try {
+            out.write(DEVICE_MSG_NOTICE, text.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Ln.e("notice write failed", e);
+        }
     }
 
     private void sendClipboard(String text) {

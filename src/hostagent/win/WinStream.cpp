@@ -36,6 +36,10 @@ void release(T *&p) {
 // or lost a frame, still gets the picture.
 constexpr qint64 kRepeatMs = 1000;
 
+// The most frames repeated at the frame rate to bring a change out of an encoder that holds frames
+// back, should packets stop coming out at all.
+constexpr int kMostCatchUpFrames = 60;
+
 // The NAL units of an Annex-B packet that configure the decoder: SPS and PPS for H.264, and the
 // VPS too for H.265. Sent as CONFIG, which the client prepends to the next FRAME.
 QByteArray parameterSets(const QByteArray &annexB, bool hevc) {
@@ -130,17 +134,24 @@ QString checkEncoder(const QString &name, QSize size) {
             memset(frame->data[0], 0x80, size_t(frame->linesize[0]) * frame->height);
             memset(frame->data[1], 0x80, size_t(frame->linesize[1]) * (frame->height / 2));
             AVPacket *pkt = av_packet_alloc();
-            int packets = 0, err = 0;
+            // As a session feeds it: a frame, then every packet that is ready. How many frames go
+            // in before the first comes out is how far behind the picture an encoder runs.
+            int packets = 0, err = 0, firstAfter = 0;
+            QElapsedTimer took;
+            took.start();
             for (int i = 0; i < 10 && err >= 0; ++i) {
                 frame->pts = i * 1'000'000 / 60;
                 err = avcodec_send_frame(c, frame);
                 while (err >= 0 && avcodec_receive_packet(c, pkt) == 0) {
-                    ++packets;
+                    if (!packets++) firstAfter = i + 1;
                     av_packet_unref(pkt);
                 }
             }
             result = err < 0 ? QStringLiteral("refused a frame (%1)").arg(avError(err))
-                             : packets ? QString() : QStringLiteral("took 10 frames and gave no packet");
+                   : !packets ? QStringLiteral("took 10 frames and gave no packet")
+                              : QStringLiteral("works: %1 packets from 10 frames, the first after "
+                                               "%2, %3 ms a frame")
+                                    .arg(packets).arg(firstAfter).arg(took.elapsed() / 10);
             av_packet_free(&pkt);
             av_frame_free(&frame);
             avcodec_free_context(&c);
@@ -182,7 +193,7 @@ void WinStream::restartStream() {
     sentCodec_ = 0;  // this connection has had no START
     // The picture now, not at the next change: a client that attaches to a still screen
     // otherwise waits for the repeat.
-    if (!last_.isEmpty()) encode(reinterpret_cast<const uchar *>(last_.constData()), lastStride_, true);
+    encode(false);
 }
 
 bool WinStream::openCapture(QString *error) {
@@ -245,6 +256,9 @@ bool WinStream::openCapture(QString *error) {
         return false;
     }
     needFormat_ = needConfig_ = forceKey_ = true;
+    // A picture of the old size is no picture of this one.
+    last_.clear();
+    unsent_ = false;
     return true;
 }
 
@@ -273,6 +287,7 @@ bool WinStream::openEncoder(QSize size, QString *error) {
                      .arg(tried.isEmpty() ? QStringLiteral("none found") : tried.join(QStringLiteral(", ")));
         return false;
     }
+    converted_ = false;
     frame_ = av_frame_alloc();
     frame_->format = AV_PIX_FMT_NV12;
     frame_->width = enc_->width;
@@ -295,13 +310,26 @@ void WinStream::closeEncoder() {
 
 void WinStream::tick() {
     if (stopped_ || !dupl_) return;
+    const qint64 frameMs = 1000 / qBound(1, p_.maxFps, 120);
+    // An encoder can hold frames back (Media Foundation's software H.264 keeps eight, whatever its
+    // low-latency setting), and then a change comes out only as later frames push it: the frame
+    // goes in again, at once, until one after the change is out, since a client's decoder also
+    // shows a frame only once the next one arrives.
+    const bool behind = converted_ && changePts_ >= 0 && outPts_ <= changePts_ &&
+                        catchUp_ < kMostCatchUpFrames;
+    const qint64 wait = behind ? 0 : unsent_ ? qMax<qint64>(0, frameMs - sinceEncode_.elapsed()) : frameMs;
     DXGI_OUTDUPL_FRAME_INFO info{};
     IDXGIResource *resource = nullptr;
-    const int frameMs = 1000 / qBound(1, p_.maxFps, 120);
-    HRESULT hr = dupl_->AcquireNextFrame(UINT(frameMs), &info, &resource);
+    HRESULT hr = dupl_->AcquireNextFrame(UINT(wait), &info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        if (!last_.isEmpty() && sinceEncode_.elapsed() >= kRepeatMs)
-            encode(reinterpret_cast<const uchar *>(last_.constData()), lastStride_, true);
+        if (unsent_ && sinceEncode_.elapsed() >= frameMs) {
+            encode(false);
+        } else if (behind) {
+            ++catchUp_;
+            encode(true);
+        } else if (converted_ && sinceEncode_.elapsed() >= kRepeatMs) {
+            encode(true);
+        }
         return;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
@@ -319,8 +347,7 @@ void WinStream::tick() {
     }
     if (FAILED(hr)) return fail(QStringLiteral("capture failed (0x%1)").arg(quint32(hr), 8, 16, QLatin1Char('0')));
     // Only a pointer move: nothing new to show.
-    const bool newPicture = info.LastPresentTime.QuadPart != 0 || last_.isEmpty();
-    if (newPicture && sinceEncode_.elapsed() * qBound(1, p_.maxFps, 120) >= 1000) {
+    if (info.LastPresentTime.QuadPart != 0 || last_.isEmpty()) {
         ID3D11Texture2D *tex = nullptr;
         resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex));
         if (tex) {
@@ -332,29 +359,38 @@ void WinStream::tick() {
                 last_ = QByteArray(static_cast<const char *>(map.pData),
                                    qsizetype(map.RowPitch) * size_.height());
                 context_->Unmap(staging_, 0);
-                encode(reinterpret_cast<const uchar *>(last_.constData()), lastStride_, false);
+                unsent_ = true;
             }
         }
     }
     resource->Release();
     dupl_->ReleaseFrame();
+    // At most the frame rate: a picture that comes sooner waits its turn rather than being dropped,
+    // so the last one of a burst, the screen as it stays, always goes out.
+    if (unsent_ && sinceEncode_.elapsed() >= frameMs) encode(false);
 }
 
-void WinStream::encode(const uchar *bgra, int stride, bool repeat) {
-    Q_UNUSED(repeat);
-    if (stopped_) return;
+void WinStream::encode(bool repeat) {
+    if (stopped_ || last_.isEmpty()) return;
     const QSize even(size_.width() & ~1, size_.height() & ~1);
     for (;;) {
         if (!enc_ || QSize(enc_->width, enc_->height) != even) {
             QString error;
             if (!openEncoder(size_, &error)) return fail(error);
             needFormat_ = true;
+            changePts_ = outPts_ = -1;
         }
         if (needFormat_) needConfig_ = forceKey_ = true;
         if (av_frame_make_writable(frame_) < 0) return;
-        const uint8_t *src[] = {bgra};
-        const int srcStride[] = {stride};
-        sws_scale(sws_, src, srcStride, 0, size_.height(), frame_->data, frame_->linesize);
+        // A repeat is the frame as it was converted: only a new picture is converted again.
+        const bool convert = !repeat || !converted_;
+        if (convert) {
+            const uint8_t *src[] = {reinterpret_cast<const uint8_t *>(last_.constData())};
+            const int srcStride[] = {lastStride_};
+            sws_scale(sws_, src, srcStride, 0, size_.height(), frame_->data, frame_->linesize);
+            converted_ = true;
+            unsent_ = false;
+        }
         frame_->pts = clock_.nsecsElapsed() / 1000;
         if (forceKey_) {
             frame_->pict_type = AV_PICTURE_TYPE_I;
@@ -363,8 +399,15 @@ void WinStream::encode(const uchar *bgra, int stride, bool repeat) {
             frame_->pict_type = AV_PICTURE_TYPE_NONE;
             frame_->flags &= ~AV_FRAME_FLAG_KEY;
         }
+        const bool change = convert || forceKey_;  // a keyframe is new to the client too
         const int err = avcodec_send_frame(enc_, frame_);
-        if (err >= 0) break;
+        if (err >= 0) {
+            if (change) {
+                changePts_ = frame_->pts;
+                catchUp_ = 0;
+            }
+            break;
+        }
         // An encoder can open and then refuse every frame, as Media Foundation's H.265 does in a
         // virtual machine: the next one, for the rest of the session.
         qWarning("host agent: %s refused a frame (%s)", qUtf8Printable(encoderName_),
@@ -389,6 +432,7 @@ void WinStream::encode(const uchar *bgra, int stride, bool repeat) {
     while (avcodec_receive_packet(enc_, pkt_) == 0) {
         const QByteArray data(reinterpret_cast<const char *>(pkt_->data), pkt_->size);
         const bool key = pkt_->flags & AV_PKT_FLAG_KEY;
+        outPts_ = qMax<qint64>(outPts_, pkt_->pts);
         if (key && needConfig_) {
             const QByteArray config = parameterSets(data, hevc_);
             if (!config.isEmpty()) {

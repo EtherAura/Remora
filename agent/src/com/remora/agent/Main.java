@@ -188,6 +188,10 @@ public final class Main {
                 capture = new NewDisplayCapture(
                         opts.get("new_display"), opts.get("start_app"),
                         "true".equals(opts.get("close_on_app_exit")),
+                        // Absent, the bars stay: the desktop's app windows and its Android
+                        // desktop session (no start_app: the launcher is the content) ask for no
+                        // taskbar and need the display as it always was.
+                        !"false".equals(opts.get("taskbar")),
                         () -> {
                             // The watched app was left: end the session, which closes the
                             // client's window exactly as a disconnect would.

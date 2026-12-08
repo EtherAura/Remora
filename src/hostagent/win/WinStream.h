@@ -30,8 +30,8 @@ namespace remora::hostagent::win {
 // H.264's, which every client decodes, when no H.265 encoder takes a frame.
 QStringList encoderCandidates(const QString &codec);
 
-// Opens the named encoder as a session does and gives it frames of this size: empty when it
-// encodes them, else why not. What `remora-host-agent encoders` prints.
+// Opens the named encoder as a session does and gives it frames of this size: what came of it,
+// beginning "works" when it encodes them. What `remora-host-agent encoders` prints.
 QString checkEncoder(const QString &name, QSize size);
 
 class WinStream : public QObject {
@@ -66,7 +66,8 @@ private:
     void closeCapture();
     bool openEncoder(QSize size, QString *error);
     void closeEncoder();
-    void encode(const uchar *bgra, int stride, bool repeat);
+    // The last picture captured, or with `repeat` the frame last encoded again.
+    void encode(bool repeat);
     void fail(const QString &why);
 
     Params p_;
@@ -84,8 +85,13 @@ private:
     bool hevc_ = false;            // what the open encoder makes
     quint8 sentCodec_ = 0;         // the codec this connection's START named; 0 before it
     QSet<QString> refused_;        // encoders that opened and then refused a frame
-    QByteArray last_;          // the last frame captured, BGRA, for repeats
+    qint64 changePts_ = -1;        // the last new frame in, which the client may not have yet
+    qint64 outPts_ = -1;           // the last packet out
+    int catchUp_ = 0;              // frames repeated since, to bring it out
+    QByteArray last_;          // the last frame captured, BGRA
     int lastStride_ = 0;
+    bool unsent_ = false;      // last_ is newer than what the encoder has
+    bool converted_ = false;   // frame_ holds a picture, for repeats
     QElapsedTimer clock_, sinceEncode_;
     bool started_ = false, needFormat_ = true, needConfig_ = true, forceKey_ = true;
     bool stopped_ = false;

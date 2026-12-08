@@ -2,6 +2,7 @@ package com.remora.agent;
 
 import android.app.ActivityOptions;
 import android.app.ActivityTaskManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -10,8 +11,11 @@ import android.hardware.display.DisplayManagerGlobal;
 import android.hardware.display.VirtualDisplay;
 import android.hardware.display.VirtualDisplayConfig;
 import android.os.Bundle;
+import android.os.ServiceManager;
 import android.view.DisplayInfo;
+import android.view.IWindowManager;
 import android.view.Surface;
+import android.view.WindowManager;
 
 import java.util.List;
 import java.util.Locale;
@@ -35,9 +39,17 @@ public final class NewDisplayCapture implements Capture {
     // resize request.
     private static final int RESIZE_SETTLE_MS = 1500;
     private static final int HOME_POLLS_TO_CONFIRM = 2;
+    // Without a launcher the verdict is visibility, which lags a task's first draw by about as
+    // long as the launcher's: a task the app opens must not read as the app gone.
+    private static final int GONE_POLLS_TO_CONFIRM = 30;
 
     private final DisplayManager dm;
     private final boolean closeOnAppExit;
+    // taskbar (true unless taskbar=false): the display shows Android's status and navigation bars,
+    // and has a launcher.
+    // Fixed for the display's life: Android switches a display's system decorations only for a
+    // connected screen changing between mirroring and extending, clearing its tasks as it does.
+    private final boolean taskbar;
     private final String startApp;
     private final Runnable onAppExit;
 
@@ -56,11 +68,12 @@ public final class NewDisplayCapture implements Capture {
     /**
      * @param size "WxH/dpi", "WxH", or empty/"auto" to follow the main display
      */
-    public NewDisplayCapture(String size, String startApp, boolean closeOnAppExit,
+    public NewDisplayCapture(String size, String startApp, boolean closeOnAppExit, boolean taskbar,
                              Runnable onAppExit) {
         this.dm = new DisplayManager(Main.context());
         this.startApp = startApp;
         this.closeOnAppExit = closeOnAppExit;
+        this.taskbar = taskbar;
         this.onAppExit = onAppExit;
 
         int w = 0, h = 0, d = 0;
@@ -126,20 +139,20 @@ public final class NewDisplayCapture implements Capture {
         if (display == null) {
             // OWN_CONTENT_ONLY so this is a real second display rather than another view of the
             // first; SUPPORTS_TOUCH and OWN_FOCUS so injected input lands on it; TRUSTED and
-            // ALWAYS_UNLOCKED so apps actually launch there; SHOULD_SHOW_SYSTEM_DECORATIONS so it
-            // gets a launcher and IME instead of a bare surface.
+            // ALWAYS_UNLOCKED so apps actually launch there; SHOULD_SHOW_SYSTEM_DECORATIONS, when
+            // the client wants the system's bars, for them and a launcher.
             int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL
-                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_TRUSTED
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_FOCUS;
+            if (taskbar) flags |= DisplayManager.VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS;
             VirtualDisplayConfig config =
                     new VirtualDisplayConfig.Builder("remora-display", width, height, dpi)
                             .setFlags(flags)
@@ -148,7 +161,22 @@ public final class NewDisplayCapture implements Capture {
             display = dm.createVirtualDisplay(config);
             if (display == null) throw new IllegalStateException("could not create a new display");
             Ln.i("new display " + width + "x" + height + "/" + dpi + " (id="
-                 + display.getDisplay().getDisplayId() + ")");
+                 + display.getDisplay().getDisplayId() + (taskbar ? ", with" : ", without")
+                 + " the system's bars)");
+            if (!taskbar) {
+                // Without system decorations Android shows the keyboard on the main display; the
+                // app's keyboard belongs on its own, as it is with them.
+                try {
+                    // The service itself: WindowManagerGlobal wants an application's shared
+                    // memory, which app_process has none of.
+                    IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE))
+                            .setDisplayImePolicy(
+                            display.getDisplay().getDisplayId(),
+                            WindowManager.DISPLAY_IME_POLICY_LOCAL);
+                } catch (Exception e) {
+                    Ln.w("the keyboard stays on the main display: " + e);
+                }
+            }
             if (startApp != null && !startApp.isEmpty() && !appStarted) {
                 appStarted = true;
                 new Thread(this::launchApp, "start-app").start();
@@ -316,6 +344,11 @@ public final class NewDisplayCapture implements Capture {
      * draw-gated signal — TaskStackListener, RunningTaskInfo.isVisible(), SurfaceFlinger window
      * visibility — lags by that whole 2s. The window-manager z-order flips within ~100ms, as soon
      * as the transition is collected. So: the app left iff the topmost root task is HOME.
+     *
+     * A display without the system's bars has no launcher to come up: there the app left when no
+     * root task is left, or the topmost is no longer visible (Back on a root activity sends its
+     * task behind rather than finishing it). Visibility is the draw-gated signal, so that verdict
+     * lags; it is the only one there is.
      */
     private void startWatchdog(String pkg) {
         watchdog = new Thread(() -> {
@@ -334,13 +367,20 @@ public final class NewDisplayCapture implements Capture {
                 try {
                     List<ActivityTaskManager.RootTaskInfo> roots =
                             ActivityTaskManager.getService().getAllRootTaskInfosOnDisplay(did);
-                    if (roots == null || roots.isEmpty()) continue;  // display in flux; no verdict
+                    final boolean empty = roots == null || roots.isEmpty();
+                    if (empty && taskbar) continue;  // display in flux; no verdict
                     // Top-to-bottom, so the first entry is the topmost root task.
-                    if (roots.get(0).getActivityType() != ACTIVITY_TYPE_HOME) {
+                    final boolean left = taskbar
+                            ? roots.get(0).getActivityType() == ACTIVITY_TYPE_HOME
+                            : empty || !roots.get(0).isVisible;
+                    if (!left) {
                         appSeen = true;
                         homePolls = 0;
-                    } else if (appSeen && ++homePolls >= HOME_POLLS_TO_CONFIRM) {
-                        Ln.i(pkg + " left display " + did + " (launcher on top) — closing session");
+                    } else if (appSeen && ++homePolls
+                            >= (taskbar ? HOME_POLLS_TO_CONFIRM : GONE_POLLS_TO_CONFIRM)) {
+                        Ln.i(pkg + " left display " + did
+                             + (taskbar ? " (launcher on top)" : " (nothing showing)")
+                             + " — closing session");
                         onAppExit.run();
                         return;
                     }

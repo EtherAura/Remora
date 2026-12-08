@@ -184,17 +184,20 @@ std::optional<Identity> makeIdentity(const QString &commonName, int days, QStrin
     // X.520 bounds a common name at 64 characters, and libcrypto refuses a longer one: a long host
     // name is cut rather than costing the link its identity.
     const QByteArray cn = commonName.left(64).toUtf8();
-    X509_NAME *name = cert ? X509_get_subject_name(cert.get()) : nullptr;
+    // The name made on its own and set as both subject and issuer, which copy it: OpenSSL 4 hands
+    // out a certificate's own name as const.
+    std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(), &X509_NAME_free);
     const bool made =
-        name && X509_set_version(cert.get(), X509_VERSION_3) == 1 &&
+        cert && name && X509_set_version(cert.get(), X509_VERSION_3) == 1 &&
         ASN1_INTEGER_set_uint64(X509_get_serialNumber(cert.get()), serial) == 1 &&
         X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0) &&
         X509_gmtime_adj(X509_getm_notAfter(cert.get()), long(days) * 86400L) &&
         X509_set_pubkey(cert.get(), key.get()) == 1 &&
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+        X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_UTF8,
                                    reinterpret_cast<const unsigned char *>(cn.constData()), -1,
                                    -1, 0) == 1 &&
-        X509_set_issuer_name(cert.get(), name) == 1 &&
+        X509_set_subject_name(cert.get(), name.get()) == 1 &&
+        X509_set_issuer_name(cert.get(), name.get()) == 1 &&
         X509_sign(cert.get(), key.get(), EVP_sha256()) > 0;
     if (!made) {
         *error = cryptoError("certificate");

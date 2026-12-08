@@ -91,6 +91,17 @@ quint32 windowProcess(Hwnd w) {
     return pid;
 }
 
+quint32 windowAppProcess(Hwnd w) {
+    if (className(h(w)) != QLatin1String("ApplicationFrameWindow")) return windowProcess(w);
+    const quint32 host = windowProcess(w);
+    for (HWND c = nullptr; (c = FindWindowExW(h(w), c, L"Windows.UI.Core.CoreWindow", nullptr));) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(c, &pid);
+        if (pid && pid != host) return pid;
+    }
+    return 0;
+}
+
 bool windowAlive(Hwnd w) { return IsWindow(h(w)) && IsWindowVisible(h(w)) && !cloaked(h(w)); }
 
 QString windowTitle(Hwnd w) {
@@ -111,6 +122,53 @@ void placeOn(Hwnd w, QRect monitor) {
                  SWP_SHOWWINDOW | SWP_NOACTIVATE);
     ShowWindow(hw, SW_MAXIMIZE);
 }
+
+void placeOver(Hwnd w, QRect monitor) {
+    HWND hw = h(w);
+    if (IsZoomed(hw) || IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
+    // The invisible borders: the window's rectangle less the frame DWM draws.
+    RECT r{}, f{};
+    GetWindowRect(hw, &r);
+    if (FAILED(DwmGetWindowAttribute(hw, DWMWA_EXTENDED_FRAME_BOUNDS, &f, sizeof f))) f = r;
+    const int left = f.left - r.left, top = f.top - r.top;
+    const int right = r.right - f.right, bottom = r.bottom - f.bottom;
+    SetWindowPos(hw, HWND_TOP, monitor.x() - left, monitor.y() - top,
+                 monitor.width() + left + right, monitor.height() + top + bottom,
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+}
+
+void parkOnDesk(Hwnd w) {
+    HWND hw = h(w);
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+    const RECT work = mi.rcWork;
+    WINDOWPLACEMENT p{sizeof p};
+    GetWindowPlacement(hw, &p);
+    // Two thirds of the main monitor's work area, centred: where it shows when restored there.
+    const LONG width = (work.right - work.left) * 2 / 3, height = (work.bottom - work.top) * 2 / 3;
+    // A placement's rectangle is in workspace coordinates, the work area's origin at 0,0.
+    const LONG x = (work.right - work.left - width) / 2, y = (work.bottom - work.top - height) / 2;
+    p.rcNormalPosition = RECT{x, y, x + width, y + height};
+    p.flags = 0;
+    p.showCmd = SW_SHOWMINNOACTIVE;
+    SetWindowPlacement(hw, &p);
+}
+
+bool windowMinimized(Hwnd w) { return IsIconic(h(w)); }
+
+bool windowMaximized(Hwnd w) { return IsZoomed(h(w)); }
+
+Hwnd monitorTaskbar(QRect monitor) {
+    const RECT r{monitor.left(), monitor.top(), monitor.right() + 1, monitor.bottom() + 1};
+    const HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    for (HWND bar = nullptr; mon && (bar = FindWindowExW(nullptr, bar, L"Shell_SecondaryTrayWnd", nullptr));)
+        if (MonitorFromWindow(bar, MONITOR_DEFAULTTONULL) == mon) return reinterpret_cast<Hwnd>(bar);
+    return 0;
+}
+
+bool windowShown(Hwnd w) { return IsWindowVisible(h(w)); }
+
+void showWindow(Hwnd w, bool shown) { ShowWindow(h(w), shown ? SW_SHOWNA : SW_HIDE); }
 
 Hwnd foregroundWindow() { return reinterpret_cast<Hwnd>(GetForegroundWindow()); }
 

@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
         av_log_set_callback(logFfmpeg);
         for (const QString &name : encoderCandidates(QStringLiteral("h265"))) {
             const QString why = checkEncoder(name, size);
-            out << name << ": " << (why.isEmpty() ? QStringLiteral("works") : why) << "\n";
+            out << name << ": " << why << "\n";
             out.flush();
         }
         return 0;

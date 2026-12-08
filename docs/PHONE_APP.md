@@ -145,6 +145,19 @@ exactly as it was — where it was, and maximized or minimized again if it had b
 before the launch, since a launch that activates a window unminimizes it — and one opened for the
 phone is minimized, not closed.
 
+The phone's *Taskbar* setting, per source and off by default, puts the system's taskbar on the
+session's screen (`taskbar=true` when the session opens, or a TASKBAR message). Off, the phone
+shows the app and nothing else, and has its own ways home and back. On, here, the agent makes a
+Plasma panel on the output through plasmashell's scripting interface, with the default panel's
+widgets (`PlasmaPanel`), moves it to the new output after a reflow, and removes it when the setting
+goes off or the session ends; KWin keeps the maximized window above it. Plasma numbers screens by
+its own rounding of a fractionally scaled output's size, a pixel under KWin's, so the agent finds
+the panel's screen by position. Each panel it makes is marked in its configuration, and the agent
+removes marked panels when it starts, so a panel left by an agent that crashed does not appear on
+the next output to take that screen. On Windows the taskbar on the session's monitor is hidden
+(§3b). On Android it is the status and navigation bars, which a display has or lacks from when it
+is made, so there a change waits for the app to open again.
+
 ### Frames
 
 Frames arrive from PipeWire as DMA-BUFs and feed the encoder `remora-frame-encoder` (DMA-BUF →
@@ -232,9 +245,30 @@ captured from it, its input injected into it, its sound from its own process.
   scale is Windows' step nearest the phone's density, which Windows caps by the monitor's size.
 - **The app** starts from the shell's Apps folder (a Store app by its application user model id,
   which names its process), and its new windows move onto the monitor, maximized. Later windows
-  follow when their process is one already placed, so a window opened at the desk stays there.
-- **Frames** come from DXGI desktop duplication of that monitor, and FFmpeg encodes them: NVENC,
-  Quick Sync or AMF when the GPU has one, else Media Foundation, which every Windows has.
+  follow when their process is one already placed, so a window opened at the desk stays there. A
+  Store app's frame window belongs to ApplicationFrameHost, which draws every Store app's frame, so
+  a window's process is that of the app inside it: by the frame's own, any Store app opened at the
+  desk would follow onto the phone. When the session ends its windows are minimized onto the
+  desk's main monitor (left on the monitor, Windows would move them back onto the phone's screen
+  whenever a monitor came there again), and the next session of the same app takes back one still
+  minimized rather than starting another: Calculator, for one, opens a window and a process for
+  every start.
+- **The taskbar.** Explorer puts a taskbar on every monitor. With the phone's *Taskbar* off, the
+  default, the agent hides that monitor's taskbar window and sizes the app's window over the whole
+  monitor, restored, its invisible resize borders outside: a maximized window stops at the work
+  area, and Explorer keeps the hidden taskbar's room out of it, setting it back at once if anything
+  else changes it. Explorer shows the taskbar again when the desk changes, and an app the phone
+  maximizes shrinks to the work area, so the agent checks both every 0.4 s. Nothing lasting is
+  changed: the taskbar goes with the monitor.
+- **Frames** come from DXGI desktop duplication of that monitor, and FFmpeg encodes them with the
+  first encoder that takes a frame: NVENC, Quick Sync or AMF when the GPU has one, else Media
+  Foundation, which every Windows has. One that opens and then refuses frames, as Media
+  Foundation's H.265 does in a virtual machine, is passed over, and an H.265 session goes on to
+  H.264, which every client decodes; START waits for that encoder, since it names the codec. Media
+  Foundation's software H.264 keeps eight frames in flight whatever its low-latency setting (FFmpeg
+  sets it as a VT_UI4, Windows documents a VT_BOOL), so on a still screen the agent feeds it the last
+  frame again at once until a frame after the last change is out, which the phone's decoder needs
+  too before it shows that change.
 - **Input** goes through the same translator (`core/HostInput`) into touch injection, SendInput for
   the pointer and wheel, scancodes for keys and Unicode for text. One desk, as on Linux.
 - **Sound** is WASAPI process loopback of the app's process tree, encoded as Opus. It cannot be

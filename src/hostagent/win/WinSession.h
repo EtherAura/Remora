@@ -35,6 +35,7 @@ struct WinSessionParams {
     int maxFps = 60;
     QString startApp;  // an Apps-folder id; empty shows the bare monitor
     bool closeOnAppExit = false;
+    bool taskbar = false;  // taskbar=true: the monitor keeps Explorer's taskbar
 
     // nullopt with *error for options this agent cannot serve.
     static std::optional<WinSessionParams> fromOptions(const QHash<QString, QString> &options,
@@ -49,6 +50,12 @@ public:
     ~WinSession() override;
 
     quint32 id() const { return id_; }
+    QString app() const { return params_.startApp; }
+    // Before start(): the app's windows an earlier session parked on the desk. Any still minimized
+    // there is taken back instead of starting the app again.
+    void adopt(const QList<Hwnd> &parked) { adopted_ = parked; }
+    // After the session: the windows it parked on the desk, minimized.
+    QList<Hwnd> parked() const { return parked_; }
     // Attaches the monitor and launches the app; false with *error, the session never live.
     bool start(QString *error);
     void takeControl(QLocalSocket *control, const QByteArray &pending);
@@ -67,6 +74,13 @@ private:
     void onControlData();
     void onRecords(const QByteArray &bytes);
     void followWindows();
+    // The app's window over the monitor: maximized above the taskbar, or over the whole screen
+    // where the taskbar is hidden.
+    void place(Hwnd w);
+    void setTaskbar(bool shown);
+    // Explorer shows a hidden taskbar again when the desk changes, and a window maximized where it
+    // is hidden stops short of its room: both put right again.
+    void keepTaskbar();
     void resize(QSize pixels, int dpi);
     void inject(const QList<hostinput::InputOp> &ops);
     void teardown();  // everything end() undoes, without telling anyone
@@ -87,8 +101,9 @@ private:
     WinAudio *audio_ = nullptr;
     QPointer<QLocalSocket> audioSock_;
     quint32 launchedPid_ = 0;  // the process the launch reported: a Store app's own, not its frame's
-    QTimer *windowTimer_ = nullptr;
+    QTimer *windowTimer_ = nullptr, *taskbarTimer_ = nullptr;
     QSet<Hwnd> before_, ours_;
+    QList<Hwnd> adopted_, parked_;
     QSet<quint32> pids_;
     qint64 launchedAt_ = 0;
     bool skipping_ = false, ended_ = false, awaitingStart_ = true;

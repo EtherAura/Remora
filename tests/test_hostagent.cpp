@@ -582,6 +582,16 @@ private slots:
         m = p.next();
         QVERIFY(m->extendDesk);
         QVERIFY(!p.error());
+        // The system's taskbar on the session's screen, shown or hidden.
+        QCOMPARE(mirror::taskbarMessage(true), QByteArray::fromHex("000000020b01"));
+        p.feed(mirror::taskbarMessage(true));
+        p.feed(mirror::taskbarMessage(false));
+        m = p.next();
+        QCOMPARE(m->type, mirror::ControlRecord::Taskbar);
+        QVERIFY(m->taskbarShown);
+        m = p.next();
+        QVERIFY(!m->taskbarShown);
+        QVERIFY(!p.error());
         mirror::DeviceMessageParser d;
         d.feed(mirror::deviceNoticeRecord(QStringLiteral("Tap the app first.")));
         const auto n = d.next();

@@ -370,6 +370,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/hostagent/HostSession.cpp
             src/hostagent/KWinWayland.cpp
             src/hostagent/PipeWireCapture.cpp
+            src/hostagent/PlasmaPanel.cpp
             src/hostagent/SessionAudio.cpp
             src/hostagent/WindowPlacer.cpp
             ${REMORA_HOSTAGENT_PROTO_SOURCES})

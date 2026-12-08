@@ -13,6 +13,7 @@
 #include "AppCatalog.h"
 #include "Gpu.h"
 #include "HostSession.h"
+#include "PlasmaPanel.h"
 
 #include <algorithm>
 
@@ -77,6 +78,8 @@ bool HostAgent::start(const QString &socketPath, const QString &encoder, QString
         return false;
     }
     if (!placer_.exportOnBus(error)) return false;
+    // Panels an agent that did not end cleanly left on the outputs it had.
+    PlasmaPanel::removeLeftovers();
 
     runtimeDir_ = QFileInfo(socketPath).absolutePath();
     QDir().mkpath(runtimeDir_);

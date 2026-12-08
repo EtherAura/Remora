@@ -38,6 +38,7 @@ private:
     QHash<QLocalSocket *, QByteArray> handshakes_;  // connections still in hello/request
     QHash<QLocalSocket *, bool> helloDone_;
     QHash<quint32, WinSession *> sessions_;
+    QHash<QString, QList<quintptr>> parked_;  // an app's windows its last session left minimized
     WinClipboard *clipboard_ = nullptr;
     quint32 nextSession_ = 1;
     void *instance_ = nullptr;  // the mutex that makes this the desktop's one agent, once started

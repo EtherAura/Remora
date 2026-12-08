@@ -239,6 +239,10 @@ QByteArray deskMessage(bool extend) {
     return control(ControlRecord::Desk, QByteArray(1, char(extend ? 1 : 0)));
 }
 
+QByteArray taskbarMessage(bool shown) {
+    return control(ControlRecord::Taskbar, QByteArray(1, char(shown ? 1 : 0)));
+}
+
 // Tunnels ----------------------------------------------------------------------------------------
 
 QStringList adbForwardListArgv(const QString &adb) {
@@ -543,6 +547,7 @@ std::optional<ControlMessage> ControlMessageParser::next() {
         {quint8(ControlRecord::Back), 1},     {quint8(ControlRecord::Panel), 1},
         {quint8(ControlRecord::Clipboard), 9}, {quint8(ControlRecord::Resize), 4},
         {quint8(ControlRecord::Window), 3},   {quint8(ControlRecord::Desk), 1},
+        {quint8(ControlRecord::Taskbar), 1},
     };
     while (!error_) {
         const std::optional<Record> r = records_.next();
@@ -604,6 +609,9 @@ std::optional<ControlMessage> ControlMessageParser::next() {
             break;
         case ControlRecord::Desk:
             m.extendDesk = b[0] != 0;
+            break;
+        case ControlRecord::Taskbar:
+            m.taskbarShown = b[0] != 0;
             break;
         }
         return m;

@@ -61,7 +61,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
     private SessionView view;
     private SessionControls controls;
-    private TextView inputItem, sizeItem, scaleValue, windowValue, fitItem, deskItem, bypassItem;
+    private TextView inputItem, sizeItem, scaleValue, windowValue, fitItem, deskItem, bypassItem,
+            taskbarItem;
     private volatile SSLSocket control, video, audio;
     private volatile boolean ending;
     private boolean started;
@@ -155,6 +156,18 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private String bypassKey() {
         return "bypassDesktop:" + getIntent().getStringExtra(HOST);
+    }
+
+    // Whether the remote screen shows the system's taskbar — Windows' taskbar, a Plasma panel,
+    // Android's status and navigation bars — per source. Hidden by default: the phone shows the
+    // app, and has its own ways home and back.
+    private String taskbarKey() {
+        Intent i = getIntent();
+        return "taskbar:" + i.getStringExtra(HOST) + ":" + i.getStringExtra(SOURCE);
+    }
+
+    private boolean taskbarShown() {
+        return prefs().getBoolean(taskbarKey(), false);
     }
 
     private boolean bypassDesktop() {
@@ -265,6 +278,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             deskItem = controls.addItem(deskLabel(), this::toggleDesk);
             bypassItem = controls.addItem(bypassLabel(), this::toggleBypass);
         }
+        taskbarItem = controls.addItem(taskbarLabel(), this::toggleTaskbar);
         controls.addDivider();
         TextView endItem = controls.addItem("End session", () -> end(null));
         endItem.setTextColor(0xFFFF8A80);
@@ -392,6 +406,17 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private String deskLabel() {
         return extendDesk() ? "Desk: Extended" : "Desk: Separate";
+    }
+
+    private String taskbarLabel() {
+        return taskbarShown() ? "Taskbar: Shown" : "Taskbar: Hidden";
+    }
+
+    private void toggleTaskbar() {
+        boolean next = !taskbarShown();
+        prefs().edit().putBoolean(taskbarKey(), next).apply();
+        taskbarItem.setText(taskbarLabel());
+        send(Proto.taskbar(next));
     }
 
     private void toggleDesk() {
@@ -562,6 +587,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     opts.put("desktop", String.valueOf(!bypass));
                     opts.put("extend_desk", String.valueOf(extendDesk()));
                 }
+                opts.put("taskbar", String.valueOf(taskbarShown()));
                 opts.put("video_codec", Streams.hasHevcDecoder() ? "h265" : "h264");
                 out.write(Proto.sessionRequest(Proto.KIND_NEW_DISPLAY, opts));
                 out.flush();

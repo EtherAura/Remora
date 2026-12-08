@@ -135,6 +135,7 @@ private:
 enum class ControlRecord : quint8 {
     Key = 0x01, Text = 0x02, Pointer = 0x03, Scroll = 0x04,
     Back = 0x05, Panel = 0x06, Clipboard = 0x07, Resize = 0x08, Window = 0x09, Desk = 0x0A,
+    Taskbar = 0x0B,
 };
 
 enum class PointerTool : quint8 { Finger = 0, Mouse = 1 };
@@ -165,6 +166,9 @@ QByteArray resizeMessage(quint16 width, quint16 height, quint16 dpi = 0);
 QByteArray windowMessage(quint8 width, quint8 height, bool desktop = false);
 // Whether the session's display extends the desk (true) or stands apart from it.
 QByteArray deskMessage(bool extend);
+// Whether the session's display shows the system's taskbar: Windows' taskbar, a Plasma panel,
+// Android's status and navigation bars.
+QByteArray taskbarMessage(bool shown);
 
 // Session launch ---------------------------------------------------------------------------------
 
@@ -363,6 +367,7 @@ struct ControlMessage {
     quint8 windowWidth = 100, windowHeight = 100;  // Window: percentages of the display's
     bool windowDesktop = false;        // Window: a desk window like any other
     bool extendDesk = true;            // Desk
+    bool taskbarShown = false;         // Taskbar
 };
 
 // Incremental parser for the control connection's client→agent direction. Unknown types are
