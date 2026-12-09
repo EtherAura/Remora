@@ -7,6 +7,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.4] - 2026-12-09
+
 ### Added
 
 - The phone app opens this Windows PC's own apps, as it does a Linux PC's: everything in the Start
@@ -24,6 +26,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- With the `magisk_root` add-on, apps and `adb shell` can use `su` again. Root worked only for
+  Remora's own checks, which run as root: everyone else got "Cannot connect to daemon: Permission
+  denied", so no app could ask for root. Connect rebuilds the add-on layer with the fix. Its root
+  check now also asks as an ordinary user, so this can no longer pass unnoticed.
 - A phone at its full size no longer gets an Android app cut off on its right side, on Windows
   and wherever the software H.264 encoder serves it: that encoder takes no side past 2048 pixels,
   and the picture was the display cropped to it. The link now asks for a display that fits, with
@@ -1015,7 +1021,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.3...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.4...HEAD
+[2026.12.4]: https://github.com/EtherAura/Remora/compare/v2026.12.3...v2026.12.4
 [2026.12.3]: https://github.com/EtherAura/Remora/compare/v2026.12.2...v2026.12.3
 [2026.12.2]: https://github.com/EtherAura/Remora/compare/v2026.12.1...v2026.12.2
 [2026.12.1]: https://github.com/EtherAura/Remora/compare/v2026.12.0...v2026.12.1

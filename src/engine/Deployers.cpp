@@ -616,11 +616,16 @@ static StepResult playSpoof(Spawner &sp, const RunContext &ctx, LogSink &sink) {
     // that no DenyList can hide, because it is a directory and not a mount), but images built
     // before that change still put the CLI at /sbin, and this binary has to drive both.
     // /debug_ramdisk goes first so a current image resolves without touching a stale /sbin.
+    // The last question is asked as uid 2000 (adb shell), because this probe runs as root and root
+    // reaches the daemon whatever the directory modes say: with MAGISKTMP's .magisk left 0700, su
+    // answered root here while every app and adb shell was refused.
     const QString rootProbe = QStringLiteral(
         "export PATH=/debug_ramdisk:/sbin:$PATH; "
         "command -v magisk >/dev/null 2>&1 || { echo NO_MAGISKTMP; exit 1; }; "
         "pgrep -x magiskd >/dev/null 2>&1 || { echo NO_DAEMON; exit 1; }; "
-        "su -c true >/dev/null 2>&1 || { echo NO_SU; exit 1; }; echo OK");
+        "su -c true >/dev/null 2>&1 || { echo NO_SU; exit 1; }; "
+        "m=$(command -v magisk); \"$m\" su 2000 -c \"$m -V\" >/dev/null 2>&1 "
+        "|| { echo NO_CLIENT; exit 1; }; echo OK");
     QString rootGap;
     for (int i = 0; i < 3; ++i) {
         const ProcResult r = containerExec(sp, ctx, rootProbe, log);
@@ -637,6 +642,10 @@ static StepResult playSpoof(Spawner &sp, const RunContext &ctx, LogSink &sink) {
                 ? QStringLiteral("MAGISKTMP exists but magiskd is not running")
             : rootGap == QLatin1String("NO_SU")
                 ? QStringLiteral("magiskd is up but `su` does not grant root")
+            : rootGap == QLatin1String("NO_CLIENT")
+                ? QStringLiteral("su works for root, but no other user can reach magiskd's socket, "
+                                 "so apps and adb shell are refused (MAGISKTMP/.magisk and "
+                                 ".magisk/device must be 0711, as magisk-setup.sh makes them)")
                 : QStringLiteral("the in-container probe did not answer");
         return StepResult::fail(QStringLiteral(
             "root did not come up: %1. A green ReZygisk injection does NOT imply root — the "

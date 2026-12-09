@@ -65,6 +65,11 @@ done
 # The .magisk skeleton the daemon expects to find rather than create.
 mkdir -p "$MAGISKTMP/.magisk/modules" "$MAGISKTMP/.magisk/device" \
          "$MAGISKTMP/.magisk/preinit" "$MAGISKTMP/.magisk/rootdir" 2>/dev/null
+# 0711, as upstream's setup_tmp makes them: the daemon's socket is .magisk/device/socket, and every
+# su client that is not root (an app, adb shell) has to traverse both directories to reach it.
+# init runs this under umask 077, so mkdir alone leaves them 0700 and every such client gets
+# "Cannot connect to daemon: Permission denied", while a root caller still gets in.
+chmod 0711 "$MAGISKTMP/.magisk" "$MAGISKTMP/.magisk/device" || exit 1
 # Upstream creates busybox/busybox and installs its applet symlinks beside it.
 # Migrate the old single-file layout if setup is run on an older environment.
 [ ! -f "$MAGISKTMP/.magisk/busybox" ] || rm -f "$MAGISKTMP/.magisk/busybox"

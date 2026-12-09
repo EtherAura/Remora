@@ -165,7 +165,7 @@ public:
     QStringList firstBootStates{"idle"};
     // play-spoof's root-stack gate (bd remora-82c.13). Empty = healthy (the probe answers OK); a
     // test staging the upstream-Magisk failure sets the gap token the probe would print
-    // (NO_SBIN / NO_DAEMON / NO_SU).
+    // (NO_SBIN / NO_DAEMON / NO_SU / NO_CLIENT).
     QString rootProbeGap;
     bool bootManagedZygisk = false;
     bool nativeZygiskReady = true;
@@ -2263,6 +2263,26 @@ private slots:
         // nothing else in the chain names the cause.
         QVERIFY(details.contains(QStringLiteral("PROVENANCE")));
         // And the module work must not have run against a rootless device.
+        QVERIFY(!hasCall(sp, "post-fs-data.d/50-rezygisk-pif.sh"));
+    }
+
+    // The probe runs as root, and root reaches magiskd through a 0700 MAGISKTMP that refuses every
+    // app and adb shell — which is how a device with no working su for anyone but root passed this
+    // gate. The gate asks once more as uid 2000 and names the directory modes when that fails.
+    void bareDeployFailsWhenOnlyRootReachesMagiskd() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        FakeSpawner sp;
+        sp.rootProbeGap = QStringLiteral("NO_CLIENT");
+        RemoraConfig cfg;
+        cfg.advanced.playSpoof = true;
+        auto ctx = makeContext(cfg, Backend::Bare);
+        RecordingSink sink;
+        QVERIFY(!runChain(makeDeployer(Backend::Bare, sp, 24, 0)->steps(ctx), sink));
+        QCOMPARE(sink.of("play-spoof"), StepState::Failed);
+        const QString details = sink.details.join(QLatin1Char('\n'));
+        QVERIFY(details.contains(QStringLiteral("no other user can reach magiskd's socket")));
+        QVERIFY(details.contains(QStringLiteral("0711")));
+        QVERIFY(hasCall(sp, "su 2000 -c"));
         QVERIFY(!hasCall(sp, "post-fs-data.d/50-rezygisk-pif.sh"));
     }
 
