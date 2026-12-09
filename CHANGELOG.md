@@ -7,6 +7,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Fixed
+
+- The phone app declares Android 17's local network permission, so it keeps reaching the computer
+  once it targets Android 17, where an app without it has its local network traffic dropped.
+
 ## [2026.12.4] - 2026-12-09
 
 ### Added

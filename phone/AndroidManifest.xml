@@ -5,6 +5,9 @@
     package="io.github.etheraura.remora.phone">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The computer's link service is on the local network, and from Android 17 an app that
+         lacks this permission has its local network traffic dropped without an error. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- SessionService: a session, and its sound, carry on while the app is not on screen. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
