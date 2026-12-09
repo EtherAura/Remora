@@ -191,14 +191,14 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # The phone app, built from the SDK this runner carries and signed with the release key, the one
-  # place that key is used. Its certificate is checked against phone/release-cert.sha256, so a
-  # wrong or rotated secret fails the release instead of shipping an APK no installed copy accepts
-  # as an update. The key reaches only this job, and only on a tag.
+  # The phone app, built from the SDK this runner carries, WITHOUT the release key: phone/build.sh
+  # and everything it compiles run here, where no secret is. The phone-sign job below signs it.
   phone:
     name: Phone app APK
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      apk: ${{ steps.version.outputs.apk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,26 +225,74 @@ jobs:
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "platforms;android-36" "build-tools;36.0.0" > /dev/null
 
-      - name: Build and sign
+      - name: Build, unsigned
+        env:
+          REMORA_PHONE_UNSIGNED: '1'
+        run: |
+          set -euo pipefail
+          PATH="$JAVA_HOME_17_X64/bin:$PATH" phone/build.sh "$ANDROID_HOME"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phone-apk-unsigned
+          path: phone/out/remora-phone-unsigned.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  # The release key signs the phone app here, the one place that key is used: a job that runs
+  # nothing of the repository, only the runner's Java and the Android SDK's own zipalign and
+  # apksigner, on the APK the phone job built. The key is a secret of the `release` environment,
+  # which only v* tags may use, so no branch's or pull request's workflow can read it. The
+  # certificate is checked against phone/release-cert.sha256, so a wrong or rotated secret fails the
+  # release instead of shipping an APK no installed copy accepts as an update.
+  phone-sign:
+    name: Phone app APK (signed)
+    needs: phone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      # Only the release certificate's digest: read below, never run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: phone/release-cert.sha256
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phone-apk-unsigned
+          path: unsigned
+
+      - name: Android SDK build tools
+        run: |
+          set -euo pipefail
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;36.0.0" > /dev/null
+
+      - name: Sign
         env:
           KEYSTORE_BASE64: ${{ secrets.REMORA_PHONE_KEYSTORE }}
           REMORA_PHONE_KEYSTORE_PASSWORD: ${{ secrets.REMORA_PHONE_KEYSTORE_PASSWORD }}
-          APK: ${{ steps.version.outputs.apk }}
+          APK: ${{ needs.phone.outputs.apk }}
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$REMORA_PHONE_KEYSTORE_PASSWORD" ]; then
-            echo "::error::the REMORA_PHONE_KEYSTORE and REMORA_PHONE_KEYSTORE_PASSWORD secrets are not set"
+            echo "::error::the REMORA_PHONE_KEYSTORE and REMORA_PHONE_KEYSTORE_PASSWORD secrets are not set in the release environment"
             exit 1
           fi
-          export REMORA_PHONE_KEYSTORE="$RUNNER_TEMP/phone-release.p12"
-          base64 -d <<<"$KEYSTORE_BASE64" > "$REMORA_PHONE_KEYSTORE"
-          trap 'rm -f "$REMORA_PHONE_KEYSTORE"' EXIT
-          PATH="$JAVA_HOME_17_X64/bin:$PATH" phone/build.sh "$ANDROID_HOME"
-          mv phone/out/remora-phone.apk "$APK"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          # apksigner keeps the alignment phone/build.sh gave it; check it is there before signing.
+          "$tools/zipalign" -c -p 4 unsigned/remora-phone-unsigned.apk
+          keystore="$RUNNER_TEMP/phone-release.p12"
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077 && base64 -d <<<"$KEYSTORE_BASE64" > "$keystore")
+          # The password stays in the environment: apksigner reads it from there, never from argv.
+          "$JAVA_HOME_17_X64/bin/java" -jar "$tools/lib/apksigner.jar" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-pass env:REMORA_PHONE_KEYSTORE_PASSWORD --out "$APK" unsigned/remora-phone-unsigned.apk
 
       - name: Check the signing certificate
         env:
-          APK: ${{ steps.version.outputs.apk }}
+          APK: ${{ needs.phone.outputs.apk }}
         run: |
           set -euo pipefail
           certs=$("$JAVA_HOME_17_X64/bin/java" -jar "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" \
@@ -262,14 +310,14 @@ jobs:
         with:
           name: phone-apk
           path: |
-            ${{ steps.version.outputs.apk }}
-            ${{ steps.version.outputs.apk }}.sha256
+            ${{ needs.phone.outputs.apk }}
+            ${{ needs.phone.outputs.apk }}.sha256
           retention-days: 1
           if-no-files-found: error
 
   release:
     name: Publish Linux, Windows, FreeBSD and phone release assets
-    needs: [windows, windows-smoke, freebsd, phone]
+    needs: [windows, windows-smoke, freebsd, phone-sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # contents: write creates the release and uploads its assets. id-token: write mints the

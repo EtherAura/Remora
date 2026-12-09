@@ -7,8 +7,11 @@
 # Usage: phone/build.sh [<android tree or SDK>]   (default $REMORA_SOURCE_TREE, then $ANDROID_HOME)
 #        An SDK needs platforms;android-36 and build-tools;$REMORA_BUILD_TOOLS (default 36.0.0).
 # Output: phone/out/remora-phone.apk, signed with the key in $REMORA_PHONE_KEYSTORE (a PKCS12
-#         keystore whose password is in $REMORA_PHONE_KEYSTORE_PASSWORD; the release's), or else
-#         with the conventional debug key (~/.android/debug.keystore, made here when missing).
+#         keystore whose password is in $REMORA_PHONE_KEYSTORE_PASSWORD), or else with the
+#         conventional debug key (~/.android/debug.keystore, made here when missing).
+#         With REMORA_PHONE_UNSIGNED=1: phone/out/remora-phone-unsigned.apk, aligned and signed by
+#         nothing. The release builds it so, and signs it in a job of its own that runs no code of
+#         this repository, so the release key never shares a job with this script.
 set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${1:-${REMORA_SOURCE_TREE:-${ANDROID_HOME:?usage: phone/build.sh <android tree or SDK>}}}"
@@ -51,6 +54,12 @@ java -cp "$R8" com.android.tools.r8.D8 --min-api "$MIN_API" --lib "$JAR" --outpu
 cp "$OUT/base.apk" "$OUT/unsigned.apk"
 (cd "$OUT" && zip -q unsigned.apk classes.dex)
 "$BIN/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+
+if [ -n "${REMORA_PHONE_UNSIGNED:-}" ]; then
+    mv "$OUT/aligned.apk" "$OUT/remora-phone-unsigned.apk"
+    echo "built: phone/out/remora-phone-unsigned.apk ($VERSION_NAME, unsigned)"
+    exit 0
+fi
 
 if [ -n "${REMORA_PHONE_KEYSTORE:-}" ]; then
     # The password stays in the environment: apksigner reads it from there, never from argv.
