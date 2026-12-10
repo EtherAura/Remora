@@ -186,6 +186,41 @@ std::optional<LaunchSpec> decodeLaunchSpec(const QString &text);
 QStringList buildStorageAclArgv(const QString &mediaDir, uint uid,
                                 const QString &elevator = QStringLiteral("pkexec"));
 
+// A data dir under /tmp (bd remora-z84a). /tmp on the host is a tmpfs, so such a data dir is a
+// ramdisk: accepted and bound as it is, but only as the LIVE half of a pair whose durable half is
+// synced in at start and back out at stop (the profile-sync-daemon shape).
+//
+// True for "/tmp" itself and anything below it, after "//" runs, "." and ".." are folded and a
+// trailing slash dropped; false for "/tmpfoo", "/var/tmp", a relative path, an empty one, and any
+// "~" path (that is a home path the remote shell expands, never /tmp). Pure string work: whether
+// /tmp really is a tmpfs on the docker host is not something the core can know.
+bool isVolatileDataDir(const QString &dataDir);
+
+// The two directions of that sync, each one throwaway privileged busybox container — the same
+// device wipeDataDir uses to avoid sudo, since the files belong to root and Android's uids. Every
+// path rides in as a mount source or as a positional argument of the script ($1), never pasted
+// into it, and the mounts are --mount fields CSV-quoted where they need it, so a path holding ':'
+// or ',' cannot split a mount. `busybox cp -a` keeps owners, modes, timestamps and symlinks.
+//
+// Both mount the durable dir's PARENT, not the durable dir itself, because sync-out replaces the
+// durable dir by rename and a mount point cannot be renamed. The durable dir's parent and the
+// live dir must exist (a bind's source must); the durable dir itself need not.
+//
+// Sync-out never leaves the durable copy half-written: it copies the live dir to a sibling
+// <durable>.remora-new, renames that to <durable>.remora-ready only once the copy is complete and
+// synced, then swaps it in (durable -> .remora-old, .remora-ready -> durable) and drops the old
+// copy. Until the ready rename the old durable copy is untouched; after it, a complete new one
+// exists. Both directions first finish any swap an interrupted sync-out left behind.
+//
+// Sync-in fills the live dir only when the live dir is EMPTY: a live dir that still holds data
+// (the host did not reboot) is newer than the durable copy whenever a stop's sync-out was missed,
+// so it is kept. A missing or empty durable dir is a no-op that succeeds.
+//
+// Empty list when the pair cannot be expressed safely: either path empty or not absolute, the
+// durable dir "/", or one dir equal to or inside the other.
+QStringList buildDataSyncInArgv(const QString &durableDir, const QString &liveDir);
+QStringList buildDataSyncOutArgv(const QString &liveDir, const QString &durableDir);
+
 // Post-connect device tune, applied over adb once the target is reachable: independent audio,
 // sideload-friendly package verification, a WebView provider when the device reports none, and
 // the refresh-rate pins above 60 Hz. Deliberately leaves the animation duration scales alone so

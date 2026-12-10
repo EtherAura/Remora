@@ -2581,6 +2581,152 @@ private slots:
         QCOMPARE(sudo.mid(1), buildStorageAclArgv(QStringLiteral("/m"), 1000).mid(1));
     }
 
+    // bd remora-z84a — a data dir under /tmp is a ramdisk and gets the sync pair. Only /tmp
+    // itself and what is below it; the spellings a user really types fold to the same answer.
+    void volatileDataDirIsExactlyUnderTmp() {
+        for (const char *p : {"/tmp", "/tmp/", "/tmp/remora", "/tmp/remora/", "//tmp/remora",
+                              "/tmp//remora", "///tmp", "/tmp/./remora", "/home/../tmp/remora",
+                              "/tmp/a b\nc"})
+            QVERIFY2(isVolatileDataDir(QString::fromUtf8(p)), p);
+        for (const char *p : {"/tmpfoo", "/tmpfoo/remora", "/tmp.d/remora", "/var/tmp/remora",
+                              "/home/user/tmp/remora", "tmp/remora", "./tmp", "~/tmp",
+                              "~/remora-data", "~", "", "/", "/tmp/../home/remora", " /tmp"})
+            QVERIFY2(!isVolatileDataDir(QString::fromUtf8(p)), p);
+    }
+
+    void dataSyncInGolden() {
+        const QStringList a = buildDataSyncInArgv(QStringLiteral("/home/user/.remora-ram-disk"),
+                                                  QStringLiteral("/tmp/remora-ram"));
+        const QString script = QStringLiteral(
+            "set -e\n"
+            "cd /sync/parent\n"
+            "d=./$1\n"
+            "if [ -L \"$d\" ] || { [ -e \"$d\" ] && [ ! -d \"$d\" ]; }; then\n"
+            "  echo \"remora: the durable data dir $1 is not a plain directory\" >&2; exit 1\n"
+            "fi\n"
+            "if [ -d \"$d.remora-ready\" ]; then\n"
+            "  if [ -e \"$d\" ]; then rm -rf \"$d.remora-old\"; mv \"$d\" \"$d.remora-old\"; fi\n"
+            "  mv \"$d.remora-ready\" \"$d\"\n"
+            "fi\n"
+            "if [ ! -e \"$d\" ] && [ -d \"$d.remora-old\" ]; then mv \"$d.remora-old\" \"$d\"; fi\n"
+            "rm -rf \"$d.remora-old\" \"$d.remora-new\"\n"
+            "live=$(ls -A /sync/live)\n"
+            "if [ -n \"$live\" ]; then echo \"remora: the live data dir is not empty, kept\"; "
+            "exit 0; fi\n"
+            "if [ ! -d \"$d\" ]; then exit 0; fi\n"
+            "src=$(ls -A \"$d\")\n"
+            "if [ -z \"$src\" ]; then exit 0; fi\n"
+            "cp -a \"$d/.\" /sync/live/\n");
+        QCOMPARE(a, QStringList({"docker", "run", "--rm", "--privileged", "--network", "none",
+                                 "--mount", "type=bind,source=/home/user,target=/sync/parent",
+                                 "--mount", "type=bind,source=/tmp/remora-ram,target=/sync/live",
+                                 "busybox", "sh", "-c", script, "remora-sync",
+                                 ".remora-ram-disk"}));
+    }
+
+    void dataSyncOutGolden() {
+        const QStringList a = buildDataSyncOutArgv(QStringLiteral("/tmp/remora-ram"),
+                                                   QStringLiteral("/home/user/.remora-ram-disk"));
+        QCOMPARE(a.mid(0, 10),
+                 QStringList({"docker", "run", "--rm", "--privileged", "--network", "none",
+                              "--mount", "type=bind,source=/home/user,target=/sync/parent",
+                              "--mount",
+                              "type=bind,source=/tmp/remora-ram,target=/sync/live,readonly"}));
+        QCOMPARE(a.mid(10, 3), QStringList({"busybox", "sh", "-c"}));
+        QCOMPARE(a.mid(14), QStringList({"remora-sync", ".remora-ram-disk"}));
+        // same prologue (finish an interrupted swap) as sync-in, then the copy-aside-and-swap body
+        const QString prologue = buildDataSyncInArgv(QStringLiteral("/home/user/.remora-ram-disk"),
+                                                     QStringLiteral("/tmp/remora-ram"))
+                                     .at(13)
+                                     .section(QStringLiteral("live=$("), 0, 0);
+        QCOMPARE(a.at(13), prologue + QStringLiteral(
+                                          "cp -a /sync/live \"$d.remora-new\"\n"
+                                          "sync\n"
+                                          "mv \"$d.remora-new\" \"$d.remora-ready\"\n"
+                                          "sync\n"
+                                          "if [ -e \"$d\" ]; then mv \"$d\" \"$d.remora-old\"; fi\n"
+                                          "mv \"$d.remora-ready\" \"$d\"\n"
+                                          "rm -rf \"$d.remora-old\"\n"
+                                          "sync\n"));
+        // the durable copy is only ever replaced by a COMPLETE one: the copy lands in .remora-new
+        // and is renamed .remora-ready only after it finished; the swap happens after that
+        const QString s = a.at(13);
+        QVERIFY(s.indexOf(QStringLiteral("cp -a /sync/live")) <
+                s.indexOf(QStringLiteral("mv \"$d.remora-new\" \"$d.remora-ready\"")));
+        QVERIFY(s.indexOf(QStringLiteral("mv \"$d.remora-new\" \"$d.remora-ready\"")) <
+                s.indexOf(QStringLiteral("mv \"$d\" \"$d.remora-old\"; fi\nmv")));
+        QVERIFY(s.startsWith(QStringLiteral("set -e\n")));
+    }
+
+    // Paths reach the container only as mount sources and as $1 — never as script text — and a
+    // path docker's mount syntax would split is quoted rather than split.
+    void dataSyncPathsNeverEnterTheScript() {
+        const QString evil = QStringLiteral("/home/user/x\"; rm -rf / #,y:z/$(reboot) data");
+        const QStringList in = buildDataSyncInArgv(evil, QStringLiteral("/tmp/r,a:m"));
+        const QStringList out = buildDataSyncOutArgv(QStringLiteral("/tmp/r,a:m"), evil);
+        for (const QStringList &a : {in, out}) {
+            QCOMPARE(a.size(), 16);
+            QCOMPARE(a.at(15), QStringLiteral("$(reboot) data"));  // $1, as one argv element
+            QVERIFY(!a.at(13).contains(QStringLiteral("reboot")));
+            QVERIFY(!a.at(13).contains(QStringLiteral("user")));
+            QCOMPARE(a.at(7), QStringLiteral(
+                                  "type=bind,\"source=/home/user/x\"\"; rm -rf / #,y:z\","
+                                  "target=/sync/parent"));
+            QVERIFY(a.at(9).startsWith(
+                QStringLiteral("type=bind,\"source=/tmp/r,a:m\",target=/sync/live")));
+        }
+        // a name starting with '-' is not an option anywhere: the script works on ./<name>
+        const QStringList dash = buildDataSyncOutArgv(QStringLiteral("/tmp/r"),
+                                                      QStringLiteral("/home/user/-rf"));
+        QCOMPARE(dash.last(), QStringLiteral("-rf"));
+        QVERIFY(dash.at(13).contains(QStringLiteral("d=./$1\n")));
+        // the spellings fold: trailing slash, "//", "."
+        QCOMPARE(buildDataSyncOutArgv(QStringLiteral("/tmp//r/"), QStringLiteral("/home//user/./d/")),
+                 buildDataSyncOutArgv(QStringLiteral("/tmp/r"), QStringLiteral("/home/user/d")));
+        // a durable dir right under / still has a parent to mount
+        QCOMPARE(buildDataSyncInArgv(QStringLiteral("/d"), QStringLiteral("/tmp/r")).at(7),
+                 QStringLiteral("type=bind,source=/,target=/sync/parent"));
+    }
+
+    // A pair that cannot be synced safely yields no argv at all, for the caller to refuse.
+    void dataSyncRefusesUnsafePairs() {
+        const QList<QPair<QString, QString>> bad{
+            {QString(), QStringLiteral("/tmp/r")},                       // durable empty
+            {QStringLiteral("/home/user/d"), QString()}, // live empty
+            {QStringLiteral("~/d"), QStringLiteral("/tmp/r")},           // not absolute
+            {QStringLiteral("/home/user/d"), QStringLiteral("tmp/r")}, // not absolute
+            {QStringLiteral("/"), QStringLiteral("/tmp/r")},             // durable is /
+            {QStringLiteral("//"), QStringLiteral("/tmp/r")},            // still /
+            {QStringLiteral("/tmp/r"), QStringLiteral("/tmp/r/")},       // the same dir
+            {QStringLiteral("/tmp/r"), QStringLiteral("/tmp/r/live")},   // live inside durable
+            {QStringLiteral("/tmp/r/d"), QStringLiteral("/tmp/r")},      // durable inside live
+            {QStringLiteral("/home/d"), QStringLiteral("/")},            // durable inside live /
+            {QStringLiteral("/home/d"), QStringLiteral("/home/d.remora-new")},  // sync's own sibling
+            {QStringLiteral("/home/d"), QStringLiteral("/home/d.remora-old/x")},
+        };
+        for (const auto &[durable, live] : bad) {
+            QVERIFY2(buildDataSyncInArgv(durable, live).isEmpty(), qPrintable(durable + " " + live));
+            QVERIFY2(buildDataSyncOutArgv(live, durable).isEmpty(), qPrintable(durable + " " + live));
+        }
+        // a longer name that merely CONTAINS the other is a different directory, and fine
+        QVERIFY(!buildDataSyncOutArgv(QStringLiteral("/tmp/rr"), QStringLiteral("/tmp/r")).isEmpty());
+        QVERIFY(!buildDataSyncOutArgv(QStringLiteral("/tmp/r"), QStringLiteral("/tmp/rr")).isEmpty());
+        QVERIFY(!buildDataSyncOutArgv(QStringLiteral("/home/d.remora"), QStringLiteral("/home/d"))
+                     .isEmpty());
+    }
+
+    // The resolver hands a local profile's /tmp data dir through untouched: not rewritten to the
+    // home default, not refused for being on a tmpfs.
+    void resolverKeepsALocalDataDirUnderTmp() {
+        for (const char *p : {"/tmp/remora-ram", "/tmp"}) {
+            RemoraConfig rc;
+            rc.backend.dataDir = QString::fromUtf8(p);
+            const ResolvedConfig r = resolve(rc, Backend::Bare);
+            QCOMPARE(r.dataDir, QString::fromUtf8(p));
+            QVERIFY(isVolatileDataDir(r.dataDir));
+        }
+    }
+
     void deviceTuneVector() {
         // independent audio is unconditional; the animation duration scales are NOT written at
         // all any more, so Developer options is the one place they are set (they used to be

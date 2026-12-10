@@ -23,6 +23,11 @@ place: `src/mirror/AudioPlayer.h` (`QAudioSink`) and `src/mirror/AudioPlayer.cpp
 `QMediaDevices`, `QAudioDevice`). Its one owner is `MirrorSession` (`src/mirror/MirrorSession.h`,
 member `audioPlayer_`). Audio is opt-in: `SessionOptions::audio` defaults to `false`.
 
+CVE-2026-118968 (unverified: neither the ID nor an advisory has been confirmed) is reported against
+crafted WAV input to `QSoundEffect`, `QAudioDecoder` and the spatial audio types; none of
+`QSoundEffect`, `QAudioDecoder`, `QAudioEngine`, `QSpatialSound` or `QAmbientSound` is used in
+`src/`, and the `prereqs` suite fails if one appears there.
+
 ## Decoding is FFmpeg, not Qt
 
 Audio arrives as `MediaPacket`s on the agent's audio connection. The codec comes from the stream's

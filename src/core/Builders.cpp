@@ -769,6 +769,122 @@ QStringList buildStorageAclArgv(const QString &mediaDir, uint uid, const QString
             spec,     QStringLiteral("--"),      mediaDir};
 }
 
+// An absolute path with "//" runs, "." and ".." folded and no trailing slash ("/" stays "/").
+// Empty for anything that is not absolute — a "~" path included, which only a shell expands.
+// String work only: nothing is looked up on disk.
+static QString foldAbsolutePath(const QString &path) {
+    if (!path.startsWith(QLatin1Char('/'))) return {};
+    QStringList parts;
+    for (const QString &p : path.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+        if (p == QLatin1String(".")) continue;
+        if (p == QLatin1String("..")) {
+            if (!parts.isEmpty()) parts.removeLast();
+            continue;
+        }
+        parts << p;
+    }
+    return QLatin1Char('/') + parts.join(QLatin1Char('/'));
+}
+
+bool isVolatileDataDir(const QString &dataDir) {
+    const QString p = foldAbsolutePath(dataDir);
+    return p == QLatin1String("/tmp") || p.startsWith(QLatin1String("/tmp/"));
+}
+
+// One --mount value. docker reads it as a CSV record, so a field holding ',' or a quote is
+// quoted (quotes doubled) — otherwise a path with a comma would split into a bogus field.
+static QString bindMountSpec(const QString &source, const QString &target, bool readOnly) {
+    QString src = QStringLiteral("source=") + source;
+    if (src.contains(QLatin1Char(',')) || src.contains(QLatin1Char('"')) ||
+        src.contains(QLatin1Char('\n')) || src.contains(QLatin1Char('\r')))
+        src = QLatin1Char('"') + src.replace(QLatin1Char('"'), QStringLiteral("\"\"")) +
+              QLatin1Char('"');
+    QString spec = QStringLiteral("type=bind,") + src + QStringLiteral(",target=") + target;
+    if (readOnly) spec += QStringLiteral(",readonly");
+    return spec;
+}
+
+static bool pathIsWithin(const QString &p, const QString &dir) {
+    return p == dir || p.startsWith(dir == QLatin1String("/") ? dir : dir + QLatin1Char('/'));
+}
+
+// Shared prologue of both sync scripts, run in the durable dir's parent with d=./<name>.
+// Refuses a durable path that is a symlink or a non-directory (renaming it would move the link,
+// not the data), then finishes whatever swap an interrupted sync-out left: a .remora-ready copy
+// is complete by construction, so it wins; a lone .remora-old is the previous whole copy.
+static const char kDataSyncPrologue[] =
+    "set -e\n"
+    "cd /sync/parent\n"
+    "d=./$1\n"
+    "if [ -L \"$d\" ] || { [ -e \"$d\" ] && [ ! -d \"$d\" ]; }; then\n"
+    "  echo \"remora: the durable data dir $1 is not a plain directory\" >&2; exit 1\n"
+    "fi\n"
+    "if [ -d \"$d.remora-ready\" ]; then\n"
+    "  if [ -e \"$d\" ]; then rm -rf \"$d.remora-old\"; mv \"$d\" \"$d.remora-old\"; fi\n"
+    "  mv \"$d.remora-ready\" \"$d\"\n"
+    "fi\n"
+    "if [ ! -e \"$d\" ] && [ -d \"$d.remora-old\" ]; then mv \"$d.remora-old\" \"$d\"; fi\n"
+    "rm -rf \"$d.remora-old\" \"$d.remora-new\"\n";
+
+// The common argv, or empty when the pair cannot be expressed safely (see Builders.h).
+static QStringList dataSyncArgv(const QString &durableDir, const QString &liveDir,
+                                bool liveReadOnly, const QString &body) {
+    const QString durable = foldAbsolutePath(durableDir);
+    const QString live = foldAbsolutePath(liveDir);
+    if (durable.isEmpty() || live.isEmpty() || durable == QLatin1String("/")) return {};
+    if (pathIsWithin(live, durable) || pathIsWithin(durable, live)) return {};
+    // the sync's own siblings are rewritten wholesale, so the live dir may not be one of them
+    for (const char *suffix : {".remora-new", ".remora-ready", ".remora-old"})
+        if (pathIsWithin(live, durable + QLatin1String(suffix))) return {};
+    const int slash = durable.lastIndexOf(QLatin1Char('/'));
+    const QString parent = slash == 0 ? QStringLiteral("/") : durable.left(slash);
+    const QString name = durable.mid(slash + 1);
+    return {QStringLiteral("docker"),
+            QStringLiteral("run"),
+            QStringLiteral("--rm"),
+            QStringLiteral("--privileged"),
+            QStringLiteral("--network"),
+            QStringLiteral("none"),
+            QStringLiteral("--mount"),
+            bindMountSpec(parent, QStringLiteral("/sync/parent"), false),
+            QStringLiteral("--mount"),
+            bindMountSpec(live, QStringLiteral("/sync/live"), liveReadOnly),
+            QStringLiteral("busybox"),
+            QStringLiteral("sh"),
+            QStringLiteral("-c"),
+            QLatin1String(kDataSyncPrologue) + body,
+            QStringLiteral("remora-sync"),  // $0
+            name};                          // $1, never part of the script text
+}
+
+QStringList buildDataSyncInArgv(const QString &durableDir, const QString &liveDir) {
+    // `x=$(...)` as an assignment, so a failing ls stops the script under set -e instead of
+    // reading as "empty" and copying over a live dir that was never looked at.
+    static const char body[] =
+        "live=$(ls -A /sync/live)\n"
+        "if [ -n \"$live\" ]; then echo \"remora: the live data dir is not empty, kept\"; "
+        "exit 0; fi\n"
+        "if [ ! -d \"$d\" ]; then exit 0; fi\n"
+        "src=$(ls -A \"$d\")\n"
+        "if [ -z \"$src\" ]; then exit 0; fi\n"
+        "cp -a \"$d/.\" /sync/live/\n";
+    return dataSyncArgv(durableDir, liveDir, false, QLatin1String(body));
+}
+
+QStringList buildDataSyncOutArgv(const QString &liveDir, const QString &durableDir) {
+    // The live dir is mounted read-only: sync-out has no business changing it.
+    static const char body[] =
+        "cp -a /sync/live \"$d.remora-new\"\n"
+        "sync\n"
+        "mv \"$d.remora-new\" \"$d.remora-ready\"\n"
+        "sync\n"
+        "if [ -e \"$d\" ]; then mv \"$d\" \"$d.remora-old\"; fi\n"
+        "mv \"$d.remora-ready\" \"$d\"\n"
+        "rm -rf \"$d.remora-old\"\n"
+        "sync\n";
+    return dataSyncArgv(durableDir, liveDir, true, QLatin1String(body));
+}
+
 QStringList buildDeviceTuneArgv(const ResolvedConfig &cfg, const QString &target) {
     // multi_audio_focus_enabled: media apps keep playing when another starts (independent audio
     // across app windows). Always 1 and not configurable — every app-window layout Remora offers

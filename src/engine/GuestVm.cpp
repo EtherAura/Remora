@@ -160,6 +160,34 @@ void say(const LineSink &log, const QString &text) {
     if (log) log(QStringLiteral("stdout"), text);
 }
 
+// The steps of a guest start, by the names `remora guest start` prints and a failure names. They
+// are what a user quotes back from a machine nobody else can see, so keep them stable.
+const QString kStepOpenSsh = QStringLiteral("OpenSSH Client present");
+const QString kStepFiles = QStringLiteral("guest files present");
+const QString kStepProvision = QStringLiteral("guest disks and keys ready");
+const QString kStepQemu = QStringLiteral("QEMU started");
+const QString kStepSsh = QStringLiteral("SSH reachable");
+const QString kStepDocker = QStringLiteral("Docker reachable");
+
+void stepDone(const LineSink &log, const QString &step, const QString &note = {}) {
+    say(log, note.isEmpty() ? QStringLiteral("guest start: %1: ok").arg(step)
+                            : QStringLiteral("guest start: %1: ok (%2)").arg(step, note));
+}
+
+StepResult failedAt(const QString &step, const QString &why, const QString &tail = {}) {
+    return StepResult::fail(
+        QStringLiteral("guest start failed at step \"%1\": %2").arg(step, why), tail);
+}
+
+// Whether a readiness probe got as far as a shell in the guest: ssh's own failures are 255, a
+// deadline is 124, and an ssh that could not be run at all is the spawner's 127. Anything else is
+// the remote command's exit, so SSH answered and it is Docker that did not.
+bool sshAnswered(const ProcResult &p) {
+    if (p.rc == 0) return true;
+    if (p.rc < 0 || p.rc == 124 || p.rc == 255) return false;
+    return !(p.rc == 127 && p.stderrTail.startsWith(QLatin1String("failed to start")));
+}
+
 QString qemuImg() {
     const QString env = qEnvironmentVariable("REMORA_GUEST_QEMU_IMG");
     if (!env.isEmpty()) return env;
@@ -291,31 +319,36 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log)
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
-    if (sp_.localOs() == LocalOs::Windows && sp_.findExecutable(QStringLiteral("ssh")).isEmpty()) {
-        return StepResult::fail(QStringLiteral(
-            "Remora needs the OpenSSH Client to connect to its Linux guest. Install OpenSSH "
-            "Client in Windows Settings > Optional features, then reopen Remora."));
+    if (sp_.localOs() == LocalOs::Windows) {
+        if (sp_.findExecutable(QStringLiteral("ssh")).isEmpty())
+            return failedAt(kStepOpenSsh, QStringLiteral(
+                "Remora needs the OpenSSH Client to connect to its Linux guest. Install OpenSSH "
+                "Client in Windows Settings > Optional features, then reopen Remora."));
+        stepDone(log, kStepOpenSsh);
     }
     State s = readState();
     Detached qemuProcess{s.pid, s.qemuLog};
     if (qmp(s.qmpPort, nullptr, 1000)) {
         registerEndpoint(s);
+        stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
     } else {
         const QString img = imageDir();
         if (videoPrototype() &&
             (!manifestLine(img, {}).endsWith(QLatin1String("-remora-video")) ||
              qEnvironmentVariableIsEmpty("REMORA_GUEST_QEMU"))) {
-            return StepResult::fail(QStringLiteral("The video prototype needs REMORA_GUEST_QEMU "
+            return failedAt(kStepFiles, QStringLiteral("The video prototype needs REMORA_GUEST_QEMU "
                 "and REMORA_GUEST_IMAGE_DIR set to an image from guest/build.sh --video-prototype"));
         }
+        // A file, not merely a name: a directory where the kernel should be is no image either.
         for (const char *f : {"vmlinuz", "system.qcow2", "cmdline", "manifest.txt"})
-            if (!QFileInfo::exists(img + QLatin1Char('/') + QLatin1String(f)))
-                return StepResult::fail(
+            if (!QFileInfo(img + QLatin1Char('/') + QLatin1String(f)).isFile())
+                return failedAt(kStepFiles,
                     QStringLiteral("Remora's Linux guest is not installed: %1 has no %2. "
                                    "Reinstall Remora.")
                         .arg(QDir::toNativeSeparators(img), QLatin1String(f)));
+        stepDone(log, kStepFiles, QDir::toNativeSeparators(img));
         if (!QDir().mkpath(stateDir()))
-            return StepResult::fail(QStringLiteral("cannot create %1").arg(stateDir()));
+            return failedAt(kStepProvision, QStringLiteral("cannot create %1").arg(stateDir()));
 
         // Keys: the client's, and the host key the guest is HANDED (see guest/rootfs/etc/init.d/
         // remora-guest), which is what lets known_hosts pin it before the first connection.
@@ -331,8 +364,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                           QDir::toNativeSeparators(path(file))},
                                          {}, log);
             if (r.rc != 0)
-                return StepResult::fail(QStringLiteral("ssh-keygen could not make %1").arg(file),
-                                        r.stderrTail);
+                return failedAt(kStepProvision,
+                                QStringLiteral("ssh-keygen could not make %1").arg(file),
+                                r.stderrTail);
         }
 
         // Ports: kept from the last start when they are still free, else the next free block.
@@ -347,7 +381,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                 found = blockFree(t);
             }
             if (!found)
-                return StepResult::fail(QStringLiteral(
+                return failedAt(kStepProvision, QStringLiteral(
                     "no free block of loopback ports for the guest (tried %1 upward)")
                                             .arg(defaults.qmpPort));
             s = t;
@@ -357,7 +391,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             QFile kh(path(QStringLiteral("known_hosts")));
             if (!pub.open(QIODevice::ReadOnly) ||
                 !kh.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                return StepResult::fail(QStringLiteral("cannot write the guest's known_hosts"));
+                return failedAt(kStepProvision,
+                                QStringLiteral("cannot write the guest's known_hosts"));
             const QStringList key =
                 QString::fromUtf8(pub.readAll()).trimmed().split(QLatin1Char(' '));
             kh.write(QStringLiteral("[127.0.0.1]:%1 %2 %3\n")
@@ -380,9 +415,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                           QDir::toNativeSeparators(overlay)},
                                          {}, log);
             if (r.rc != 0)
-                return StepResult::fail(QStringLiteral("qemu-img could not create the system "
-                                                       "overlay"),
-                                        r.stderrTail);
+                return failedAt(kStepProvision,
+                                QStringLiteral("qemu-img could not create the system overlay"),
+                                r.stderrTail);
             if (s.imageSha.isEmpty()) say(log, QStringLiteral("guest system: %1").arg(manifestLine(img, {})));
             else say(log, QStringLiteral("guest system updated: %1").arg(manifestLine(img, {})));
             s.imageSha = sha;
@@ -396,8 +431,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                           QDir::toNativeSeparators(data), QStringLiteral("256G")},
                                          {}, log);
             if (r.rc != 0)
-                return StepResult::fail(QStringLiteral("qemu-img could not create the data disk"),
-                                        r.stderrTail);
+                return failedAt(kStepProvision,
+                                QStringLiteral("qemu-img could not create the data disk"),
+                                r.stderrTail);
         }
 
         QString accel = rc.guestAccel;
@@ -410,7 +446,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         }
         QFile cmdline(img + QStringLiteral("/cmdline"));
         if (!cmdline.open(QIODevice::ReadOnly))
-            return StepResult::fail(QStringLiteral("cannot read the guest's kernel command line"));
+            return failedAt(kStepFiles,
+                            QStringLiteral("cannot read the guest's kernel command line"));
+        stepDone(log, kStepProvision);
 
         GuestLaunch g;
         g.qemu = qemuProgram();
@@ -451,7 +489,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                      .arg(g.cpus));
         qemuProcess = sp_.spawnDetached(buildGuestQemuArgv(g), qemuEnv);
         if (qemuProcess.pid <= 0)
-            return StepResult::fail(QStringLiteral("could not start %1").arg(g.qemu));
+            return failedAt(kStepQemu, QStringLiteral("could not start %1").arg(g.qemu));
         s.pid = qemuProcess.pid;
         s.accel = accel;
         s.qemuLog = qemuProcess.log;
@@ -466,13 +504,18 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             const QString why = sp_.readTail(qemuProcess.log, 6).trimmed();
             if (why.contains(QLatin1String("No accelerator found")) ||
                 why.contains(QLatin1String("failed to initialize whpx")))
-                return StepResult::fail(kWhpxMissing, why);
+                return failedAt(kStepQemu, kWhpxMissing, why);
             if (why.contains(QLatin1String("failed to initialize kvm")))
-                return StepResult::fail(QStringLiteral("QEMU cannot use KVM here (/dev/kvm "
-                                                       "missing or not yours)"),
-                                        why);
-            return StepResult::fail(QStringLiteral("the guest's QEMU exited at once"), why);
+                return failedAt(kStepQemu,
+                                QStringLiteral("QEMU cannot use KVM here (/dev/kvm missing or not "
+                                               "yours)"),
+                                why);
+            return failedAt(kStepQemu,
+                            QStringLiteral("the guest's QEMU exited at once (pid %1)")
+                                .arg(qemuProcess.pid),
+                            why);
         }
+        stepDone(log, kStepQemu, QStringLiteral("pid %1").arg(qemuProcess.pid));
 #ifdef Q_OS_WIN
         sp_.spawnDetached({watcherProgram(), QStringLiteral("guest"), QStringLiteral("watch")});
 #endif
@@ -501,33 +544,45 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
     const int budgetMs = startBudgetMs_ > 0 ? startBudgetMs_
                                             : (s.accel == QLatin1String("tcg") ? 900 : 180) * 1000;
     QDeadlineTimer deadline(budgetMs, Qt::PreciseTimer);
+    // The step a failure names: SSH until a probe has once reached a shell in the guest, Docker
+    // after that.
+    bool sshReached = false;
+    const auto waiting = [&sshReached] { return sshReached ? kStepDocker : kStepSsh; };
     while (!deadline.hasExpired()) {
         const int timeoutMs = qBound(1, int(deadline.remainingTime()), kGuestProbeTimeoutMs);
         probe = probeGuestDocker(sp_, timeoutMs);
-        if (probe.rc == 0)
+        if (!sshReached && sshAnswered(probe)) {
+            sshReached = true;
+            stepDone(log, kStepSsh, QStringLiteral("127.0.0.1:%1").arg(s.sshPort));
+        }
+        if (probe.rc == 0) {
+            stepDone(log, kStepDocker);
             return StepResult::good(QStringLiteral("guest running (%1)").arg(s.accel));
+        }
         if (s.accel == QLatin1String("whpx") &&
             guestXsaveInitPanicked(sp_.readTail(path(QStringLiteral("console.log")), 120))) {
             if (disableXsave)
-                return StepResult::fail(QStringLiteral("the Linux guest still panicked during CPU "
-                                                       "initialization with XSAVE disabled"),
-                                        bootLogs());
+                return failedAt(waiting(),
+                                QStringLiteral("the Linux guest still panicked during CPU "
+                                               "initialization with XSAVE disabled"),
+                                bootLogs());
             say(log, QStringLiteral("The Linux guest panicked during XSAVE initialization. "
                                     "Retrying WHPX with XSAVE disabled."));
             // This panic occurs before the guest mounts its disks or starts the ACPI service.
             const StepResult stopped = stop({}, 1000);
-            if (!stopped.ok) return stopped;
+            if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
             return ensureRunning(rc, log, true);
         }
         // A live QEMU can take longer to open or answer its monitor during startup.
         if (!sp_.detachedAlive(qemuProcess) && !qmp(s.qmpPort, nullptr, 1000))
-            return StepResult::fail(QStringLiteral("the guest stopped while booting"),
-                                    bootLogs());
+            return failedAt(waiting(), QStringLiteral("the guest stopped while booting"),
+                            bootLogs());
         sp_.waitMs(qMin(2000, int(deadline.remainingTime())));
     }
-    return StepResult::fail(QStringLiteral("SSH and Docker did not become ready in the Linux guest "
-                                           "within %1 s").arg(budgetMs / 1000),
-                            bootLogs());
+    return failedAt(waiting(),
+                    QStringLiteral("SSH and Docker did not become ready in the Linux guest "
+                                   "within %1 s").arg(budgetMs / 1000),
+                    bootLogs());
 }
 
 StepResult GuestVm::stop(const LineSink &log, int graceMs) {

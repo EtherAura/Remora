@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -8,6 +9,8 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
+
+#include <optional>
 
 #include "TestPlatform.h"
 #include "core/Builders.h"
@@ -142,6 +145,64 @@ static QString withoutComments(const QString &src) {
     return out;
 }
 
+// The Qt Multimedia types a reported (unverified) CVE-2026-118968 names for crafted WAV input:
+// QSoundEffect, QAudioDecoder and the spatial audio types. Remora plays only PCM it decoded itself.
+static const QStringList kWavAudioTypes = {
+    QStringLiteral("QSoundEffect"), QStringLiteral("QAudioDecoder"), QStringLiteral("QAudioEngine"),
+    QStringLiteral("QSpatialSound"), QStringLiteral("QAmbientSound")};
+
+// Each of those types a text names outside its comments, as a whole identifier or as its lowercase
+// header (qsoundeffect.h), in order of appearance. A longer identifier holding one is not a hit.
+static QStringList wavAudioTypesIn(const QString &text) {
+    static const QRegularExpression type([] {
+        QStringList headers;
+        for (const QString &t : kWavAudioTypes) headers << t.toLower();
+        return QStringLiteral("(?<![\\w$])(?:(%1)(?![\\w$])|(%2)\\.h\\b)")
+            .arg(kWavAudioTypes.join(QLatin1Char('|')), headers.join(QLatin1Char('|')));
+    }());
+    QStringList found;
+    for (auto it = type.globalMatch(withoutComments(text)); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        if (m.capturedLength(1) > 0) {
+            found << m.captured(1);
+        } else {
+            for (const QString &t : kWavAudioTypes)
+                if (t.toLower() == m.captured(2)) found << t;
+        }
+    }
+    return found;
+}
+
+// Every regular file under a directory, recursively (hidden ones too), with what each names of
+// those types. A file that cannot be read is listed as such rather than read as clean.
+struct TreeScan {
+    QStringList files;       // relative to the root
+    QStringList hits;        // "file: Type"
+    QStringList unreadable;  // relative to the root
+    QHash<QString, QString> text;
+};
+
+static TreeScan scanTreeForWavAudioTypes(const QString &root) {
+    TreeScan s;
+    const QDir base(root);
+    QDirIterator it(root, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QString rel = base.relativeFilePath(path);
+        s.files << rel;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            s.unreadable << rel;
+            continue;
+        }
+        const QString text = QString::fromUtf8(f.readAll());
+        s.text.insert(rel, text);
+        for (const QString &t : wavAudioTypesIn(text)) s.hits << rel + QStringLiteral(": ") + t;
+    }
+    s.files.sort();
+    return s;
+}
+
 // The hardware device types the desktop mirror's decoder (src/mirror/Decoder.cpp) can select,
 // read from the source itself. Its devices are created in one funnel, Decoder::tryHwDevice(int
 // type, ...), from the type it is handed, so the candidates are the AV_HWDEVICE_TYPE_ constant at
@@ -204,6 +265,271 @@ static DeviceCandidates mirrorDecoderDeviceCandidates(const QByteArray &bytes) {
     if (c.types.contains(QStringLiteral("VDPAU")))
         c.faults << QStringLiteral("VDPAU is a device candidate");
     return c;
+}
+
+static QString codeOnly(const QString &src);
+
+// The body of the first definition of `name` in `code` (comments and literals already blanked),
+// between its braces; nothing when there is no such definition or it is not closed.
+static std::optional<QString> definitionBody(const QString &code, const QString &name) {
+    const QRegularExpressionMatch def =
+        QRegularExpression(QStringLiteral("\\b%1\\s*\\([^;{}]*\\)\\s*\\{").arg(QRegularExpression::escape(name)))
+            .match(code);
+    if (!def.hasMatch()) return std::nullopt;
+    int depth = 1;
+    for (qsizetype i = def.capturedEnd(); i < code.size(); i++) {
+        if (code.at(i) == QLatin1Char('{')) depth++;
+        else if (code.at(i) == QLatin1Char('}') && --depth == 0)
+            return code.mid(def.capturedEnd(), i - def.capturedEnd());
+    }
+    return std::nullopt;
+}
+
+// Every return statement in a body, in order: the condition of an `if` directly guarding it (empty
+// when there is none) and the returned expression, each with its whitespace simplified.
+static QList<std::pair<QString, QString>> returnedValues(const QString &body) {
+    static const QRegularExpression ret(QStringLiteral("(?:\\bif\\s*\\(([^\\n]*?)\\)\\s*)?\\breturn\\b([^;]*);"));
+    QList<std::pair<QString, QString>> out;
+    for (auto it = ret.globalMatch(body); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        out.append({m.captured(1).simplified(), m.captured(2).simplified()});
+    }
+    return out;
+}
+
+// What a decoder's get_format callback can hand back, read from the source itself: the callback
+// named in its `get_format =` assignment, and every expression that callback returns. Anything
+// that would let another format through is a fault, and so is a source with no callback found,
+// so that absence never reads as clean. Comments are blanked first: they return nothing.
+struct GetFormatReading {
+    QString callback;
+    QStringList returns;
+    QStringList faults;
+};
+
+static GetFormatReading getFormatCallback(const QByteArray &bytes) {
+    GetFormatReading r;
+    const QString text = QString::fromUtf8(bytes);
+    if (text.trimmed().isEmpty()) return {{}, {}, {QStringLiteral("the source is missing, unreadable or empty")}};
+    if (withoutComments(text).contains(QLatin1String("vdpau"), Qt::CaseInsensitive))
+        r.faults << QStringLiteral("it names VDPAU");
+    const QString code = codeOnly(text);
+    const QRegularExpressionMatch set =
+        QRegularExpression(QStringLiteral("->\\s*get_format\\s*=\\s*&?\\s*(\\w+)\\s*;")).match(code);
+    if (!set.hasMatch()) {
+        r.faults << QStringLiteral("no get_format callback is set");
+        return r;
+    }
+    r.callback = set.captured(1);
+    if (!definitionBody(code, r.callback))
+        r.faults << QStringLiteral("the get_format callback's definition was not found: ") + r.callback;
+    return r;
+}
+
+// remora-frame-decoder.c's callback may return only AV_PIX_FMT_VAAPI or AV_PIX_FMT_NONE.
+static GetFormatReading frameDecoderGetFormat(const QByteArray &bytes) {
+    GetFormatReading r = getFormatCallback(bytes);
+    const std::optional<QString> body = r.callback.isEmpty()
+                                            ? std::nullopt
+                                            : definitionBody(codeOnly(QString::fromUtf8(bytes)), r.callback);
+    if (!body) return r;
+    for (const auto &[guard, value] : returnedValues(*body)) {
+        r.returns << value;
+        if (value != QLatin1String("AV_PIX_FMT_VAAPI") && value != QLatin1String("AV_PIX_FMT_NONE"))
+            r.faults << QStringLiteral("get_format can return ") + value;
+    }
+    if (r.returns.isEmpty()) r.faults << QStringLiteral("get_format returns nothing");
+    return r;
+}
+
+// src/mirror/Decoder.cpp's callback may return only the format stored in hwPixFmt_ (its opaque),
+// AV_PIX_FMT_NONE, or the first offered format not flagged AV_PIX_FMT_FLAG_HWACCEL; and hwPixFmt_
+// may hold only the CUDA, D3D11 or VA-API surface format.
+static GetFormatReading mirrorGetFormat(const QByteArray &bytes) {
+    GetFormatReading r = getFormatCallback(bytes);
+    const QString code = codeOnly(QString::fromUtf8(bytes));
+    const std::optional<QString> body = r.callback.isEmpty() ? std::nullopt : definitionBody(code, r.callback);
+    if (!body) return r;
+
+    if (!code.contains(QRegularExpression(QStringLiteral("->\\s*opaque\\s*=\\s*&\\s*hwPixFmt_\\s*;"))))
+        r.faults << QStringLiteral("the callback's opaque is not &hwPixFmt_");
+    if (!body->contains(QRegularExpression(QStringLiteral("\\bwant\\s*=[^;]*->\\s*opaque\\b"))))
+        r.faults << QStringLiteral("the callback's wanted format is not read from its opaque");
+    // the software fallback: the variable of the loop that skips every hwaccel format
+    const QRegularExpressionMatch skip =
+        QRegularExpression(QStringLiteral("\\bfor\\s*\\(\\s*;\\s*(\\w+)\\[1\\]\\s*!=\\s*AV_PIX_FMT_NONE\\s*;\\s*\\+\\+\\1\\s*\\)"
+                                          "\\s*\\{[^{}]*!\\s*\\(\\s*\\w+->flags\\s*&\\s*AV_PIX_FMT_FLAG_HWACCEL\\s*\\)\\s*\\)"
+                                          "\\s*break\\s*;"))
+            .match(*body);
+    if (!skip.hasMatch()) r.faults << QStringLiteral("the software fallback does not skip hwaccel formats");
+
+    const QRegularExpression wanted(QStringLiteral("^(\\*?\\w+)\\s*==\\s*want$"));
+    for (const auto &[guard, value] : returnedValues(*body)) {
+        r.returns << value;
+        const QRegularExpressionMatch g = wanted.match(guard);
+        const bool ok = value == QLatin1String("AV_PIX_FMT_NONE") || (g.hasMatch() && value == g.captured(1)) ||
+                        (guard.isEmpty() && skip.hasMatch() && value == QLatin1Char('*') + skip.captured(1));
+        if (!ok)
+            r.faults << QStringLiteral("get_format can return ") + value +
+                            (guard.isEmpty() ? QString() : QStringLiteral(" when ") + guard);
+    }
+    if (r.returns.isEmpty()) r.faults << QStringLiteral("get_format returns nothing");
+
+    // what the wanted format can be
+    QStringList held;
+    const QRegularExpression assign(QStringLiteral("\\bhwPixFmt_\\s*=(?!=)\\s*([^;]*);"));
+    for (auto it = assign.globalMatch(code); it.hasNext();) {
+        const QString value = it.next().captured(1).simplified();
+        held << value;
+        if (!QStringList{QStringLiteral("AV_PIX_FMT_CUDA"), QStringLiteral("AV_PIX_FMT_D3D11"),
+                         QStringLiteral("AV_PIX_FMT_VAAPI")}
+                 .contains(value))
+            r.faults << QStringLiteral("hwPixFmt_ can hold ") + value;
+    }
+    if (held.isEmpty()) r.faults << QStringLiteral("hwPixFmt_ is never set");
+    return r;
+}
+
+// `text` with the one occurrence of `from` replaced; nothing unless it occurs exactly once.
+static std::optional<QString> replacedOnce(const QString &text, const QString &from, const QString &to) {
+    if (text.count(from) != 1) return std::nullopt;
+    return QString(text).replace(from, to);
+}
+
+// `text` with `insert` added after the line holding the one occurrence of `anchor`.
+static std::optional<QString> insertedAfterLine(const QString &text, const QString &anchor, const QString &insert) {
+    if (text.count(anchor) != 1) return std::nullopt;
+    const qsizetype end = text.indexOf(QLatin1Char('\n'), text.indexOf(anchor));
+    if (end < 0) return std::nullopt;
+    return QString(text).insert(end + 1, insert);
+}
+
+// The filters a C source builds into an FFmpeg filter graph, read from the source itself: every
+// name it hands avfilter_get_by_name, and every graph description it hands a parse call
+// (avfilter_graph_parse, _parse2, _parse_ptr, avfilter_graph_segment_parse), in source order.
+// Comments are blanked first, so neither a call nor a filter written in one counts. Anything that
+// would let a filter escape that reading is a fault: a name or description that is not a plain
+// string literal, a lookup or parse function used other than as a call, a call left unclosed. So
+// is any of the routes for commands sent to a running graph — the zmq, azmq, sendcmd and
+// asendcmd filters, named in any case, and any use of avfilter_graph_send_command or
+// avfilter_process_command — and so are the deflicker and colorchannelmixer filters in any case,
+// a filter chosen by av_filter_iterate and a source that looks up no filter at all, so that
+// absence never reads as clean.
+struct FilterGraphUse {
+    QStringList names;
+    QStringList descriptions;
+    QStringList faults;
+};
+
+// the source with comments and string and character literals all blanked to spaces (offsets kept)
+static QString codeOnly(const QString &src) {
+    static const QRegularExpression token(
+        QStringLiteral("\"(?:[^\"\\\\\\n]|\\\\.)*\"|(?<!\\w)'(?:[^'\\\\\\n]|\\\\.)*'|//[^\\n]*|/\\*.*?(?:\\*/|$)"),
+        QRegularExpression::DotMatchesEverythingOption);
+    QString out = src;
+    for (auto it = token.globalMatch(src); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        out.replace(m.capturedStart(), m.capturedLength(), QString(m.capturedLength(), QLatin1Char(' ')));
+    }
+    return out;
+}
+
+// A call's top-level arguments, read from `code` (comments blanked, literals kept) starting at the
+// opening parenthesis `open`. `bare` is the same text with its literals blanked too, so a comma or
+// parenthesis inside a literal splits nothing. Nothing when the call is not closed.
+static std::optional<QStringList> callArguments(const QString &code, const QString &bare, qsizetype open) {
+    QStringList args;
+    int depth = 0;
+    qsizetype from = open + 1;
+    for (qsizetype i = open; i < code.size(); i++) {
+        if (bare.at(i) == QLatin1Char(' ') && code.at(i) != QLatin1Char(' ')) continue;  // in a literal
+        const QChar c = code.at(i);
+        if (c == QLatin1Char('(') || c == QLatin1Char('[') || c == QLatin1Char('{')) {
+            depth++;
+        } else if (c == QLatin1Char(')') || c == QLatin1Char(']') || c == QLatin1Char('}')) {
+            if (--depth == 0) {
+                args << code.mid(from, i - from).trimmed();
+                return args;
+            }
+        } else if (c == QLatin1Char(',') && depth == 1) {
+            args << code.mid(from, i - from).trimmed();
+            from = i + 1;
+        } else if (c == QLatin1Char(';') && depth > 0) {
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+static FilterGraphUse filterGraphUse(const QByteArray &bytes) {
+    const QString code = withoutComments(QString::fromUtf8(bytes));
+    if (code.trimmed().isEmpty()) return {{}, {}, {QStringLiteral("the source is missing, unreadable or empty")}};
+    const QString bare = codeOnly(code);
+    FilterGraphUse u;
+    // one or more adjacent string literals (C concatenates them), and nothing else
+    const QRegularExpression literals(QStringLiteral("^(?:\\s*\"(?:[^\"\\\\\\n]|\\\\.)*\")+\\s*$"));
+    const QRegularExpression piece(QStringLiteral("\"((?:[^\"\\\\\\n]|\\\\.)*)\""));
+    auto literalText = [&](const QString &arg) -> std::optional<QString> {
+        if (!literals.match(arg).hasMatch()) return std::nullopt;
+        QString text;
+        for (auto it = piece.globalMatch(arg); it.hasNext();) text += it.next().captured(1);
+        return text;
+    };
+    auto fault = [&](const QString &what, qsizetype at) {
+        u.faults << what + QStringLiteral(": ") + code.mid(at, 80).simplified();
+    };
+
+    const QRegularExpression use(QStringLiteral(
+        "(?<![\\w$])(avfilter_get_by_name|avfilter_graph_parse(?:2|_ptr)?|avfilter_graph_segment_parse)"
+        "(?![\\w$])"));
+    const QRegularExpression open(QStringLiteral("\\s*\\("));
+    for (auto it = use.globalMatch(bare); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        const QRegularExpressionMatch p = open.match(bare, m.capturedEnd(), QRegularExpression::NormalMatch,
+                                                     QRegularExpression::AnchorAtOffsetMatchOption);
+        if (!p.hasMatch()) {
+            fault(QStringLiteral("it uses %1 other than as a call").arg(m.captured(1)), m.capturedStart());
+            continue;
+        }
+        const std::optional<QStringList> args = callArguments(code, bare, p.capturedEnd() - 1);
+        if (!args) {
+            fault(QStringLiteral("a %1 call is not closed").arg(m.captured(1)), m.capturedStart());
+            continue;
+        }
+        const bool lookup = m.captured(1) == QLatin1String("avfilter_get_by_name");
+        // a lookup's only argument is the name; every parse call's second is the description
+        const qsizetype index = lookup ? 0 : 1;
+        const std::optional<QString> text =
+            args->size() > index ? literalText(args->at(index)) : std::nullopt;
+        if (lookup && text && QRegularExpression(QStringLiteral("^\\w+$")).match(*text).hasMatch())
+            u.names << *text;
+        else if (lookup)
+            fault(QStringLiteral("a filter is looked up by a name that is not a plain literal"), m.capturedStart());
+        else if (text)
+            u.descriptions << *text;
+        else
+            fault(QStringLiteral("a graph is parsed from a description that is not a literal"), m.capturedStart());
+    }
+    if (u.names.isEmpty()) u.faults << QStringLiteral("it looks up no filter at all");
+
+    // the command routes, then the filters named in libavfilter memory-safety reports
+    static const QStringList forbiddenFilters = {
+        QStringLiteral("zmq"),       QStringLiteral("azmq"),     QStringLiteral("sendcmd"),
+        QStringLiteral("asendcmd"),  QStringLiteral("deflicker"), QStringLiteral("colorchannelmixer")};
+    for (const QString &s : u.names + u.descriptions)
+        for (const QString &f : forbiddenFilters)
+            if (s.contains(f, Qt::CaseInsensitive))
+                u.faults << QStringLiteral("its graph has a %1 filter: \"%2\"").arg(f, s);
+    const QRegularExpression command(
+        QStringLiteral("(?<![\\w$])(avfilter_graph_send_command|avfilter_process_command)(?![\\w$])"));
+    for (auto it = command.globalMatch(bare); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        fault(QStringLiteral("it sends commands to a running graph"), m.capturedStart());
+    }
+    const QRegularExpression iterate(QStringLiteral("(?<![\\w$])av_filter_iterate(?![\\w$])"));
+    if (const QRegularExpressionMatch m = iterate.match(bare); m.hasMatch())
+        fault(QStringLiteral("it chooses a filter at run time"), m.capturedStart());
+    return u;
 }
 
 static bool writeFile(const QString &path, const QByteArray &bytes) {
@@ -1571,6 +1897,197 @@ private slots:
                  qPrintable(path + QStringLiteral(": ") + faults.join(QStringLiteral("; "))));
     }
 
+    // FFmpeg's zmq and azmq filters open a command socket on the graph they sit in, and sendcmd,
+    // asendcmd, avfilter_graph_send_command and avfilter_process_command change a running graph's
+    // parameters; the host encoder's graph uses none of them (reported, unverified,
+    // CVE-2026-135733 and CVE-2026-135739). Its filters and any graph descriptions are read from
+    // remora-frame-encoder.c as the checkout carries it (filterGraphUse), with comments ignored; a
+    // missing or empty source, or one that looks up no filter, fails rather than passing for want
+    // of anything to find. The filters it uses today stay pinned, in order.
+    void hostEncoderFilterGraphTakesNoRuntimeCommands() {
+        // the reading finds what it looks for, so the real source's clean result means something
+        const QByteArray graph(
+            "static void build(struct enc *e)\n{\n"
+            "   e->src = avfilter_graph_alloc_filter(e->graph, avfilter_get_by_name(\"buffer\"), \"in\");\n"
+            "   err = avfilter_graph_create_filter(&s, avfilter_get_by_name( \"scale_vulkan\" ),\n"
+            "                                      \"scale\", args, NULL, e->graph);\n"
+            "   err = avfilter_graph_create_filter(&e->sink, avfilter_get_by_name(\"buffersink\"),\n"
+            "                                      \"out\", NULL, NULL, e->graph);\n}\n");
+        const QStringList pinned = {QStringLiteral("buffer"), QStringLiteral("scale_vulkan"),
+                                    QStringLiteral("buffersink")};
+        const QList<std::pair<const char *, QByteArray>> clean = {
+            {"the graph alone", graph},
+            {"call-shaped examples in comments",
+             "/* never avfilter_get_by_name(\"zmq\"), nor\n"
+             " * avfilter_graph_send_command(g, \"scale\", \"w\", \"9\", NULL, 0, 0); */\n" +
+                 graph + "// avfilter_graph_parse2(g, \"azmq,sendcmd\", &in, &out);\n"
+                         "// avfilter_process_command(f, \"h\", \"9\", NULL, 0, 0);\n"},
+            {"an unclosed call in a comment", graph + "// avfilter_get_by_name(\n"},
+            {"the names in a log message",
+             graph + "static const char *m = \"no zmq; avfilter_graph_send_command(\";\n"},
+        };
+        for (const auto &[what, src] : clean) {
+            const FilterGraphUse u = filterGraphUse(src);
+            QVERIFY2(u.faults.isEmpty(), qPrintable(QLatin1String(what) + QStringLiteral(": ") +
+                                                    u.faults.join(QStringLiteral("; "))));
+            QVERIFY2(u.names == pinned, what);
+            QVERIFY2(u.descriptions.isEmpty(), what);
+        }
+        const QByteArray tail("}\n");
+        const QByteArray open = graph.chopped(tail.size());  // inside build(), before its brace
+        const FilterGraphUse parsed =
+            filterGraphUse(open + "   avfilter_graph_parse2(e->graph, \"scale=1:1,\"\n"
+                                  "                         \"format=nv12\", &in, &out);\n" + tail);
+        QVERIFY2(parsed.faults.isEmpty(), qPrintable(parsed.faults.join(QStringLiteral("; "))));
+        QCOMPARE(parsed.descriptions, QStringList{QStringLiteral("scale=1:1,format=nv12")});
+
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("vendor/native/no-such-file.c")))},
+            {"empty", QByteArray()},
+            {"blank", QByteArray(" \n\t\n")},
+            {"comments only", "/* avfilter_get_by_name(\"buffer\"); */\n// avfilter_get_by_name(\"buffersink\");\n"},
+            {"no filter looked up", QByteArray("int main(void) { return 0; }\n")},
+            {"a zmq filter", open + "   f = avfilter_get_by_name(\"zmq\");\n" + tail},
+            {"an azmq filter", open + "   f = avfilter_get_by_name(\"azmq\");\n" + tail},
+            {"a sendcmd filter", open + "   f = avfilter_get_by_name(\"sendcmd\");\n" + tail},
+            {"an asendcmd filter", open + "   f = avfilter_get_by_name(\"asendcmd\");\n" + tail},
+            {"a zmq filter in upper case", open + "   f = avfilter_get_by_name(\"ZMQ\");\n" + tail},
+            {"a zmq filter only", "f = avfilter_get_by_name(\"zmq\");\n"},
+            {"a zmq filter after a string holding //",
+             open + "   log(\"a // b\"); f = avfilter_get_by_name(\"zmq\");\n" + tail},
+            {"a zmq filter after a comment", open + "   /* */ f = avfilter_get_by_name(\"zmq\");\n" + tail},
+            {"zmq in a parsed description",
+             open + "   avfilter_graph_parse2(e->graph, \"scale=1:1,zmq\", &in, &out);\n" + tail},
+            {"azmq in a parse_ptr description",
+             open + "   avfilter_graph_parse_ptr(e->graph, \"azmq=bind_address=tcp\\\\\\\\://*\\\\\\\\:5555\",\n"
+                    "                            &in, &out, NULL);\n" + tail},
+            {"sendcmd in a parse description",
+             open + "   avfilter_graph_parse(e->graph, \"sendcmd=f=c.txt\", in, out, NULL);\n" + tail},
+            {"zmq split across concatenated literals",
+             open + "   avfilter_graph_segment_parse(e->graph, \"z\" \"mq\", 0, &seg);\n" + tail},
+            {"a description built at run time",
+             open + "   avfilter_graph_parse2(e->graph, desc, &in, &out);\n" + tail},
+            {"a filter named at run time", open + "   f = avfilter_get_by_name(name);\n" + tail},
+            {"a filter named through a macro",
+             "#define CMD \"zmq\"\n" + open + "   f = avfilter_get_by_name(CMD);\n" + tail},
+            {"a filter named with an escape", open + "   f = avfilter_get_by_name(\"z\\x6dq\");\n" + tail},
+            {"the lookup taken by address", open + "   lookup = avfilter_get_by_name;\n" + tail},
+            {"every filter iterated", open + "   while ((f = av_filter_iterate(&it))) use(f);\n" + tail},
+            {"an unclosed lookup", open + "   f = avfilter_get_by_name(\"zmq\";\n" + tail},
+            {"avfilter_graph_send_command",
+             open + "   avfilter_graph_send_command(e->graph, \"scale\", \"w\", \"9\", NULL, 0, 0);\n" + tail},
+            {"avfilter_process_command",
+             open + "   avfilter_process_command(f, \"h\", \"9\", NULL, 0, 0);\n" + tail},
+            {"avfilter_graph_send_command taken by address",
+             open + "   send = &avfilter_graph_send_command;\n" + tail},
+            {"avfilter_graph_send_command after a comment",
+             open + "   /* x */ avfilter_graph_send_command (e->graph, t, c, a, NULL, 0, 0);\n" + tail},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!filterGraphUse(src).faults.isEmpty(), what);
+
+        const QString path = sourcePath(QStringLiteral("vendor/native/remora-frame-encoder.c"));
+        const FilterGraphUse real = filterGraphUse(readSource(path));
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        // what it uses today, in order, and no graph description at all
+        QCOMPARE(real.names, pinned);
+        QCOMPARE(real.descriptions, QStringList());
+    }
+
+    // FFmpeg's deflicker filter (vf_deflicker.c) and the filter whose source defines
+    // filter_slice_rgba_planar, colorchannelmixer (vf_colorchannelmixer.c), are named in reported,
+    // unverified libavfilter memory-safety faults, CVE-2026-135734 and CVE-2026-135735; which
+    // filter owns that function is also from the report and FFmpeg's layout, not checked against a
+    // source tree here. The host encoder's graph uses neither: every filter it looks up and every
+    // graph description it parses, read from remora-frame-encoder.c as the checkout carries it
+    // (filterGraphUse), holds neither name in any case, and the reading has no faults, so a name or
+    // description built at run time can never pass as clean.
+    void hostEncoderFilterGraphAvoidsDeflickerAndColorchannelmixer() {
+        const QStringList avoided = {QStringLiteral("deflicker"), QStringLiteral("colorchannelmixer")};
+        auto hits = [&](const FilterGraphUse &u) {
+            QStringList found;
+            for (const QString &s : u.names + u.descriptions)
+                for (const QString &f : avoided)
+                    if (s.contains(f, Qt::CaseInsensitive)) found << f;
+            return found;
+        };
+        // the reading finds what it looks for, so the real source's clean result means something
+        const QByteArray open(
+            "static void build(struct enc *e)\n{\n"
+            "   e->src = avfilter_graph_alloc_filter(e->graph, avfilter_get_by_name(\"buffer\"), \"in\");\n"
+            "   err = avfilter_graph_create_filter(&e->sink, avfilter_get_by_name(\"buffersink\"),\n"
+            "                                      \"out\", NULL, NULL, e->graph);\n");
+        const QByteArray tail("}\n");
+        const QList<std::pair<const char *, QByteArray>> clean = {
+            {"the graph alone", open + tail},
+            {"the names in comments",
+             "/* never avfilter_get_by_name(\"deflicker\") */\n" + open +
+                 "   // avfilter_graph_parse2(g, \"colorchannelmixer=rr=1\", &in, &out);\n" + tail},
+            {"the names in a log message",
+             open + "   log(\"no deflicker, no colorchannelmixer\");\n" + tail},
+            {"neighbouring filters", open + "   f = avfilter_get_by_name(\"colorspace\");\n"
+                                            "   avfilter_graph_parse2(e->graph, \"colorlevels,flicker_free\", &in, &out);\n" +
+                                         tail},
+        };
+        for (const auto &[what, src] : clean) {
+            const FilterGraphUse u = filterGraphUse(src);
+            QVERIFY2(u.faults.isEmpty(), qPrintable(QLatin1String(what) + QStringLiteral(": ") +
+                                                    u.faults.join(QStringLiteral("; "))));
+            QVERIFY2(hits(u).isEmpty(), what);
+        }
+
+        // each filter, however it reaches the graph, is both found and a fault naming it
+        const QList<std::tuple<const char *, QString, QByteArray>> used = {
+            {"a deflicker filter", QStringLiteral("deflicker"),
+             open + "   f = avfilter_get_by_name(\"deflicker\");\n" + tail},
+            {"a colorchannelmixer filter", QStringLiteral("colorchannelmixer"),
+             open + "   f = avfilter_get_by_name(\"colorchannelmixer\");\n" + tail},
+            {"a deflicker filter in upper case", QStringLiteral("deflicker"),
+             open + "   f = avfilter_get_by_name(\"DEFLICKER\");\n" + tail},
+            {"a colorchannelmixer filter in mixed case", QStringLiteral("colorchannelmixer"),
+             open + "   f = avfilter_get_by_name(\"ColorChannelMixer\");\n" + tail},
+            {"deflicker in a parse2 description", QStringLiteral("deflicker"),
+             open + "   avfilter_graph_parse2(e->graph, \"scale=1:1,deflicker=size=5\", &in, &out);\n" + tail},
+            {"colorchannelmixer in a parse_ptr description", QStringLiteral("colorchannelmixer"),
+             open + "   avfilter_graph_parse_ptr(e->graph, \"colorchannelmixer=rr=0.5\",\n"
+                    "                            &in, &out, NULL);\n" + tail},
+            {"deflicker in a parse description", QStringLiteral("deflicker"),
+             open + "   avfilter_graph_parse(e->graph, \"[in]deflicker[out]\", in, out, NULL);\n" + tail},
+            {"deflicker split across concatenated literals", QStringLiteral("deflicker"),
+             open + "   avfilter_graph_parse2(e->graph, \"scale=1:1,def\"\n"
+                    "                         \"licker\", &in, &out);\n" + tail},
+            {"colorchannelmixer split across concatenated literals", QStringLiteral("colorchannelmixer"),
+             open + "   avfilter_graph_segment_parse(e->graph, \"colorchannel\" \"mixer\", 0, &seg);\n" + tail},
+        };
+        for (const auto &[what, filter, src] : used) {
+            const FilterGraphUse u = filterGraphUse(src);
+            QVERIFY2(hits(u).contains(filter), what);
+            QVERIFY2(!u.faults.filter(QStringLiteral("a %1 filter").arg(filter)).isEmpty(),
+                     qPrintable(QLatin1String(what) + QStringLiteral(": ") + u.faults.join(QStringLiteral("; "))));
+        }
+        // a name or description the reading cannot see is a fault, never a clean result
+        const QList<std::pair<const char *, QByteArray>> unseen = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("vendor/native/no-such-file.c")))},
+            {"empty", QByteArray()},
+            {"no filter looked up", QByteArray("int main(void) { return 0; }\n")},
+            {"a description built at run time",
+             open + "   avfilter_graph_parse2(e->graph, desc, &in, &out);\n" + tail},
+            {"a filter named at run time", open + "   f = avfilter_get_by_name(name);\n" + tail},
+            {"a filter named through a macro",
+             "#define F \"deflicker\"\n" + open + "   f = avfilter_get_by_name(F);\n" + tail},
+            {"every filter iterated", open + "   while ((f = av_filter_iterate(&it))) use(f);\n" + tail},
+        };
+        for (const auto &[what, src] : unseen)
+            QVERIFY2(!filterGraphUse(src).faults.isEmpty(), what);
+
+        const QString path = sourcePath(QStringLiteral("vendor/native/remora-frame-encoder.c"));
+        const FilterGraphUse real = filterGraphUse(readSource(path));
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QVERIFY2(hits(real).isEmpty(), qPrintable(path + QStringLiteral(": ") + hits(real).join(QStringLiteral(", "))));
+    }
+
     // FFmpeg's VDPAU hwaccel is a backend the host decoder never selects: pin that its hardware
     // device candidates, read from remora-frame-decoder.c as the checkout carries it (not a copy),
     // never include AV_HWDEVICE_TYPE_VDPAU. Nothing is built, opened or initialised. The candidates
@@ -1720,6 +2237,175 @@ private slots:
         QVERIFY2(realAdded.types.contains(QStringLiteral("VDPAU")), qPrintable(line));
         QVERIFY2(realAdded.faults.contains(QStringLiteral("VDPAU is a device candidate")),
                  qPrintable(realAdded.faults.join(QStringLiteral("; "))));
+    }
+
+    // The host decoder's get_format callback (pick_vaapi in remora-frame-decoder.c, read as the
+    // checkout carries it) never accepts AV_PIX_FMT_VDPAU: it returns only AV_PIX_FMT_VAAPI or
+    // AV_PIX_FMT_NONE. Nothing is built, opened or initialised.
+    void nativeFrameDecoderGetFormatRefusesVdpau() {
+        const QString path = sourcePath(QStringLiteral("vendor/native/remora-frame-decoder.c"));
+        const QString text = QString::fromUtf8(readSource(path));
+        const GetFormatReading real = frameDecoderGetFormat(text.toUtf8());
+        QVERIFY2(real.faults.isEmpty(), qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QCOMPARE(real.callback, QStringLiteral("pick_vaapi"));
+        QCOMPARE(real.returns, (QStringList{QStringLiteral("AV_PIX_FMT_VAAPI"), QStringLiteral("AV_PIX_FMT_NONE")}));
+
+        // a call-shaped example in a comment changes nothing
+        const std::optional<QString> commented = insertedAfterLine(
+            text, QStringLiteral("return AV_PIX_FMT_VAAPI;"),
+            QStringLiteral("   /* if (*p == AV_PIX_FMT_VDPAU) return AV_PIX_FMT_VDPAU; */\n"
+                           "   // return *p;\n"));
+        QVERIFY(commented);
+        const GetFormatReading clean = frameDecoderGetFormat(commented->toUtf8());
+        QVERIFY2(clean.faults.isEmpty(), qPrintable(clean.faults.join(QStringLiteral("; "))));
+
+        // the real source, in memory only, changed to let another format through
+        const QList<std::pair<const char *, std::optional<QString>>> variants = {
+            {"accepts VDPAU",
+             insertedAfterLine(text, QStringLiteral("return AV_PIX_FMT_VAAPI;"),
+                               QStringLiteral("      else if (*p == AV_PIX_FMT_VDPAU)\n         return *p;\n"))},
+            {"returns VDPAU", replacedOnce(text, QStringLiteral("return AV_PIX_FMT_VAAPI;"),
+                                           QStringLiteral("return AV_PIX_FMT_VDPAU;"))},
+            {"falls back to the first offered format",
+             replacedOnce(text, QStringLiteral("return AV_PIX_FMT_NONE;"), QStringLiteral("return fmts[0];"))},
+        };
+        for (const auto &[what, src] : variants) {
+            QVERIFY2(src, what);
+            QVERIFY2(!frameDecoderGetFormat(src->toUtf8()).faults.isEmpty(), what);
+        }
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("vendor/native/no-such-file.c")))},
+            {"empty", QByteArray()},
+            {"no callback set", "static int f(void) { return 0; }\n"},
+            {"a callback with no definition", "void s(AVCodecContext *c) { c->get_format = pick; }\n"},
+            {"a callback set only in a comment", "/* c->get_format = pick; */\nstatic int pick(void) { return 0; }\n"},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!frameDecoderGetFormat(src).faults.isEmpty(), what);
+    }
+
+    // The desktop mirror's get_format callback (pickPixelFormat in src/mirror/Decoder.cpp, read as
+    // the checkout carries it) never accepts AV_PIX_FMT_VDPAU: it returns only the format held in
+    // hwPixFmt_ (CUDA, D3D11 or VA-API, set in Decoder::tryHwDevice) or the first offered format not
+    // flagged AV_PIX_FMT_FLAG_HWACCEL. Nothing is built, opened or initialised.
+    void mirrorDecoderGetFormatRefusesVdpau() {
+        const QString path = sourcePath(QStringLiteral("src/mirror/Decoder.cpp"));
+        const QString text = QString::fromUtf8(readSource(path));
+        const GetFormatReading real = mirrorGetFormat(text.toUtf8());
+        QVERIFY2(real.faults.isEmpty(), qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QCOMPARE(real.callback, QStringLiteral("pickPixelFormat"));
+        QVERIFY2(!real.returns.isEmpty(), qPrintable(path));
+
+        const QString wantLine = QStringLiteral("if (*f == want) return *f;");
+        const QString skipLine = QStringLiteral("if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) break;");
+        const QString cudaLine = QStringLiteral("case AV_HWDEVICE_TYPE_CUDA: hwPixFmt_ = AV_PIX_FMT_CUDA; break;");
+
+        // a call-shaped example in a comment changes nothing
+        const std::optional<QString> commented = insertedAfterLine(
+            text, wantLine,
+            QStringLiteral("    // if (*f == AV_PIX_FMT_VDPAU) return *f;\n"
+                           "    /* hwPixFmt_ = AV_PIX_FMT_VDPAU; return fmts[0]; */\n"));
+        QVERIFY(commented);
+        const GetFormatReading clean = mirrorGetFormat(commented->toUtf8());
+        QVERIFY2(clean.faults.isEmpty(), qPrintable(clean.faults.join(QStringLiteral("; "))));
+
+        // the real source, in memory only, changed to let another format through
+        const QList<std::pair<const char *, std::optional<QString>>> variants = {
+            {"accepts VDPAU when offered",
+             insertedAfterLine(text, wantLine, QStringLiteral("        if (*f == AV_PIX_FMT_VDPAU) return *f;\n"))},
+            // VDPAU not named: the returns alone must catch it
+            {"accepts any offered format, in braces",
+             insertedAfterLine(text, wantLine, QStringLiteral("        if (*f != want) { return *f; }\n"))},
+            {"holds VDPAU as its wanted format",
+             insertedAfterLine(text, cudaLine,
+                               QStringLiteral("        case 2: hwPixFmt_ = AV_PIX_FMT_VDPAU; break;\n"))},
+            {"drops the hwaccel skip", replacedOnce(text, skipLine, QStringLiteral("if (d) break;"))},
+            {"falls back to the first offered format",
+             replacedOnce(text, QStringLiteral("return *sw;"), QStringLiteral("return fmts[0];"))},
+            {"wants a format not from its opaque",
+             replacedOnce(text, QStringLiteral("ctx_->opaque = &hwPixFmt_;"), QStringLiteral("ctx_->opaque = &other_;"))},
+        };
+        for (const auto &[what, src] : variants) {
+            QVERIFY2(src, what);
+            QVERIFY2(!mirrorGetFormat(src->toUtf8()).faults.isEmpty(), what);
+        }
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("src/mirror/no-such-file.cpp")))},
+            {"empty", QByteArray()},
+            {"no callback set", "static int f() { return 0; }\n"},
+            {"a callback with no definition", "void s() { ctx_->get_format = &pick; }\n"},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!mirrorGetFormat(src).faults.isEmpty(), what);
+    }
+
+    // Remora never uses the Qt Multimedia types a reported (unverified) CVE-2026-118968 names for
+    // crafted WAV input: QSoundEffect, QAudioDecoder, QAudioEngine, QSpatialSound, QAmbientSound.
+    // Every file under src/ as the checkout carries it is read, comments dropped; one that names
+    // any of them, or a tree too small to be the real one, fails. Nothing is played or decoded.
+    void srcNeverUsesQtMultimediaWavTypes() {
+        // the reading finds what it looks for, so the real tree's clean result means something
+        for (const QString &t : kWavAudioTypes) {
+            const QString h = t.toLower() + QStringLiteral(".h");
+            const QList<QString> uses = {
+                QStringLiteral("#include <%1>\n").arg(t),
+                QStringLiteral("#include <QtMultimedia/%1>\n").arg(h),
+                QStringLiteral("#include \"%1\"\n").arg(h),
+                QStringLiteral("    %1 fx;\n").arg(t),
+                QStringLiteral("auto *p = new %1(this);\n").arg(t),
+                QStringLiteral("std::unique_ptr<%1> p_;\n").arg(t),
+                QStringLiteral("connect(a, &%1::finished, this, f);\n").arg(t),
+                QStringLiteral("const char *u = \"a//b\"; %1 fx;\n").arg(t),
+                QStringLiteral("/* */ %1 fx; // after a comment\n").arg(t),
+            };
+            for (const QString &use : uses)
+                QVERIFY2(wavAudioTypesIn(use) == QStringList{t}, qPrintable(use));
+            // what is not a use: a comment, or a longer identifier that only contains the name
+            const QList<QString> clean = {
+                QStringLiteral("// %1 fx;\n").arg(t),
+                QStringLiteral("/* %1\n   fx; */ int x;\n").arg(t),
+                QStringLiteral("int %1Count = 0;\n").arg(t),
+                QStringLiteral("My%1 fx;\n").arg(t),
+                QStringLiteral("Q_%1 fx;\n").arg(t),
+                QStringLiteral("#include \"my%1\"\n").arg(h),
+                QStringLiteral("#include <%1pp>\n").arg(h),
+            };
+            for (const QString &c : clean)
+                QVERIFY2(wavAudioTypesIn(c).isEmpty(), qPrintable(c));
+        }
+        // what remora_mirror does use is not one of them
+        QVERIFY(wavAudioTypesIn(QStringLiteral("#include <QAudioSink>\nQAudioSink *s; QMediaDevices d;\n"))
+                    .isEmpty());
+        // several in one text are each reported
+        QCOMPARE(wavAudioTypesIn(QStringLiteral("QSpatialSound a; QAudioEngine e;\nQAmbientSound b;\n")),
+                 (QStringList{QStringLiteral("QSpatialSound"), QStringLiteral("QAudioEngine"),
+                              QStringLiteral("QAmbientSound")}));
+
+        // a missing src/, or a file where it should be, yields no files, which the guard below fails
+        QVERIFY(scanTreeForWavAudioTypes(sourcePath(QStringLiteral("src/no-such-dir"))).files.isEmpty());
+        QVERIFY(scanTreeForWavAudioTypes(sourcePath(QStringLiteral("CMakeLists.txt"))).files.isEmpty());
+
+        const QString root = sourcePath(QStringLiteral("src"));
+        const TreeScan real = scanTreeForWavAudioTypes(root);
+        // the real tree, not an empty or stray one: many files, and the ones known to be there,
+        // read in full (the mirror's audio player is seen using the sink it does use)
+        QVERIFY2(real.files.size() >= 100,
+                 qPrintable(root + QStringLiteral(": only %1 files").arg(real.files.size())));
+        for (const char *known : {"main.cpp", "core/Builders.cpp", "mirror/AudioPlayer.h", "mirror/AudioPlayer.cpp"})
+            QVERIFY2(real.files.contains(QLatin1String(known)), qPrintable(root + QStringLiteral(" lacks ") + known));
+        QVERIFY2(withoutComments(real.text.value(QStringLiteral("mirror/AudioPlayer.h")))
+                     .contains(QRegularExpression(QStringLiteral("\\bQAudioSink\\b"))),
+                 qPrintable(root + QStringLiteral("/mirror/AudioPlayer.h was not read")));
+        QVERIFY2(real.unreadable.isEmpty(),
+                 qPrintable(QStringLiteral("unreadable: ") + real.unreadable.join(QStringLiteral(", "))));
+        QVERIFY2(real.hits.isEmpty(), qPrintable(root + QStringLiteral(": ") + real.hits.join(QStringLiteral("; "))));
+
+        // the real tree, in memory only, with one of the types added to a real file, is flagged
+        for (const QString &t : kWavAudioTypes) {
+            const QString added = real.text.value(QStringLiteral("mirror/AudioPlayer.cpp")) +
+                                  QStringLiteral("\nstatic %1 *unused = nullptr;\n").arg(t);
+            QVERIFY2(wavAudioTypesIn(added) == QStringList{t}, qPrintable(t));
+        }
     }
 
     // Whatever a profile's video_codec says, the argv Remora builds for the encoder names a codec

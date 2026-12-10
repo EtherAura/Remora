@@ -350,7 +350,10 @@ private slots:
         qunsetenv("REMORA_GUEST_VIDEO_PROTOTYPE");
         QVERIFY(!fixture(QStringLiteral("guest_console_xsave_panic.txt")).isEmpty());
     }
-    void init() { forget(); }
+    void init() {
+        forget();
+        qputenv("REMORA_GUEST_IMAGE_DIR", image_.path().toLocal8Bit());
+    }
     void cleanup() { forget(); }
 
     // Before the first Connect there is an image to start from and nothing else, and the runner
@@ -443,6 +446,7 @@ private slots:
         const qint64 took = t.elapsed();
         QVERIFY(!r.ok);
         QVERIFY2(r.detail.startsWith(QLatin1String(
+                     "guest start failed at step \"Docker reachable\": "
                      "SSH and Docker did not become ready in the Linux guest within")),
                  qPrintable(r.detail));
         QVERIFY2(r.stderrTail.contains(QLatin1String("SSH/Docker: Cannot connect to the Docker "
@@ -476,6 +480,9 @@ private slots:
         }
         QVERIFY2(spent <= budget + 50, qPrintable(QString::number(spent)));
         QVERIFY2(took < budget + 2000, qPrintable(QString::number(took)));
+        QVERIFY2(r.detail.startsWith(QLatin1String("guest start failed at step \"SSH reachable\": "
+                                                   "SSH and Docker did not become ready")),
+                 qPrintable(r.detail));
         QVERIFY2(r.stderrTail.contains(QLatin1String(
                      "The SSH and Docker readiness check timed out.")),
                  qPrintable(r.stderrTail));
@@ -512,9 +519,16 @@ private slots:
         sp.qemuOpensMonitor = false;
         sp.alive = {false};
         sp.qemuLogTail = qemuLog;
-        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), {});
+        Log log;
+        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), log.sink());
         QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QLatin1String("guest start failed at step \"QEMU started\": ")),
+                 qPrintable(r.detail));
         QVERIFY2(r.detail.contains(expected), qPrintable(r.detail));
+        // The steps before it passed and said so; QEMU's own never did.
+        QVERIFY(log.says(QStringLiteral("guest start: guest files present: ok")));
+        QVERIFY(log.says(QStringLiteral("guest start: guest disks and keys ready: ok")));
+        QVERIFY(!log.says(QStringLiteral("guest start: QEMU started: ok")));
         QCOMPARE(r.stderrTail, qemuLog.trimmed());
         QCOMPARE(sp.qemuStarts.size(), 1);
         QCOMPARE(sp.probes(), 0);
@@ -537,7 +551,8 @@ private slots:
         t.start();
         const StepResult r = GuestVm(sp, 60000).ensureRunning(guestConfig(), {});
         QVERIFY(!r.ok);
-        QCOMPARE(r.detail, QStringLiteral("the guest stopped while booting"));
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"SSH reachable\": "
+                                          "the guest stopped while booting"));
         QVERIFY(t.elapsed() < 10000);
         QCOMPARE(sp.probes(), 1);
         QVERIFY(r.stderrTail.contains(QLatin1String("SSH/Docker: ssh: connect to host")));
@@ -580,7 +595,8 @@ private slots:
         const StepResult r =
             GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
         QVERIFY(!r.ok);
-        QCOMPARE(r.detail, QStringLiteral("the Linux guest still panicked during CPU "
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"SSH reachable\": "
+                                          "the Linux guest still panicked during CPU "
                                           "initialization with XSAVE disabled"));
         QVERIFY(r.stderrTail.contains(QLatin1String("fpu__init_system_xstate+0x1507/0x1630")));
         QCOMPARE(sp.qemuStarts.size(), 2);
@@ -607,6 +623,9 @@ private slots:
         sp.hasSsh = false;
         const StepResult r = GuestVm(sp).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
         QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QLatin1String(
+                     "guest start failed at step \"OpenSSH Client present\": ")),
+                 qPrintable(r.detail));
         QVERIFY2(r.detail.contains(QLatin1String("needs the OpenSSH Client")), qPrintable(r.detail));
         QVERIFY(sp.calls.isEmpty());
         QVERIFY(!QFileInfo::exists(GuestVm::stateDir() + QStringLiteral("/state.json")));
@@ -632,6 +651,142 @@ private slots:
         QVERIFY(h.has_value());
         QCOMPARE(h->sshPort, moved);
         QVERIFY(GuestVm(sp).status().running);
+    }
+
+    // Issue #7: a start reports each step as it passes, in the order it runs them, and on Windows
+    // the OpenSSH check comes first under the same scheme.
+    void startReportsEachStepInOrder_data() {
+        QTest::addColumn<bool>("windows");
+        QTest::newRow("linux") << false;
+        QTest::newRow("windows") << true;
+    }
+    void startReportsEachStepInOrder() {
+        QFETCH(bool, windows);
+        GuestSpawner sp;
+        if (windows) sp.os = LocalOs::Windows;
+        reserveBlock();
+        int asked = 0;
+        sp.probe = [&asked](int) { return ++asked <= 2 ? kRefused : kDockerUp; };
+        Log log;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (kvm)"));  // unchanged on success
+        QStringList steps;
+        for (const QString &l : log.lines)
+            if (l.startsWith(QLatin1String("guest start: "))) steps << l;
+        QStringList expected;
+        if (windows) expected << QStringLiteral("guest start: OpenSSH Client present: ok");
+        expected << QStringLiteral("guest start: guest files present: ok (%1)")
+                        .arg(QDir::toNativeSeparators(image_.path()))
+                 << QStringLiteral("guest start: guest disks and keys ready: ok")
+                 << QStringLiteral("guest start: QEMU started: ok (pid 4242)")
+                 << QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_)
+                 << QStringLiteral("guest start: Docker reachable: ok");
+        QCOMPARE(steps, expected);
+        // Each line came as its step passed: SSH only once a probe reached the guest's shell,
+        // after the refusals of the booting guest.
+        QCOMPARE(sp.probes(), 3);
+    }
+
+    // A guest an earlier process left running skips the steps that start one and says so.
+    void runningGuestReportsItsStepsToo() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        Log log;
+        const StepResult r = GuestVm(sp).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QStringList steps;
+        for (const QString &l : log.lines)
+            if (l.startsWith(QLatin1String("guest start: "))) steps << l;
+        QCOMPARE(steps, (QStringList{
+            QStringLiteral("guest start: QEMU started: ok (already running, pid 7331)"),
+            QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_),
+            QStringLiteral("guest start: Docker reachable: ok")}));
+    }
+
+    // An install without the guest's files (or with something else under their names) fails at
+    // that step, names the missing file, and starts nothing.
+    void missingGuestFilesNameTheStep_data() {
+        QTest::addColumn<QString>("missing");
+        QTest::addColumn<bool>("asDirectory");
+        for (const char *f : {"vmlinuz", "system.qcow2", "cmdline", "manifest.txt"})
+            QTest::newRow(f) << QString::fromLatin1(f) << false;
+        QTest::newRow("vmlinuz is a directory") << QStringLiteral("vmlinuz") << true;
+        QTest::newRow("no image directory at all") << QString() << false;
+    }
+    void missingGuestFilesNameTheStep() {
+        QFETCH(QString, missing);
+        QFETCH(bool, asDirectory);
+        QTemporaryDir other;
+        QVERIFY(other.isValid());
+        QString dir = other.path();
+        if (missing.isEmpty()) {
+            dir += QStringLiteral("/not-there");
+        } else {
+            for (const char *f : {"vmlinuz", "system.qcow2", "cmdline", "manifest.txt"}) {
+                const QString name = QString::fromLatin1(f);
+                if (name == missing) {
+                    if (asDirectory) QVERIFY(QDir(dir).mkdir(name));
+                    continue;
+                }
+                QVERIFY(QFile::copy(image_.filePath(name), other.filePath(name)));
+            }
+        }
+        qputenv("REMORA_GUEST_IMAGE_DIR", dir.toLocal8Bit());
+        GuestSpawner sp;
+        reserveBlock();
+        Log log;
+        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QLatin1String(
+                     "guest start failed at step \"guest files present\": "
+                     "Remora's Linux guest is not installed: ")),
+                 qPrintable(r.detail));
+        QVERIFY2(r.detail.contains(QStringLiteral(" has no %1.")
+                                       .arg(missing.isEmpty() ? QStringLiteral("vmlinuz") : missing)),
+                 qPrintable(r.detail));
+        QVERIFY(!log.says(QStringLiteral("guest start: guest files present: ok")));
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QVERIFY(sp.calls.isEmpty());  // no keys made, no disks made
+        QCOMPARE(sp.probes(), 0);
+    }
+
+    // No shell in the guest before the time limit fails at "SSH reachable", whichever way SSH
+    // fails; a guest whose shell answers but whose Docker does not fails at "Docker reachable".
+    void waitNamesTheStepItEndedOn_data() {
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("err");
+        QTest::addColumn<QString>("step");
+        QTest::newRow("refused") << 255 << kRefused.stderrTail << QStringLiteral("SSH reachable");
+        QTest::newRow("hung") << 124 << QString() << QStringLiteral("SSH reachable");
+        QTest::newRow("ssh not runnable") << 127 << QStringLiteral("failed to start ssh")
+                                          << QStringLiteral("SSH reachable");
+        QTest::newRow("no daemon") << 1 << kNoDaemon.stderrTail << QStringLiteral("Docker reachable");
+        QTest::newRow("no docker in the guest") << 127 << QStringLiteral("sh: docker: not found")
+                                                << QStringLiteral("Docker reachable");
+    }
+    void waitNamesTheStepItEndedOn() {
+        QFETCH(int, rc);
+        QFETCH(QString, err);
+        QFETCH(QString, step);
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [rc, err](int) { return ProcResult{rc, {}, err}; };
+        Log log;
+        const int budget = 300;
+        QElapsedTimer t;
+        t.start();
+        const StepResult r = GuestVm(sp, budget).ensureRunning(guestConfig(), log.sink());
+        QVERIFY(!r.ok);
+        QVERIFY2(t.elapsed() < budget + 2000, qPrintable(QString::number(t.elapsed())));
+        QVERIFY2(r.detail.startsWith(QStringLiteral("guest start failed at step \"%1\": SSH and "
+                                                    "Docker did not become ready").arg(step)),
+                 qPrintable(r.detail));
+        QVERIFY(log.says(QStringLiteral("guest start: QEMU started: ok (pid 4242)")));
+        QCOMPARE(log.says(QStringLiteral("guest start: SSH reachable: ok")),
+                 step == QLatin1String("Docker reachable"));
+        QVERIFY(!log.says(QStringLiteral("guest start: Docker reachable: ok")));
+        QCOMPARE(sp.qemuStarts.size(), 1);
     }
 };
 

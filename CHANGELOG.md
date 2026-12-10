@@ -7,10 +7,17 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.5] - 2026-12-10
+
 ### Fixed
 
 - The phone app declares Android 17's local network permission, so it keeps reaching the computer
   once it targets Android 17, where an app without it has its local network traffic dropped.
+- `remora guest start` shows each step of starting Remora's Linux guest as it passes (guest files
+  present, guest disks and keys ready, QEMU started with its pid, SSH reachable, Docker reachable,
+  and on Windows the OpenSSH Client check first). A start that fails names the step it failed at,
+  as in `guest start failed at step "SSH reachable": ...`, and exits non-zero. It no longer
+  ends without saying why.
 
 ## [2026.12.4] - 2026-12-09
 
@@ -1026,7 +1033,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.4...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.5...HEAD
+[2026.12.5]: https://github.com/EtherAura/Remora/compare/v2026.12.4...v2026.12.5
 [2026.12.4]: https://github.com/EtherAura/Remora/compare/v2026.12.3...v2026.12.4
 [2026.12.3]: https://github.com/EtherAura/Remora/compare/v2026.12.2...v2026.12.3
 [2026.12.2]: https://github.com/EtherAura/Remora/compare/v2026.12.1...v2026.12.2

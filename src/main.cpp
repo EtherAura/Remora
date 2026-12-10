@@ -940,10 +940,19 @@ static int cmdGuest(const QStringList &a, QTextStream &out) {
     const LineSink log = [](const QString &, const QString &text) {
         QTextStream(stderr) << text << '\n';
     };
+    // A failure always says something and always exits non-zero, even one that came back without
+    // words of its own: a silent return is what left a failed start undiagnosable.
     const auto report = [&out](const StepResult &r) {
-        out << r.detail << '\n';
-        if (!r.ok && !r.stderrTail.isEmpty()) out << r.stderrTail << '\n';
-        return r.ok ? 0 : 1;
+        if (r.ok) {
+            out << r.detail << '\n';
+            return 0;
+        }
+        out << (r.detail.trimmed().isEmpty() ? QStringLiteral("failed, with no reason given")
+                                             : r.detail)
+            << '\n';
+        if (!r.stderrTail.isEmpty()) out << r.stderrTail << '\n';
+        out.flush();
+        return 1;
     };
     if (sub == QLatin1String("status")) {
         const GuestVm::Status st = guest.status();

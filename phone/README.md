@@ -76,3 +76,21 @@ It needs Android 10 or later. A build is signed with your debug key. Each releas
 signed with the release key instead (`.github/workflows/release.yml`, the key's certificate pinned
 by `release-cert.sha256`), and Android updates neither with the other: uninstall one before
 installing the other.
+
+## If the phone refuses the APK
+
+Where Google's developer verification is enforced, a certified Android phone may refuse to install
+an APK whose developer or signing key is not registered with Google, whichever way the APK was
+downloaded. Android may offer its own way to allow such an install.
+
+Installing over a USB debugging connection is not affected. Turn on *USB debugging* in the phone's
+*Developer options*, connect the phone to the computer, accept the prompt to allow debugging, and
+install from the computer:
+
+```
+adb install -r remora-phone.apk
+```
+
+It is the same command as under Building, there with a self-built APK's path,
+`phone/out/remora-phone.apk`. The signing key still decides updates, as above: a build signed with
+your debug key and a release's app do not update each other.
