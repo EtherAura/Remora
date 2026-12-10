@@ -850,6 +850,30 @@ private slots:
         QCOMPARE(indexZip(buildZip({{"x", "y", 0, 0x1}})).entries.value(0).method, quint16(0xFFFF));
     }
 
+    void zipIndexChecksEndRecordCommentLength() {
+        const QByteArray desc = "1080 360 60\nc 1 0 part0\n";
+        QByteArray fakeEnd = buildZip({});
+        QCOMPARE(fakeEnd.size(), 22);
+        fakeEnd[20] = '\x01';  // Claims one comment byte beyond the archive.
+
+        for (const QByteArray &comment : {fakeEnd, fakeEnd + "\nextra", QByteArray(0xFFFF, 'x')}) {
+            const QByteArray zip = buildZip({{"desc.txt", desc}}, false, comment);
+            const ZipIndex idx = indexZip(zip);
+            QVERIFY2(idx.error.isEmpty(), qPrintable(idx.error));
+            QCOMPARE(idx.entries.size(), 1);
+            const ZipEntry &entry = idx.entries[0];
+            QCOMPARE(entry.name, QStringLiteral("desc.txt"));
+            QCOMPARE(entry.method, quint16(0));
+            QCOMPARE(zip.mid(entry.offset, entry.size), desc);
+        }
+
+        QByteArray truncated = buildZip({{"desc.txt", desc}}, false, "ordinary comment");
+        truncated.chop(1);
+        const ZipIndex idx = indexZip(truncated);
+        QVERIFY(!idx.error.isEmpty());
+        QVERIFY(idx.entries.isEmpty());
+    }
+
     // A truncated pull or a stray file must fail as an error, not read past the end.
     void zipIndexRefusesDamage() {
         const QByteArray zip = buildZip({{"desc.txt", "1080 360 60\n"}, {"a.png", "png"}});

@@ -82,10 +82,11 @@ ZipIndex indexZip(QByteArrayView zip) {
     };
     const qint64 n = zip.size();
     // The end-of-central-directory record is the last 22 bytes, unless a comment (up to 64 KiB)
-    // follows it — so scan back over at most that far for its signature.
+    // follows it. A signature inside that comment can look like a record, so check where the
+    // candidate's declared comment ends.
     qint64 eocd = -1;
     for (qint64 at = n - 22; at >= 0 && at >= n - 22 - 0xFFFF; --at)
-        if (le(zip, at, 4) == 0x06054b50) {
+        if (le(zip, at, 4) == 0x06054b50 && le(zip, at + 20, 2) == n - at - 22) {
             eocd = at;
             break;
         }

@@ -440,6 +440,41 @@ private slots:
         QVERIFY(!s.contains(QStringLiteral("addons")));
     }
 
+    // bd remora-z84a — data_sync_dir= is read and written like data_base_dir=: an absent key
+    // stays unset (the resolver owns the default), a set one survives, unset deletes the key, and
+    // [Defaults] carries it to a profile that does not say otherwise.
+    void dataSyncDirRoundTripsAndAbsentStaysUnset() {
+        QTemporaryDir dir;
+        const QString path = rc(dir);
+        RemoraConfig c;
+        c.backend.dataDir = QStringLiteral("/tmp/remora-a");
+        saveInstance(path, QStringLiteral("x"), c);
+        RemoraConfig l = loadInstance(path, QStringLiteral("x"));
+        QVERIFY(!l.backend.dataSyncDir.has_value());
+        QCOMPARE(l.backend.dataDir, c.backend.dataDir);
+
+        c.backend.dataSyncDir = QStringLiteral("/srv/durable a,b");
+        saveInstance(path, QStringLiteral("x"), c);
+        l = loadInstance(path, QStringLiteral("x"));
+        QCOMPARE(l.backend.dataSyncDir, c.backend.dataSyncDir);
+
+        c.backend.dataSyncDir.reset();
+        saveInstance(path, QStringLiteral("x"), c);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.beginGroup(QStringLiteral("Instance-x"));
+            QVERIFY(!s.contains(QStringLiteral("data_sync_dir")));
+        }
+        QVERIFY(!loadInstance(path, QStringLiteral("x")).backend.dataSyncDir.has_value());
+
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(QStringLiteral("Defaults/data_sync_dir"), QStringLiteral("/srv/shared"));
+        }
+        QCOMPARE(loadInstance(path, QStringLiteral("x")).backend.dataSyncDir,
+                 std::optional<QString>(QStringLiteral("/srv/shared")));
+    }
+
     // saveInstance and loadInstance each name every key by hand, in two independent lists, so a
     // typo or a missing line in either one drops that setting on the next GUI save. Every
     // persisted field gets its own distinct non-default value, so a dropped key comes back unset
@@ -455,6 +490,7 @@ private slots:
         c.backend.sshHost = QStringLiteral("ssh-host-value");
         c.backend.dataDir = QStringLiteral("/srv/data-dir");
         c.backend.dataBaseDir = QStringLiteral("/srv/data-base-dir");
+        c.backend.dataSyncDir = QStringLiteral("/srv/data-sync-dir");
         c.backend.hostAdbPort = 1001;
         c.backend.adbBindAddress = QStringLiteral("10.0.0.2");
         c.backend.guestAccel = QStringLiteral("tcg");
@@ -581,6 +617,7 @@ private slots:
         QCOMPARE(l.backend.sshHost, c.backend.sshHost);
         QCOMPARE(l.backend.dataDir, c.backend.dataDir);
         QCOMPARE(l.backend.dataBaseDir, c.backend.dataBaseDir);
+        QCOMPARE(l.backend.dataSyncDir, c.backend.dataSyncDir);
         QCOMPARE(l.backend.hostAdbPort, c.backend.hostAdbPort);
         QCOMPARE(l.backend.adbBindAddress, c.backend.adbBindAddress);
         QCOMPARE(l.backend.guestAccel, c.backend.guestAccel);

@@ -3,6 +3,7 @@
 
 #include "TestPlatform.h"
 #include "core/Backend.h"
+#include "core/GpuMemory.h"
 #include "core/ManagedHost.h"
 #include "core/Parsers.h"
 
@@ -17,6 +18,45 @@ static QString fx(const QString &name) {
 class TestParsers : public QObject {
     Q_OBJECT
 private slots:
+    void gpuMemoryRejectsInvalidReadings() {
+        using gpumem::fromAmdgpuBytes;
+        using gpumem::parseNvidiaSmi;
+
+        QVERIFY(!parseNvidiaSmi("512").has_value());
+        QVERIFY(!parseNvidiaSmi(",1024").has_value());
+        QVERIFY(!parseNvidiaSmi("512,").has_value());
+        QVERIFY(!parseNvidiaSmi("512,1024,2048").has_value());
+        QVERIFY(!parseNvidiaSmi("512 MiB,1024").has_value());
+        QVERIFY(!parseNvidiaSmi("512,1024 MiB").has_value());
+        QVERIFY(!parseNvidiaSmi("512,10\n24").has_value());
+        QVERIFY(!parseNvidiaSmi("512,\n1024").has_value());
+        QVERIFY(!parseNvidiaSmi("-1,1024").has_value());
+        QVERIFY(!parseNvidiaSmi("0,0").has_value());
+        QVERIFY(!parseNvidiaSmi("1025,1024").has_value());
+
+        const auto nvidia = parseNvidiaSmi(" \t512 , 1024 \r\n");
+        QVERIFY(nvidia.has_value());
+        QCOMPARE(nvidia->usedMiB, qint64(512));
+        QCOMPARE(nvidia->totalMiB, qint64(1024));
+
+        const QString usedBytes = QStringLiteral("536870913");
+        const QString totalBytes = QStringLiteral("1073741824");
+        QVERIFY(!fromAmdgpuBytes("", totalBytes).has_value());
+        QVERIFY(!fromAmdgpuBytes(usedBytes, "").has_value());
+        QVERIFY(!fromAmdgpuBytes("unknown", totalBytes).has_value());
+        QVERIFY(!fromAmdgpuBytes(usedBytes, "1073741824 bytes").has_value());
+        QVERIFY(!fromAmdgpuBytes("536870\n913", totalBytes).has_value());
+        QVERIFY(!fromAmdgpuBytes("-1", totalBytes).has_value());
+        QVERIFY(!fromAmdgpuBytes("0", "0").has_value());
+        QVERIFY(!fromAmdgpuBytes("0", "-1").has_value());
+        QVERIFY(!fromAmdgpuBytes("1073741825", totalBytes).has_value());
+
+        const auto amd = fromAmdgpuBytes("536870913\n", "1073741824\n");
+        QVERIFY(amd.has_value());
+        QCOMPARE(amd->usedMiB, qint64(512));
+        QCOMPARE(amd->totalMiB, qint64(1024));
+    }
+
     void bootCompleted() {
         QVERIFY(parseBootCompleted(fx("getprop_boot.txt")) == std::optional<bool>(true));
         QVERIFY(parseBootCompleted(QStringLiteral("1\r\n")) == std::optional<bool>(true));

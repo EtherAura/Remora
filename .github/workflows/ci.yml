@@ -6,7 +6,7 @@ name: CI
 # here rather than a green badge over untested code.
 on:
   push:
-    branches: [main]
+    branches: [main, "lane-ci/**"]
   pull_request:
   workflow_dispatch:
 

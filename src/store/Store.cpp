@@ -98,6 +98,7 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("container_name")) c.backend.containerName = s.value("container_name").toString();
         if (has("data_dir")) c.backend.dataDir = s.value("data_dir").toString();
         if (has("data_base_dir")) c.backend.dataBaseDir = s.value("data_base_dir").toString();
+        if (has("data_sync_dir")) c.backend.dataSyncDir = s.value("data_sync_dir").toString();
         if (has("host_adb_port")) c.backend.hostAdbPort = s.value("host_adb_port").toInt();
         if (has("adb_bind")) c.backend.adbBindAddress = s.value("adb_bind").toString().trimmed();
         if (has("guest_accel")) c.backend.guestAccel = s.value("guest_accel").toString().trimmed();
@@ -299,6 +300,7 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wStr("container_name", c.backend.containerName);
     wStr("data_dir", c.backend.dataDir);
     wStr("data_base_dir", c.backend.dataBaseDir);
+    wStr("data_sync_dir", c.backend.dataSyncDir);
     wInt("host_adb_port", c.backend.hostAdbPort);
     wStr("adb_bind", c.backend.adbBindAddress);
     wStr("guest_accel", c.backend.guestAccel);

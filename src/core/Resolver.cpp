@@ -1,9 +1,11 @@
 #include "core/Resolver.h"
 #include "core/ManagedHost.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QRegularExpression>
 
+#include "core/Builders.h"
 #include "core/Features.h"
 #include "core/Gating.h"
 #include "core/ImageBuild.h"
@@ -14,6 +16,22 @@ namespace remora {
 template <class T>
 static T pick(const std::optional<T> &v, T def) {
     return v.has_value() ? *v : def;
+}
+
+// The default durable half of a volatile data dir (bd remora-z84a): one directory per LIVE dir
+// under ~/.remora-data-sync. Keyed on the data dir because that is the one path two instances can
+// never share (Exclusion refuses it), while the resolver never sees the profile name and two
+// profiles may well resolve the same container name. The readable part is the folded path's slug,
+// capped so a long path still makes a legal file name; the hash of the folded path makes it
+// unique, since "/tmp/a-b" and "/tmp/a/b" slug alike. "/tmp/x/" and "/tmp/x" are one live dir and
+// share one durable dir.
+static QString defaultDataSyncDir(const QString &home, const QString &dataDir) {
+    const QString folded = QDir::cleanPath(dataDir);
+    const QString hash = QString::fromLatin1(
+        QCryptographicHash::hash(folded.toUtf8(), QCryptographicHash::Sha256).toHex().left(12));
+    QString slug = profileSlug(folded).left(64);
+    while (slug.endsWith(QLatin1Char('-'))) slug.chop(1);
+    return home + QStringLiteral("/.remora-data-sync/") + slug + QLatin1Char('-') + hash;
 }
 
 bool driverHasVaEncode(const QString &drmDriver) {
@@ -468,6 +486,13 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         r.dataDir = pick(bk.dataDir, home + "/.remora-bm-data");
         // static default → naturally shared by every bare profile on this host
         r.dataBaseDir = pick(bk.dataBaseDir, home + "/.remora-data-base");
+        // A data dir under /tmp is a ramdisk, bound as it is (never rewritten to a home default)
+        // and paired with a durable dir on disk (bd remora-z84a). A blank data_sync_dir= counts as
+        // unset: an empty durable dir would quietly turn persistence off.
+        if (isVolatileDataDir(r.dataDir))
+            r.dataSyncDir = bk.dataSyncDir && !bk.dataSyncDir->trimmed().isEmpty()
+                                ? *bk.dataSyncDir
+                                : defaultDataSyncDir(home, r.dataDir);
         // No baked default: it names a shared staging tree on the DOCKER HOST, which only the
         // operator knows the layout of. Unset means companion apps are named by their own path and
         // push-app has nothing to copy to (the local docker host is already reachable).
@@ -489,6 +514,8 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         r.containerName = pick(bk.containerName, QStringLiteral("remora-remote"));
         r.dataDir = pick(bk.dataDir, QStringLiteral("~/remora-data"));  // remote shell expands ~
         r.dataBaseDir = pick(bk.dataBaseDir, QStringLiteral("~/remora-data-base"));
+        // dataSyncDir stays empty: whether /tmp on a remote docker host is a tmpfs, and where its
+        // durable half would live, is undecided (bd remora-z84a), so remote gets no sync.
         r.rezmodsDir = bk.rezmodsDir;  // as bare: no baked default, and no remorarc key sets it
         r.gpuMode = pick(g.mode, GpuMode::Guest);
         // same host-GPU path as bare, scanned over ssh on the remote docker host

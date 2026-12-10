@@ -8,7 +8,7 @@ name: Windows
 # sh when a Windows program asks for one, so only Windows can say a suite is Windows-ready.
 on:
   push:
-    branches: [main]
+    branches: [main, "lane-ci/**"]
   pull_request:
   workflow_dispatch:
 

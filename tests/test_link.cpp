@@ -82,6 +82,26 @@ private slots:
         QCOMPARE(link::parseReply(link::okReply(), &consumed)->payload, QByteArray());
     }
 
+    void replySizeLimit() {
+        const QByteArray payload(8 * 1024 * 1024, 'x');
+        const QByteArray frame = link::okReply(payload);
+        constexpr int sentinel = -1;
+        int consumed = sentinel;
+
+        const auto reply = link::parseReply(frame + "trailing", &consumed);
+        QVERIFY(reply && reply->ok);
+        QCOMPARE(reply->payload, payload);
+        QCOMPARE(consumed, frame.size());
+
+        consumed = sentinel;
+        QVERIFY(!link::parseReply(frame.chopped(1), &consumed));
+        QCOMPARE(consumed, sentinel);
+
+        consumed = sentinel;
+        QVERIFY(!link::parseReply(link::okReply(payload + 'x'), &consumed));
+        QCOMPARE(consumed, sentinel);
+    }
+
     void sources() {
         const QList<link::Source> s{
             {link::kComputerSourceId, QStringLiteral("This computer"), QStringLiteral("computer")},

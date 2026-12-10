@@ -1223,6 +1223,15 @@ struct FakeUpdateHost {
 };
 #endif
 
+// A profile that names its data dir and, optionally, its data_sync_dir (bd remora-z84a).
+static RemoraConfig withDataDir(const QString &dataDir,
+                                const std::optional<QString> &syncDir = std::nullopt) {
+    RemoraConfig c;
+    c.backend.dataDir = dataDir;
+    c.backend.dataSyncDir = syncDir;
+    return c;
+}
+
 class TestEngine : public QObject {
     Q_OBJECT
 private slots:
@@ -3337,6 +3346,91 @@ private slots:
         QCOMPARE(rc.target, QStringLiteral("localhost:5555"));
         QVERIFY(!rc.dockerNetwork.has_value());
         QVERIFY(!rc.macvlanSubnet.has_value());
+    }
+
+    // bd remora-z84a — a data dir under /tmp (a tmpfs) is bound as it is, and gets a durable dir
+    // on disk: data_sync_dir= when set, else one per data dir under ~/.remora-data-sync.
+    void volatileDataDirKeepsItsPathAndGetsADefaultDurableDir() {
+        SKIP_ON_WINDOWS(kBareHost);
+        const ResolvedConfig rc = resolve(withDataDir(QStringLiteral("/tmp/remora-a")),
+                                          Backend::Bare);
+        QCOMPARE(rc.dataDir, QStringLiteral("/tmp/remora-a"));
+        const QString prefix = QDir::homePath() + QStringLiteral("/.remora-data-sync/tmp-remora-a-");
+        QVERIFY2(rc.dataSyncDir.startsWith(prefix), qPrintable(rc.dataSyncDir));
+        const QString hash = rc.dataSyncDir.mid(prefix.size());
+        QCOMPARE(hash.size(), 12);
+        QVERIFY(QRegularExpression(QStringLiteral("^[0-9a-f]{12}$")).match(hash).hasMatch());
+        // The durable dir is on disk, never on the tmpfs it exists to outlive.
+        QVERIFY(!rc.dataSyncDir.startsWith(QStringLiteral("/tmp/")));
+        // /tmp itself is volatile too.
+        QVERIFY(!resolve(withDataDir(QStringLiteral("/tmp")), Backend::Bare).dataSyncDir.isEmpty());
+    }
+    void volatileDataDirUsesTheProfilesDurableDir() {
+        SKIP_ON_WINDOWS(kBareHost);
+        const ResolvedConfig rc = resolve(
+            withDataDir(QStringLiteral("/tmp/remora-a"), QStringLiteral("/srv/durable-a")),
+            Backend::Bare);
+        QCOMPARE(rc.dataDir, QStringLiteral("/tmp/remora-a"));
+        QCOMPARE(rc.dataSyncDir, QStringLiteral("/srv/durable-a"));
+        // A blank data_sync_dir= is unset, not "sync to nowhere": persistence stays on.
+        const ResolvedConfig blank = resolve(
+            withDataDir(QStringLiteral("/tmp/remora-a"), QStringLiteral("  ")), Backend::Bare);
+        QCOMPARE(blank.dataSyncDir,
+                 resolve(withDataDir(QStringLiteral("/tmp/remora-a")), Backend::Bare).dataSyncDir);
+    }
+    void nonVolatileDataDirHasNoDurableDir() {
+        SKIP_ON_WINDOWS(kBareHost);
+        const QString sync = QStringLiteral("/srv/durable-a");
+        // Neither a home path nor anything that merely contains "tmp" is the tmpfs.
+        for (const QString &d : {QStringLiteral("/srv/remora-a"), QStringLiteral("/tmpfoo/a"),
+                                 QStringLiteral("/var/tmp/a"), QStringLiteral("~/tmp/a"),
+                                 QStringLiteral("tmp/a"), QStringLiteral("/srv/tmp/a")}) {
+            const ResolvedConfig rc = resolve(withDataDir(d, sync), Backend::Bare);
+            QCOMPARE(rc.dataDir, d);
+            QVERIFY2(rc.dataSyncDir.isEmpty(), qPrintable(d));
+        }
+        // The empty profile's default data dir is on disk: no sync.
+        RemoraConfig unset;
+        unset.backend.dataSyncDir = sync;
+        QVERIFY(resolve(unset, Backend::Bare).dataSyncDir.isEmpty());
+        // A path that only folds into /tmp is volatile, and a trailing slash names the same dir.
+        const QString plain = resolve(withDataDir(QStringLiteral("/tmp/x")), Backend::Bare).dataSyncDir;
+        QVERIFY(!plain.isEmpty());
+        QCOMPARE(resolve(withDataDir(QStringLiteral("/tmp/x/")), Backend::Bare).dataSyncDir, plain);
+        QCOMPARE(resolve(withDataDir(QStringLiteral("/srv/../tmp//x")), Backend::Bare).dataSyncDir,
+                 plain);
+    }
+    void distinctVolatileDataDirsGetDistinctDurableDirs() {
+        SKIP_ON_WINDOWS(kBareHost);
+        const auto sync = [](const QString &d) {
+            return resolve(withDataDir(d), Backend::Bare).dataSyncDir;
+        };
+        // Two profiles resolve the same default container name, so the durable dir must not be
+        // keyed on it.
+        QCOMPARE(resolve(withDataDir(QStringLiteral("/tmp/a")), Backend::Bare).containerName,
+                 resolve(withDataDir(QStringLiteral("/tmp/b")), Backend::Bare).containerName);
+        QVERIFY(sync(QStringLiteral("/tmp/a")) != sync(QStringLiteral("/tmp/b")));
+        // Paths that slug alike (and differ only in case, or in a newline) stay apart.
+        QVERIFY(sync(QStringLiteral("/tmp/a-b")) != sync(QStringLiteral("/tmp/a/b")));
+        QVERIFY(sync(QStringLiteral("/tmp/A")) != sync(QStringLiteral("/tmp/a")));
+        QVERIFY(sync(QStringLiteral("/tmp/a\nb")) != sync(QStringLiteral("/tmp/a-b")));
+        // A longer name containing a shorter one is another dir.
+        QVERIFY(sync(QStringLiteral("/tmp/remora-a")) != sync(QStringLiteral("/tmp/remora-ab")));
+        // A very long data dir still yields one legal, newline-free file name.
+        const QString longDir = QStringLiteral("/tmp/") + QString(400, QLatin1Char('x'));
+        const QString leaf = sync(longDir).section(QLatin1Char('/'), -1);
+        QVERIFY(leaf.size() <= 255);
+        QVERIFY(sync(longDir) != sync(longDir + QLatin1Char('y')));
+        QVERIFY(!sync(QStringLiteral("/tmp/a\nb")).contains(QLatin1Char('\n')));
+    }
+    void remoteVolatileDataDirHasNoDurableDirYet() {
+        const ResolvedConfig rc = resolve(
+            withDataDir(QStringLiteral("/tmp/remora-a"), QStringLiteral("/srv/durable-a")),
+            Backend::Remote);
+        QCOMPARE(rc.dataDir, QStringLiteral("/tmp/remora-a"));
+        QVERIFY(rc.dataSyncDir.isEmpty());
+        QVERIFY(resolve(withDataDir(QStringLiteral("/tmp/remora-a")), Backend::Remote)
+                    .dataSyncDir.isEmpty());
     }
 
     // Full-hardware H.265 is always the default and top priority (user directive),
