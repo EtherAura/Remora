@@ -2350,6 +2350,23 @@ private slots:
         QCOMPARE(sink.of("ensure-image"), StepState::Failed);
     }
 
+    void managedAdbPortRangeBoundaries() {
+        ManagedHost guest;
+        guest.adbLocalFirst = 47555;
+        guest.adbCount = 3;
+        QCOMPARE(managedAdbPort(guest, 5555), std::optional<int>(47555));
+        QCOMPARE(managedAdbPort(guest, 5557), std::optional<int>(47557));
+        QCOMPARE(managedAdbPort(guest, 5554), std::optional<int>(std::nullopt));
+        QCOMPARE(managedAdbPort(guest, 5558), std::optional<int>(std::nullopt));
+
+        guest.adbLocalFirst = 0;
+        QCOMPARE(managedAdbPort(guest, 5555), std::optional<int>(std::nullopt));
+
+        guest.adbLocalFirst = 47555;
+        guest.adbCount = 0;
+        QCOMPARE(managedAdbPort(guest, 5555), std::optional<int>(std::nullopt));
+    }
+
     void windowsGuestOfficialFirstConnect_data() {
         QTest::addColumn<QString>("host");
         QTest::addColumn<QString>("tag");

@@ -6,6 +6,7 @@
 #include "core/GpuMemory.h"
 #include "core/ManagedHost.h"
 #include "core/Parsers.h"
+#include "core/QrCode.h"
 
 using namespace remora;
 
@@ -18,6 +19,13 @@ static QString fx(const QString &name) {
 class TestParsers : public QObject {
     Q_OBJECT
 private slots:
+    void terminalQrArtPadsOddFinalRow() {
+        const QString art = remora::qr::terminalArt(QList<QList<bool>>{{true}}, 1);
+        const QString expected = QStringLiteral("\x1b[40;37m\u2588\u2580\u2588\x1b[0m\n"
+                                                "\x1b[40;37m\u2580\u2580\u2580\x1b[0m\n");
+        QCOMPARE(art, expected);
+    }
+
     void gpuMemoryRejectsInvalidReadings() {
         using gpumem::fromAmdgpuBytes;
         using gpumem::parseNvidiaSmi;
