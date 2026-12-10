@@ -160,9 +160,9 @@ QList<Qt::KeyboardModifiers> defaultShortcutMods() {
 std::optional<QList<Qt::KeyboardModifiers>> parseShortcutMod(const QString &spec) {
     if (spec.trimmed().isEmpty()) return defaultShortcutMods();
     QList<Qt::KeyboardModifiers> out;
-    for (const QString &alt : spec.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+    for (const QString &alt : spec.split(QLatin1Char(','), Qt::KeepEmptyParts)) {
         Qt::KeyboardModifiers mods;
-        for (const QString &tok : alt.split(QLatin1Char('+'), Qt::SkipEmptyParts)) {
+        for (const QString &tok : alt.split(QLatin1Char('+'), Qt::KeepEmptyParts)) {
             const QString t = tok.trimmed().toLower();
             if (t == QLatin1String("lctrl") || t == QLatin1String("rctrl"))
                 mods |= Qt::ControlModifier;

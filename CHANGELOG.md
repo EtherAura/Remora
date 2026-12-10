@@ -17,6 +17,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- `--shortcut-mod` now rejects values with empty terms, such as `,` or `lctrl++lalt`.
 - When Remora's Linux guest failed to start, the Runners tab showed it only as stopped. Its
   chip now reads "✕ guest start failed: <step>", naming the step that failed, and its tooltip
   gives the reason and where the logs are: the Linux console log in the guest's folder and the

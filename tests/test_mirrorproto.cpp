@@ -796,6 +796,28 @@ private slots:
 
         QVERIFY(!parseShortcutMod(QStringLiteral("shift")).has_value());  // never a shortcut mod
         QVERIFY(!parseShortcutMod(QStringLiteral("lmeta")).has_value());  // super is lsuper
+
+        const auto empty = parseShortcutMod(QStringLiteral(""));
+        QVERIFY(empty.has_value());
+        QCOMPARE(*empty, (QList<Qt::KeyboardModifiers>{Qt::AltModifier, Qt::MetaModifier}));
+        const auto blank = parseShortcutMod(QStringLiteral(" \t\n"));
+        QVERIFY(blank.has_value());
+        QCOMPARE(*blank, *empty);
+
+        const auto spaced = parseShortcutMod(QStringLiteral(" LCTRL + RALT , RSUPER "));
+        QVERIFY(spaced.has_value());
+        QCOMPARE(*spaced, (QList<Qt::KeyboardModifiers>{
+            Qt::ControlModifier | Qt::AltModifier, Qt::MetaModifier}));
+
+        for (const QString &invalid : {
+                 QStringLiteral(","), QStringLiteral("+"), QStringLiteral(",+,"),
+                 QStringLiteral(",lalt"), QStringLiteral("lalt,"),
+                 QStringLiteral("+lalt"), QStringLiteral("lalt+"),
+                 QStringLiteral("lctrl++lalt"), QStringLiteral("lctrl,,lsuper"),
+                 QStringLiteral("lalt, ,lsuper"), QStringLiteral("lctrl+ +lalt"),
+                 QStringLiteral("lal\nt"), QStringLiteral("laltitude")}) {
+            QVERIFY2(!parseShortcutMod(invalid).has_value(), qPrintable(invalid));
+        }
     }
 
     void chordActions() {
@@ -852,19 +874,45 @@ private slots:
 
     void zipIndexChecksEndRecordCommentLength() {
         const QByteArray desc = "1080 360 60\nc 1 0 part0\n";
-        QByteArray fakeEnd = buildZip({});
-        QCOMPARE(fakeEnd.size(), 22);
-        fakeEnd[20] = '\x01';  // Claims one comment byte beyond the archive.
+        const QByteArray emptyEnd = buildZip({});
+        QCOMPARE(emptyEnd.size(), 22);
+        const ZipIndex empty = indexZip(emptyEnd);
+        QVERIFY2(empty.error.isEmpty(), qPrintable(empty.error));
+        QVERIFY(empty.entries.isEmpty());
+        QByteArray overlongEnd = emptyEnd;
+        overlongEnd[20] = '\x01';  // Claims one comment byte beyond the archive.
+        QByteArray outOfRangeEnd = emptyEnd;
+        outOfRangeEnd[8] = outOfRangeEnd[10] = '\x01';
+        outOfRangeEnd[12] = '\x2e';  // One fixed central directory header.
+        outOfRangeEnd[19] = '\x01';  // Directory offset beyond the archive.
+        QByteArray wrongDirectoryEnd = outOfRangeEnd;
+        wrongDirectoryEnd[19] = '\0';  // Points to the local header instead.
 
-        for (const QByteArray &comment : {fakeEnd, fakeEnd + "\nextra", QByteArray(0xFFFF, 'x')}) {
-            const QByteArray zip = buildZip({{"desc.txt", desc}}, false, comment);
+        for (const QByteArray &comment : {QByteArray("ordinary comment"), emptyEnd, outOfRangeEnd,
+                                          wrongDirectoryEnd, overlongEnd, overlongEnd + "\nextra",
+                                          QByteArray(0xFFFF, 'x')}) {
+            QByteArray zip = buildZip({{"desc.txt", desc}, {"part0/00000.png", "png"}},
+                                      false, comment);
             const ZipIndex idx = indexZip(zip);
             QVERIFY2(idx.error.isEmpty(), qPrintable(idx.error));
-            QCOMPARE(idx.entries.size(), 1);
+            QCOMPARE(idx.entries.size(), 2);
             const ZipEntry &entry = idx.entries[0];
             QCOMPARE(entry.name, QStringLiteral("desc.txt"));
             QCOMPARE(entry.method, quint16(0));
             QCOMPARE(zip.mid(entry.offset, entry.size), desc);
+            QCOMPARE(idx.entries[1].name, QStringLiteral("part0/00000.png"));
+            QCOMPARE(zip.mid(idx.entries[1].offset, idx.entries[1].size), QByteArray("png"));
+
+            zip.insert(zip.size() - 22 - comment.size(), "gap");
+            const ZipIndex withGap = indexZip(zip);
+            QVERIFY2(withGap.error.isEmpty(), qPrintable(withGap.error));
+            QCOMPARE(withGap.entries.size(), idx.entries.size());
+            for (qsizetype i = 0; i < idx.entries.size(); ++i) {
+                QCOMPARE(withGap.entries[i].name, idx.entries[i].name);
+                QCOMPARE(withGap.entries[i].offset, idx.entries[i].offset);
+                QCOMPARE(withGap.entries[i].size, idx.entries[i].size);
+                QCOMPARE(withGap.entries[i].method, idx.entries[i].method);
+            }
         }
 
         QByteArray truncated = buildZip({{"desc.txt", desc}}, false, "ordinary comment");
@@ -953,6 +1001,28 @@ private slots:
         QVERIFY(s.attach);
         s = parseSplashStatus(QString());
         QVERIFY(!s.booting && !s.attach && !s.abort && s.text.isEmpty());
+    }
+
+    void splashStatusMatchesWholeMarkers() {
+        auto s = parseSplashStatus(QStringLiteral(
+            "REMORA_ATTACH\nREMORA_ABORT\n   REMORA_BOOTING  \nWaiting for boot...\n"));
+        QVERIFY(s.booting);
+        QVERIFY(!s.attach);
+        QVERIFY(!s.abort);
+        QCOMPARE(s.text, QStringLiteral("Waiting for boot..."));
+
+        s = parseSplashStatus(QStringLiteral("REMORA_ATTACH_PENDING\n"));
+        QVERIFY(!s.attach);
+        QCOMPARE(s.text, QStringLiteral("REMORA_ATTACH_PENDING"));
+
+        const auto progress = QStringLiteral("Waiting for boot...\n\n \t \n");
+        s = parseSplashStatus(progress);
+        QVERIFY(!s.abort);
+        QCOMPARE(s.text, QStringLiteral("Waiting for boot..."));
+
+        s = parseSplashStatus(progress + QStringLiteral("REMORA_ABORT\n"));
+        QVERIFY(s.abort);
+        QCOMPARE(s.text, QStringLiteral("Waiting for boot..."));
     }
 
     // Hardware decode selection (bd remora-7oih.4) ---------------------------------------------

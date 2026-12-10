@@ -82,14 +82,24 @@ ZipIndex indexZip(QByteArrayView zip) {
     };
     const qint64 n = zip.size();
     // The end-of-central-directory record is the last 22 bytes, unless a comment (up to 64 KiB)
-    // follows it. A signature inside that comment can look like a record, so check where the
-    // candidate's declared comment ends.
+    // follows it. A signature inside that comment can also claim to reach EOF. Prefer a record
+    // directly after its directory, or the enclosing candidate if the directory has a gap.
     qint64 eocd = -1;
-    for (qint64 at = n - 22; at >= 0 && at >= n - 22 - 0xFFFF; --at)
-        if (le(zip, at, 4) == 0x06054b50 && le(zip, at + 20, 2) == n - at - 22) {
-            eocd = at;
-            break;
-        }
+    qint64 plausibleEnd = -1;
+    for (qint64 at = n - 22; at >= 0 && at >= n - 22 - 0xFFFF; --at) {
+        if (le(zip, at, 4) != 0x06054b50 || le(zip, at + 20, 2) != n - at - 22) continue;
+        if (eocd < 0) eocd = at;  // Keep the existing diagnostics if no directory looks plausible.
+        const quint32 count = le(zip, at + 10, 2);
+        const quint32 size = le(zip, at + 12, 4);
+        const quint32 offset = le(zip, at + 16, 4);
+        const qint64 directoryEnd = qint64(offset) + size;
+        if (count == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF || directoryEnd > at ||
+            size < 46 * count || (count != 0 && le(zip, offset, 4) != 0x02014b50))
+            continue;
+        plausibleEnd = at;
+        if (directoryEnd == at) break;
+    }
+    if (plausibleEnd >= 0) eocd = plausibleEnd;
     if (eocd < 0) return fail(QStringLiteral("no end-of-central-directory record"));
     const quint32 count = le(zip, eocd + 10, 2);
     const quint32 cdSize = le(zip, eocd + 12, 4);
