@@ -259,6 +259,32 @@ private slots:
                     .isEmpty());
     }
 
+    // The restore path: when the last phone session ends, or the agent stops, the desk is put back
+    // as snapshotted with no outputs of ours. A monitor KWin moved and one whose priority it changed
+    // go back; the virtual output KWin still lists is never named; a desk as snapshotted is a no-op.
+    void restoreWithNoOutputsOfOurs() {
+        const auto before = outputs::parseKScreenJson(kscreen(false));
+        // KWin handed the virtual output priority 2 (DP-1 pushed to 3) and moved HDMI-A-1.
+        QByteArray moved = kscreen(true);
+        moved.replace(R"("pos":{"x":474,"y":1011})", R"("pos":{"x":0,"y":0})");
+        const auto now = outputs::parseKScreenJson(moved);
+        QCOMPARE(now.size(), 4);
+        QCOMPARE(now[3].name, QStringLiteral("Virtual-remora-1"));
+        const QStringList args = outputs::repairArgs(before, now, {});
+        QCOMPARE(args, (QStringList{QStringLiteral("output.DP-1.priority.2"),
+                                    QStringLiteral("output.HDMI-A-1.position.474,1011")}));
+        for (const QString &a : args)
+            QVERIFY2(!a.contains(QStringLiteral("Virtual-remora")), qPrintable(a));
+        // The virtual output listed at a position and priority that clash with nothing of the desk:
+        // still never named, and the monitors as snapshotted ask for nothing.
+        const auto parked = outputs::parseKScreenJson(kscreen(true, 4314, 3, 2, 2.625));
+        QVERIFY(outputs::repairArgs(before, parked, {}).isEmpty());
+        // The desk exactly as snapshotted.
+        QVERIFY(outputs::repairArgs(before, before, {}).isEmpty());
+        QCOMPARE(outputs::repairArgs(before, outputs::parseKScreenJson(kscreen(false)), {}),
+                 QStringList{});
+    }
+
     // --- video memory --------------------------------------------------------------------------
 
     void readsVram() {
