@@ -862,6 +862,15 @@ private slots:
         // cgroup v1 lines before the v2 one are not the unit.
         QCOMPARE(app("12:cpuset:/\n0::/user.slice/app.slice/app-org.kde.kclock@1a2b.service\n"),
                  QStringLiteral("org.kde.kclock"));
+        // A non-ASCII id is escaped byte by byte: the two bytes of one e-acute become one character.
+        const QString cafe = app(slice + "app-caf\\xc3\\xa9@1a2b.service\n");
+        QCOMPARE(cafe, QString::fromUtf8("caf\xc3\xa9"));
+        QCOMPARE(cafe.size(), 4);
+        // An escape cut short at the end of the id, or one whose digits are not hex, stays literal.
+        QCOMPARE(app(slice + "app-foo\\x2@1a2b.service\n"), QStringLiteral("foo\\x2"));
+        QCOMPARE(app(slice + "app-foo\\xzz@1a2b.service\n"), QStringLiteral("foo\\xzz"));
+        // An escaped dash in a scope's id is not the dash before the random part.
+        QCOMPARE(app(slice + "app-wine\\x2dnotepad-1234.scope\n"), QStringLiteral("wine-notepad"));
         // No app unit: the root (a process started outside systemd), a service of the desk's,
         // the agent's own transient unit, a unit name cut short.
         for (const char *none : {"0::/", "0::/user.slice/user@1000.service/session.slice/"
