@@ -13,6 +13,7 @@
 #include <QMutex>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -787,6 +788,153 @@ private slots:
                  step == QLatin1String("Docker reachable"));
         QVERIFY(!log.says(QStringLiteral("guest start: Docker reachable: ok")));
         QCOMPARE(sp.qemuStarts.size(), 1);
+    }
+
+    // `remora guest diagnose` before anything was provisioned, on a Windows PC whose install lost
+    // its guest files and has no OpenSSH Client: the file is written all the same, names the
+    // failing checks by the steps a start prints, and says the logs are not there yet.
+    void diagnoseWithNothingProvisionedWritesTheFile() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.hasSsh = false;
+        reserveBlock();
+        QTemporaryDir empty;
+        QVERIFY(empty.isValid());
+        qputenv("REMORA_GUEST_IMAGE_DIR", empty.path().toLocal8Bit());
+        const QString expected =
+            QDir::toNativeSeparators(GuestVm::stateDir() + QStringLiteral("/diagnose.txt"));
+        for (int run = 0; run < 2; ++run) {  // the second overwrites the first
+            const StepResult r = GuestVm(sp).writeDiagnostics();
+            QVERIFY2(r.ok, qPrintable(r.detail));
+            QCOMPARE(r.detail, expected);
+        }
+        const QString text = diagnoseText();
+        QCOMPARE(text.count(QStringLiteral("Remora guest diagnostics")), 1);
+        QVERIFY(text.contains(QStringLiteral("System: ") + QSysInfo::prettyProductName()));
+        QVERIFY(text.contains(QStringLiteral("OpenSSH Client present: FAILED")));
+        QVERIFY2(text.contains(QStringLiteral("guest files present: FAILED: %1 has no vmlinuz")
+                                   .arg(QDir::toNativeSeparators(empty.path()))),
+                 qPrintable(text));
+        QVERIFY(text.contains(QStringLiteral("guest disks and keys ready: no (nothing provisioned yet)")));
+        QVERIFY(text.contains(QStringLiteral("guest running: no")));
+        QVERIFY(text.contains(QStringLiteral("SSH reachable: not checked (guest not running)")));
+        QVERIFY(text.contains(QStringLiteral("accelerator: none recorded")));
+        QVERIFY(text.contains(QStringLiteral("image: not installed")));
+        QVERIFY(text.contains(QStringLiteral("QEMU output: not present")));
+        QVERIFY(text.contains(QStringLiteral("Linux console: not present")));
+        // Nothing was run, started or provisioned, and no temporary file was left behind.
+        QVERIFY2(sp.calls.isEmpty(), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+        QVERIFY(!QFileInfo::exists(GuestVm::stateDir() + QStringLiteral("/data.qcow2")));
+        QCOMPARE(QDir(GuestVm::stateDir()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({QStringLiteral("diagnose.txt"), QStringLiteral("state.json")}));
+    }
+
+    // After a start that failed: the tails of QEMU's output and of the Linux console, the last
+    // lines and not the first, and the accelerator QEMU could not use named.
+    void diagnoseCarriesTheLogTails() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        reserveBlock(4242, QStringLiteral("whpx"));
+        QStringList qemu, console;
+        for (int i = 1; i <= 50; ++i) qemu << QStringLiteral("qemu line %1").arg(i);
+        qemu << QStringLiteral("qemu-system-x86_64: -accel whpx: No accelerator found");
+        for (int i = 1; i <= 100; ++i) console << QStringLiteral("console line %1").arg(i);
+        writeFile(GuestSpawner::qemuLog(1), qemu.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+        writeFile(GuestVm::stateDir() + QStringLiteral("/console.log"),
+                  console.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+        const StepResult r = GuestVm(sp).writeDiagnostics();
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString text = diagnoseText();
+        QVERIFY(text.contains(QStringLiteral("OpenSSH Client present: ok")));
+        QVERIFY(text.contains(QStringLiteral("guest files present: ok")));
+        QVERIFY(text.contains(QStringLiteral("image: Alpine 3.22, kernel 6.18.63")));
+        QVERIFY(text.contains(QStringLiteral("image provisioned from: 5ca1ab1e (shipped now: 5ca1ab1e)")));
+        QVERIFY(text.contains(QStringLiteral(
+            "accelerator: whpx (last start); QEMU's output says it could not use the accelerator")));
+        QVERIFY(text.contains(QStringLiteral("SSH 127.0.0.1:%1").arg(sshPort_)));
+        QVERIFY(text.contains(QStringLiteral("QEMU output (%1, last 40 lines):")
+                                  .arg(QDir::toNativeSeparators(GuestSpawner::qemuLog(1)))));
+        QVERIFY(text.contains(QStringLiteral("qemu line 50\nqemu-system-x86_64: -accel whpx: "
+                                             "No accelerator found\n")));
+        QVERIFY(!text.contains(QStringLiteral("qemu line 11\n")));
+        QVERIFY(text.contains(QStringLiteral("qemu line 12\n")));
+        QVERIFY(text.contains(QStringLiteral("console line 21\n")));
+        QVERIFY(text.contains(QStringLiteral("console line 100\n")));
+        QVERIFY(!text.contains(QStringLiteral("console line 20\n")));
+        QVERIFY(!text.contains(QStringLiteral("not present")));
+        QVERIFY(sp.qemuStarts.isEmpty());
+    }
+
+    // A running guest is asked, not touched: one SSH/Docker probe, no power-down, no new QEMU.
+    // A QEMU log recorded in state.json but gone from disk is "not present", not an error.
+    void diagnoseLeavesARunningGuestRunning() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        const StepResult r = GuestVm(sp).writeDiagnostics();
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString text = diagnoseText();
+        QVERIFY(text.contains(QStringLiteral("guest running: yes (QEMU pid 7331)")));
+        QVERIFY(text.contains(QStringLiteral("guest disks and keys ready: yes")));
+        QVERIFY(text.contains(QStringLiteral("SSH reachable: ok")));
+        QVERIFY(text.contains(QStringLiteral("Docker reachable: ok")));
+        QVERIFY(text.contains(QStringLiteral("QEMU output: not present")));
+        QVERIFY(text.contains(QStringLiteral("* Starting Docker Daemon ... [ ok ]")));
+        QVERIFY(!text.contains(QStringLiteral("PRIVATE KEY")));
+        QCOMPARE(sp.probes(), 1);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QVERIFY(sp.monitors.front()->listening());
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("quit")));
+    }
+
+    // A guest that answers its monitor but not SSH: the SSH step fails with ssh's own words and
+    // Docker is not claimed either way.
+    void diagnoseNamesAnSshFailure() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        sp.probe = [](int) { return kRefused; };
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        const QString text = diagnoseText();
+        QVERIFY(text.contains(QStringLiteral("SSH reachable: FAILED: ") + kRefused.stderrTail));
+        QVERIFY(text.contains(QStringLiteral("Docker reachable: not checked (no SSH)")));
+    }
+
+    // A file that cannot be written is a failure with the reason, never a path printed as if it
+    // had been; a symlink where the file goes is replaced, and what it pointed at is untouched.
+    void diagnoseThatCannotWriteFails() {
+        GuestSpawner sp;
+        reserveBlock();
+        const QString out = GuestVm::stateDir() + QStringLiteral("/diagnose.txt");
+        QVERIFY(QDir().mkpath(out));
+        const StepResult r = GuestVm(sp).writeDiagnostics();
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QStringLiteral("cannot write ")), qPrintable(r.detail));
+    }
+    void diagnoseReplacesASymlinkWithoutFollowingIt() {
+        GuestSpawner sp;
+        reserveBlock();
+        QTemporaryDir elsewhere;
+        QVERIFY(elsewhere.isValid());
+        const QString target = elsewhere.filePath(QStringLiteral("victim"));
+        writeFile(target, QStringLiteral("untouched\n"));
+        const QString out = GuestVm::stateDir() + QStringLiteral("/diagnose.txt");
+        QVERIFY(QFile::link(target, out));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QVERIFY(!QFileInfo(out).isSymLink());
+        QVERIFY(diagnoseText().startsWith(QStringLiteral("Remora guest diagnostics\n")));
+        QFile f(target);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("untouched\n"));
+    }
+
+private:
+    static QString diagnoseText() {
+        QFile f(GuestVm::stateDir() + QStringLiteral("/diagnose.txt"));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    }
+    static void writeFile(const QString &path, const QString &body) {
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) f.write(body.toUtf8());
     }
 };
 

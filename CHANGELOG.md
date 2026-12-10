@@ -7,6 +7,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Added
+
+- `remora guest diagnose` writes one text file to attach to a bug report about Remora's Linux
+  guest, `diagnose.txt` in the guest's folder (`%LOCALAPPDATA%\remora\guest` on Windows), and
+  prints its path. It holds Remora's version, the system's name and build, the result of each
+  check a guest start makes, and the end of QEMU's output and of the Linux console. It never
+  starts or stops the guest ([Windows](docs/user/Windows.md#the-guest)).
+
 ## [2026.12.5] - 2026-12-10
 
 ### Fixed

@@ -929,7 +929,7 @@ static int cmdSleep(const QStringList &a) {
     return ok ? 0 : 1;
 }
 
-// remora guest [status|start|stop|reset-system] — Remora's own Linux guest: the docker host that
+// remora guest [status|start|stop|reset-system|diagnose] — Remora's own Linux guest: the docker host that
 // "this machine" means where there is no local Linux docker, i.e. on Windows (bd remora-7oih.5).
 // Every deploy and connect starts it on its own; this is for seeing it, stopping it (it keeps
 // running when Remora exits, as docker does), and rebooting it on a fresh system disk.
@@ -979,7 +979,17 @@ static int cmdGuest(const QStringList &a, QTextStream &out) {
     // Unlisted: what a guest start leaves running beside QEMU on Windows (GuestVm::watchSessionEnd).
     if (sub == QLatin1String("watch")) return guest.watchSessionEnd(log);
     if (sub == QLatin1String("reset-system")) return report(guest.resetSystem(log));
-    QTextStream(stderr) << "usage: remora guest [status|start|stop|reset-system]\n";
+    // The file a bug report attaches: its path alone on stdout, so it can be piped or copied.
+    if (sub == QLatin1String("diagnose")) {
+        const StepResult r = guest.writeDiagnostics();
+        if (r.ok) {
+            out << r.detail << '\n';
+            return 0;
+        }
+        QTextStream(stderr) << "guest diagnose: " << r.detail << '\n';
+        return 1;
+    }
+    QTextStream(stderr) << "usage: remora guest [status|start|stop|reset-system|diagnose]\n";
     return 2;
 }
 
@@ -2841,7 +2851,7 @@ static void printUsage(QTextStream &out) {
         << "  service   [<profile>] [--remove]  systemd --user unit: up at login, sleep at logout\n"
         << "  reset-data [<profile>] --yes   factory-reset: delete the profile's /data (bare)\n"
         << "  reconnect [--backend …]   attach to a running instance\n"
-        << "  guest     [status|start|stop|reset-system]  Remora's own Linux guest (Windows)\n"
+        << "  guest     [status|start|stop|reset-system|diagnose]  Remora's own Linux guest (Windows)\n"
         << "  app       <profile> <pkg> launch one Android app in its own window\n"
         << "  apps      [<profile>] [--remove]  refresh/remove the app-menu (Start-menu) folder\n"
         << "  apps      --remove-all    remove every profile's menu folder\n"

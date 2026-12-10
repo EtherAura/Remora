@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -154,6 +155,20 @@ QString manifestLine(const QString &dir, const QString &file) {
     for (const QString &l : lines)
         if (l.endsWith(QStringLiteral("  ") + file)) return l.section(QLatin1Char(' '), 0, 0);
     return {};
+}
+
+// The first of the shipped image's files that is not there, empty when all are. A file, not
+// merely a name: a directory where the kernel should be is no image either.
+QString missingGuestFile(const QString &img) {
+    for (const char *f : {"vmlinuz", "system.qcow2", "cmdline", "manifest.txt"})
+        if (!QFileInfo(img + QLatin1Char('/') + QLatin1String(f)).isFile()) return QLatin1String(f);
+    return {};
+}
+
+// What QEMU prints when it cannot use the accelerator it was given.
+bool whpxUnavailable(const QString &qemuOutput) {
+    return qemuOutput.contains(QLatin1String("No accelerator found")) ||
+           qemuOutput.contains(QLatin1String("failed to initialize whpx"));
 }
 
 void say(const LineSink &log, const QString &text) {
@@ -339,13 +354,11 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             return failedAt(kStepFiles, QStringLiteral("The video prototype needs REMORA_GUEST_QEMU "
                 "and REMORA_GUEST_IMAGE_DIR set to an image from guest/build.sh --video-prototype"));
         }
-        // A file, not merely a name: a directory where the kernel should be is no image either.
-        for (const char *f : {"vmlinuz", "system.qcow2", "cmdline", "manifest.txt"})
-            if (!QFileInfo(img + QLatin1Char('/') + QLatin1String(f)).isFile())
-                return failedAt(kStepFiles,
-                    QStringLiteral("Remora's Linux guest is not installed: %1 has no %2. "
-                                   "Reinstall Remora.")
-                        .arg(QDir::toNativeSeparators(img), QLatin1String(f)));
+        if (const QString missing = missingGuestFile(img); !missing.isEmpty())
+            return failedAt(kStepFiles,
+                QStringLiteral("Remora's Linux guest is not installed: %1 has no %2. "
+                               "Reinstall Remora.")
+                    .arg(QDir::toNativeSeparators(img), missing));
         stepDone(log, kStepFiles, QDir::toNativeSeparators(img));
         if (!QDir().mkpath(stateDir()))
             return failedAt(kStepProvision, QStringLiteral("cannot create %1").arg(stateDir()));
@@ -502,9 +515,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         sp_.waitMs(3000);
         if (!sp_.detachedAlive(qemuProcess)) {
             const QString why = sp_.readTail(qemuProcess.log, 6).trimmed();
-            if (why.contains(QLatin1String("No accelerator found")) ||
-                why.contains(QLatin1String("failed to initialize whpx")))
-                return failedAt(kStepQemu, kWhpxMissing, why);
+            if (whpxUnavailable(why)) return failedAt(kStepQemu, kWhpxMissing, why);
             if (why.contains(QLatin1String("failed to initialize kvm")))
                 return failedAt(kStepQemu,
                                 QStringLiteral("QEMU cannot use KVM here (/dev/kvm missing or not "
@@ -677,6 +688,113 @@ StepResult GuestVm::resetSystem(const LineSink &log) {
     writeState(s);
     return StepResult::good(QStringLiteral("guest system reset; the next start boots the shipped "
                                            "image, and the data disk is kept"));
+}
+
+StepResult GuestVm::writeDiagnostics() {
+    const auto native = [](const QString &p) { return QDir::toNativeSeparators(p); };
+    const QString img = imageDir();
+    const State s = readState();
+    const Status st = status();
+    QStringList t;
+    const QString version = QCoreApplication::applicationVersion();
+    t << QStringLiteral("Remora guest diagnostics")
+      << QStringLiteral("Remora: %1").arg(version.isEmpty() ? QStringLiteral("unknown") : version)
+      << QStringLiteral("System: %1, kernel %2, %3")
+             .arg(QSysInfo::prettyProductName(), QSysInfo::kernelVersion(),
+                  QSysInfo::currentCpuArchitecture())
+      << QStringLiteral("Guest image directory: %1").arg(native(img))
+      << QStringLiteral("Guest state directory: %1").arg(native(stateDir()))
+      << QString()
+      << QStringLiteral("Checks a guest start makes, asked without starting or stopping it:");
+    const auto check = [&t](const QString &step, const QString &result) {
+        t << QStringLiteral("%1: %2").arg(step, result);
+    };
+
+    if (sp_.localOs() == LocalOs::Windows) {
+        const QString ssh = sp_.findExecutable(QStringLiteral("ssh"));
+        check(kStepOpenSsh, ssh.isEmpty() ? QStringLiteral("FAILED: no ssh on PATH")
+                                          : QStringLiteral("ok (%1)").arg(native(ssh)));
+    } else {
+        check(kStepOpenSsh, QStringLiteral("not checked (only Windows needs it)"));
+    }
+    const QString missing = missingGuestFile(img);
+    check(kStepFiles, missing.isEmpty()
+                          ? QStringLiteral("ok (%1)").arg(native(img))
+                          : QStringLiteral("FAILED: %1 has no %2").arg(native(img), missing));
+    const QString qemu = qemuProgram();
+    const QString qemuFound = QFileInfo(qemu).isAbsolute()
+                                  ? (QFileInfo(qemu).isFile() ? qemu : QString())
+                                  : sp_.findExecutable(qemu);
+    check(QStringLiteral("QEMU program present"),
+          qemuFound.isEmpty() ? QStringLiteral("FAILED: %1 not found").arg(native(qemu))
+                              : QStringLiteral("ok (%1)").arg(native(qemuFound)));
+    check(kStepProvision, st.provisioned ? QStringLiteral("yes")
+                                         : QStringLiteral("no (nothing provisioned yet)"));
+    check(QStringLiteral("guest running"),
+          st.running ? QStringLiteral("yes (QEMU pid %1)").arg(st.pid)
+                     : QStringLiteral("no (QEMU's control port 127.0.0.1:%1 does not answer)")
+                           .arg(s.qmpPort));
+    if (st.running) {
+        registerEndpoint(s);
+        const ProcResult p = probeGuestDocker(sp_, kGuestProbeTimeoutMs);
+        const QString why = p.stderrTail.trimmed().isEmpty()
+                                ? QStringLiteral("exit code %1").arg(p.rc)
+                                : p.stderrTail.trimmed();
+        check(kStepSsh, sshAnswered(p) ? QStringLiteral("ok") : QStringLiteral("FAILED: ") + why);
+        check(kStepDocker, p.rc == 0 ? QStringLiteral("ok")
+                           : sshAnswered(p) ? QStringLiteral("FAILED: ") + why
+                                            : QStringLiteral("not checked (no SSH)"));
+    } else {
+        check(kStepSsh, QStringLiteral("not checked (guest not running)"));
+        check(kStepDocker, QStringLiteral("not checked (guest not running)"));
+    }
+    const bool haveQemuLog = !s.qemuLog.isEmpty() && QFileInfo(s.qemuLog).isFile();
+    const QString qemuTail = haveQemuLog ? sp_.readTail(s.qemuLog, 40) : QString();
+    QString accel = s.accel.isEmpty() ? QStringLiteral("none recorded (never started)")
+                                      : QStringLiteral("%1 (last start)").arg(s.accel);
+    if (whpxUnavailable(qemuTail) || qemuTail.contains(QLatin1String("failed to initialize kvm")))
+        accel += QStringLiteral("; QEMU's output says it could not use the accelerator");
+    check(QStringLiteral("accelerator"), accel);
+    check(QStringLiteral("image"), st.shipped ? st.image : QStringLiteral("not installed"));
+    check(QStringLiteral("image provisioned from"),
+          s.imageSha.isEmpty() ? QStringLiteral("none")
+                               : QStringLiteral("%1 (shipped now: %2)")
+                                     .arg(s.imageSha, manifestLine(img, QStringLiteral("system.qcow2"))));
+    check(QStringLiteral("ports"),
+          QStringLiteral("QMP 127.0.0.1:%1, SSH 127.0.0.1:%2, adb 127.0.0.1:%3-%4")
+              .arg(s.qmpPort)
+              .arg(s.sshPort)
+              .arg(s.adbLocalFirst)
+              .arg(s.adbLocalFirst + s.adbCount - 1));
+
+    const auto section = [&t, &native](const QString &title, const QString &file, bool present,
+                                       const QString &tail, int lines) {
+        t << QString();
+        if (!present) {
+            t << QStringLiteral("%1: not present").arg(title);
+            return;
+        }
+        t << QStringLiteral("%1 (%2, last %3 lines):").arg(title, native(file)).arg(lines);
+        t << (tail.trimmed().isEmpty() ? QStringLiteral("(empty)") : tail.trimmed());
+    };
+    section(QStringLiteral("QEMU output"), s.qemuLog, haveQemuLog, qemuTail, 40);
+    const QString console = path(QStringLiteral("console.log"));
+    const bool haveConsole = QFileInfo(console).isFile();
+    section(QStringLiteral("Linux console"), console, haveConsole,
+            haveConsole ? sp_.readTail(console, 80) : QString(), 80);
+
+    if (!QDir().mkpath(stateDir()))
+        return StepResult::fail(QStringLiteral("cannot create %1").arg(native(stateDir())));
+    const QString out = path(QStringLiteral("diagnose.txt"));
+    // QSaveFile writes through a symlink to its target: a link here goes, and is never followed.
+    if (QFileInfo(out).isSymLink() && !QFile::remove(out))
+        return StepResult::fail(QStringLiteral("cannot replace the link %1").arg(native(out)));
+    QSaveFile f(out);
+    const QByteArray body = (t.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    if (!f.open(QIODevice::WriteOnly) || f.write(body) != body.size() || !f.commit())
+        return StepResult::fail(
+            QStringLiteral("cannot write %1: %2").arg(native(out), f.errorString()));
+    return StepResult::good(native(out));
 }
 
 }  // namespace remora

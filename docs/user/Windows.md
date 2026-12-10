@@ -71,6 +71,11 @@ start the guest and launch Android once the profile's image is available. If Con
 error dialog and the **Log** pane show where it stopped. Remora shows **guest unavailable** when
 the VM responds and the Docker check over SSH fails. `remora.exe guest start` also reports the
 latest SSH or Docker error and the available QEMU and Linux console output on failure.
+When a start fails and you report it, run `remora.exe guest diagnose` and attach the file it
+writes. It writes `diagnose.txt` in `%LOCALAPPDATA%\remora\guest` and prints its path. The file
+lists the Remora version, the Windows version and build, and each check a guest start makes. It
+also holds the end of QEMU's output and of the Linux console. The command never starts or stops
+the guest, and the file holds no keys.
 If Linux panics during early XSAVE initialization, Remora retries WHPX once with XSAVE disabled.
 AVX is unavailable in that guest boot.
 
@@ -95,6 +100,7 @@ remora guest status           # running or stopped, its image, where its files a
 remora guest start            # start it now (connect and up do this themselves)
 remora guest stop             # power it down; Android inside stops with it
 remora guest reset-system     # boot a fresh system disk next time; your data is kept
+remora guest diagnose         # write diagnose.txt for a bug report and print its path
 ```
 
 The guest keeps two disks in `%LOCALAPPDATA%\remora\guest`. The **system disk** is a thin layer

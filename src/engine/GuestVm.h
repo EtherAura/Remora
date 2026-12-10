@@ -63,6 +63,12 @@ public:
     // Throw away the system overlay so the next start boots the shipped image fresh. The data
     // disk — every image, container and Android /data — is untouched.
     StepResult resetSystem(const LineSink &log);
+    // `remora guest diagnose`: one plain-text file, diagnose.txt in stateDir(), with what a bug
+    // report about a failed start needs — Remora's version, the OS and its build, each check a
+    // start makes that can be asked without starting the guest, and the tails of QEMU's output and
+    // the Linux console. Never starts or stops the guest, and never reads a key. On success the
+    // detail is the file's path; it is rewritten whole on each run.
+    StepResult writeDiagnostics();
 
 private:
     StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave);
