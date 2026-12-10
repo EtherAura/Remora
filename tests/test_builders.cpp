@@ -3059,6 +3059,98 @@ private slots:
         }
     }
 
+    // True when a line the patch ADDS (a single leading '+', never the '+++' file header) contains
+    // `marker`. A context or removed line does not count: a gate that a refresh dropped still
+    // shows up there.
+    static bool addedLinesCarry(const QString &patch, const QString &marker) {
+        for (const QString &line : patch.split(QLatin1Char('\n'))) {
+            if (!line.startsWith(QLatin1Char('+')) || line.startsWith(QStringLiteral("+++")))
+                continue;
+            if (line.contains(marker)) return true;
+        }
+        return false;
+    }
+
+    // The check itself must tell a gate from its echo, or the test below passes on a patch that
+    // lost its gate.
+    void addedLinesCarryCountsOnlyAddedLines() {
+        const QString m = QStringLiteral("/dev/.remora-container");
+        QVERIFY(addedLinesCarry(QStringLiteral("@@ -1 +1 @@\n+  if (access(\"%1\", F_OK) == 0)\n")
+                                    .arg(m),
+                                m));
+        QVERIFY(addedLinesCarry(QStringLiteral("@@\r\n+x %1\r\n").arg(m), m));
+        QVERIFY(!addedLinesCarry(QStringLiteral("@@\n-  if (access(\"%1\"))\n+  if (1)\n").arg(m), m));
+        QVERIFY(!addedLinesCarry(QStringLiteral("@@\n   if (access(\"%1\"))\n").arg(m), m));
+        QVERIFY(!addedLinesCarry(QStringLiteral("+++ b%1\n--- a%1\n").arg(m), m));
+        QVERIFY(!addedLinesCarry(QStringLiteral("Subject: gate on %1\n\n+x\n").arg(m), m));
+        QVERIFY(!addedLinesCarry(QString(), m));
+    }
+
+    // ADR-0003: one system.img boots both the container and an installed PC only while every
+    // container-only patch tests the container at run time (or, for the split-init routing, is
+    // compiled under REMORA_CONTAINER). The list is the container-patches README's, named in full
+    // so a refreshed patch that lost its gate, or a renamed one, fails here instead of compiling
+    // SELinux-off, seccomp-off or a secure bypass into every real boot.
+    void containerOnlyPatchesStillTestTheMarker() {
+        const QString marker = QStringLiteral("/dev/.remora-container");
+        const QString define = QStringLiteral("REMORA_CONTAINER");
+        const QString cp = QStringLiteral("source-build/container-patches/android-17.0.0/");
+        const QList<QPair<QString, QString>> gated{
+            {cp + QStringLiteral("system/core/0001-A17-container-compat-split-init-routing-cgroup-"
+                                 "ns-to.patch"),
+             define},
+            {cp + QStringLiteral("system/core/0001-A17-init-parse-androidboot.-from-proc-self-"
+                                 "cmdline.patch"),
+             marker},
+            {cp + QStringLiteral("external/selinux/0002-libselinux-take-the-container-short-"
+                                 "circuits-only-in.patch"),
+             marker},
+            {cp + QStringLiteral("external/minijail/0002-minijail-skip-the-seccomp-filter-only-in-"
+                                 "a-Remora-co.patch"),
+             marker},
+            {cp + QStringLiteral("system/libvintf/0003-libvintf-a-kernel-that-fails-the-framework-"
+                                 "matrix-is.patch"),
+             marker},
+            {cp + QStringLiteral("frameworks/native/0007-libbinder-drop-binder-security-contexts-"
+                                 "only-in-a-Re.patch"),
+             marker},
+            {cp + QStringLiteral("system/libhwbinder/0002-libhwbinder-drop-binder-security-"
+                                 "contexts-only-in-a-.patch"),
+             marker},
+            {cp + QStringLiteral("system/hwservicemanager/0002-hwservicemanager-tolerate-a-"
+                                 "missing-calling-SID-only.patch"),
+             marker},
+            {cp + QStringLiteral("system/netd/0001-A17-container-compat-make-netd-tolerate-the-"
+                                 "containe.patch"),
+             marker},
+            {cp + QStringLiteral("packages/modules/Connectivity/0001-A17-container-compat-"
+                                 "NetBpfLoad-non-fatal-ClatCoordi.patch"),
+             marker},
+            {cp + QStringLiteral("frameworks/native/0008-SurfaceFlinger-mark-the-mirror-displays-"
+                                 "secure-only-.patch"),
+             marker},
+            {cp + QStringLiteral("lineage-sdk/0004-A17-LineageOS-SDK-Trust-warnings-are-off-until-"
+                                 "the-u.patch"),
+             marker},
+            {cp + QStringLiteral("packages/apps/LineageParts/0001-A17-LineageParts-Trust-s-alert-"
+                                 "switches-start-off.patch"),
+             marker},
+            {QStringLiteral("source-patches/frameworks-base-a17/0001-surfaceview-ignore-"
+                            "secure.patch"),
+             marker},
+        };
+        const QString vendor = sourcePath(QStringLiteral("vendor")) + QLatin1Char('/');
+        for (const auto &[rel, want] : gated) {
+            QFile f(vendor + rel);
+            QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text),
+                     qPrintable(QStringLiteral("container-only patch missing: ") + f.fileName()));
+            QVERIFY2(addedLinesCarry(QString::fromUtf8(f.readAll()), want),
+                     qPrintable(QStringLiteral("%1 adds no line naming %2: its container-only "
+                                               "change would run on a real boot (ADR-0003)")
+                                    .arg(f.fileName(), want)));
+        }
+    }
+
     // Every emitted command must be a BALANCED shell compound. The guards here nest several
     // brace groups deep, and a substring assertion happily passes while the shell is unparseable
     // — which shipped once: adding the SKIP guard left one '{' unclosed in both apply branches,
