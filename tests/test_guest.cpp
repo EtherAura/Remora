@@ -664,7 +664,8 @@ private slots:
     void startReportsEachStepInOrder() {
         QFETCH(bool, windows);
         GuestSpawner sp;
-        if (windows) sp.os = LocalOs::Windows;
+        // Each data row models its own platform, independent of the test runner's OS.
+        sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
         reserveBlock();
         int asked = 0;
         sp.probe = [&asked](int) { return ++asked <= 2 ? kRefused : kDockerUp; };
@@ -692,6 +693,7 @@ private slots:
     // A guest an earlier process left running skips the steps that start one and says so.
     void runningGuestReportsItsStepsToo() {
         GuestSpawner sp;
+        sp.os = LocalOs::Unix;
         seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
         Log log;
         const StepResult r = GuestVm(sp).ensureRunning(guestConfig(), log.sink());
@@ -925,6 +927,141 @@ private slots:
         QFile f(target);
         QVERIFY(f.open(QIODevice::ReadOnly));
         QCOMPARE(f.readAll(), QByteArray("untouched\n"));
+    }
+
+    // A failed start is remembered where a later status (the Runners tab, another process) reads
+    // it: the step's name and its one-line reason, not the logs that came with it.
+    void failedStartIsRecordedForStatus() {
+        GuestSpawner sp;
+        reserveBlock();
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        sp.qemuOpensMonitor = false;
+        sp.alive = {false};
+        sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: something\nand more\n");
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(), {}).ok);
+        const GuestVm::Status st = GuestVm(sp).status();
+        QVERIFY(!st.running);
+        QCOMPARE(st.failedStep, QStringLiteral("QEMU started"));
+        QCOMPARE(st.failureReason, QStringLiteral("the guest's QEMU exited at once (pid 4242)"));
+    }
+    void sshTimeLimitIsRecordedForStatus() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return kRefused; };
+        QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(), {}).ok);
+        const GuestVm::Status st = GuestVm(sp).status();
+        QCOMPARE(st.failedStep, QStringLiteral("SSH reachable"));
+        QVERIFY2(st.failureReason.startsWith(QLatin1String(
+                     "SSH and Docker did not become ready in the Linux guest within")),
+                 qPrintable(st.failureReason));
+        QVERIFY(!st.failureReason.contains(QLatin1Char('\n')));
+    }
+    // A start that gets through forgets the failure before it; one that fails again replaces it.
+    void successfulStartClearsTheRecordedFailure() {
+        {
+            GuestSpawner sp;
+            reserveBlock();
+            sp.qemuOpensMonitor = false;
+            sp.alive = {false};
+            QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(), {}).ok);
+            QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("QEMU started"));
+        }
+        GuestSpawner sp;
+        reserveBlock();
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const GuestVm::Status st = GuestVm(sp).status();
+        QVERIFY(st.running);
+        QCOMPARE(st.failedStep, QString());
+        QCOMPARE(st.failureReason, QString());
+        QVERIFY(!QFileInfo::exists(GuestVm::stateDir() + QStringLiteral("/last-start-failure.json")));
+    }
+    // What the record really holds when something else wrote it: no step is no failure, a
+    // newline inside a value is cut at it, a directory or symlink in its place is never read,
+    // and a failure recorded over a symlink replaces the link, never what it points at.
+    void recordedFailureReadsOnlyWhatItShould() {
+        GuestSpawner sp;
+        reserveBlock();
+        const QString rec = GuestVm::stateDir() + QStringLiteral("/last-start-failure.json");
+        writeFile(rec, QStringLiteral("{\"step\": \"\", \"reason\": \"x\"}"));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        QCOMPARE(GuestVm(sp).status().failureReason, QString());
+        writeFile(rec, QStringLiteral("{\"reason\": \"x\"}"));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        writeFile(rec, QStringLiteral("not json"));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        writeFile(rec, QStringLiteral("{\"step\": \"SSH reachable\\nextra\", "
+                                      "\"reason\": \"timed out\\nmore\"}"));
+        QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("SSH reachable"));
+        QCOMPARE(GuestVm(sp).status().failureReason, QStringLiteral("timed out"));
+        QVERIFY(QFile::remove(rec));
+
+        QVERIFY(QDir().mkpath(rec));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        sp.qemuOpensMonitor = false;
+        sp.alive = {false};
+        const StepResult blocked = GuestVm(sp, 5000).ensureRunning(guestConfig(), {});
+        QVERIFY(!blocked.ok);  // the start's own failure stands even when it cannot be recorded
+        QVERIFY(blocked.detail.startsWith(QLatin1String("guest start failed at step \"QEMU started\"")));
+        QVERIFY(QDir(rec).removeRecursively());
+
+        QTemporaryDir elsewhere;
+        QVERIFY(elsewhere.isValid());
+        const QString target = elsewhere.filePath(QStringLiteral("victim"));
+        writeFile(target, QStringLiteral("{\"step\": \"planted\"}"));
+        QVERIFY(QFile::link(target, rec));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+        GuestSpawner again;
+        reserveBlock();
+        again.qemuOpensMonitor = false;
+        again.alive = {false};
+        QVERIFY(!GuestVm(again, 5000).ensureRunning(guestConfig(), {}).ok);
+        QVERIFY(!QFileInfo(rec).isSymLink());
+        QCOMPARE(GuestVm(again).status().failedStep, QStringLiteral("QEMU started"));
+        QFile f(target);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("{\"step\": \"planted\"}"));
+    }
+
+    // The Runners tab's chip for the guest's row.
+    void runnerChipForAFailedStart() {
+        const QString dir = GuestVm::stateDir();
+        const GuestChip c = guestRunnerChip(false, QStringLiteral("SSH reachable"),
+                                            QStringLiteral("SSH and Docker did not become ready"),
+                                            {}, dir);
+        QCOMPARE(c.text, QStringLiteral("✕ guest start failed: SSH reachable"));
+        QCOMPARE(c.state, QStringLiteral("down"));
+        QVERIFY2(c.tooltip.contains(QStringLiteral("step \"SSH reachable\" failed: SSH and Docker "
+                                                   "did not become ready")),
+                 qPrintable(c.tooltip));
+        QVERIFY2(c.tooltip.contains(QDir::toNativeSeparators(dir + QStringLiteral("/console.log"))),
+                 qPrintable(c.tooltip));
+        QVERIFY(c.tooltip.contains(QStringLiteral("remora guest diagnose")));
+        QVERIFY(c.tooltip.contains(QDir::toNativeSeparators(dir + QStringLiteral("/diagnose.txt"))));
+        // A record without a reason still names the step, and no dangling colon.
+        const GuestChip bare = guestRunnerChip(false, QStringLiteral("QEMU started"), {}, {}, dir);
+        QCOMPARE(bare.text, QStringLiteral("✕ guest start failed: QEMU started"));
+        QVERIFY(bare.tooltip.contains(QStringLiteral("step \"QEMU started\" failed\n")));
+    }
+    void runnerChipForAStoppedGuest() {
+        const GuestChip c = guestRunnerChip(false, {}, {}, {}, GuestVm::stateDir());
+        QCOMPARE(c.text, QStringLiteral("○ guest stopped"));
+        QCOMPARE(c.state, QStringLiteral("down"));
+        QVERIFY(c.tooltip.startsWith(QStringLiteral("Connect starts Remora's Linux guest.")));
+    }
+    void runnerChipForARunningGuest() {
+        const QString err = QStringLiteral("Cannot connect to the Docker daemon at "
+                                           "unix:///var/run/docker.sock");
+        // A failure left from an earlier start does not hide that the guest now runs.
+        const GuestChip c = guestRunnerChip(true, QStringLiteral("Docker reachable"),
+                                            QStringLiteral("old"), err, GuestVm::stateDir());
+        QCOMPARE(c.text, QStringLiteral("? guest unavailable"));
+        QCOMPARE(c.state, QStringLiteral("unknown"));
+        QVERIFY(c.tooltip.contains(err));
+        // Docker answered: the container's own state is the row's.
+        QCOMPARE(guestRunnerChip(true, QStringLiteral("Docker reachable"), QStringLiteral("old"),
+                                 {}, GuestVm::stateDir()).text,
+                 QString());
     }
 
 private:

@@ -15,6 +15,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   check a guest start makes, and the end of QEMU's output and of the Linux console. It never
   starts or stops the guest ([Windows](docs/user/Windows.md#the-guest)).
 
+### Fixed
+
+- When Remora's Linux guest failed to start, the Runners tab showed it only as stopped. Its
+  chip now reads "✕ guest start failed: <step>", naming the step that failed, and its tooltip
+  gives the reason and where the logs are: the Linux console log in the guest's folder and the
+  report `remora guest diagnose` writes. The next start that succeeds clears it. A guest that
+  runs but whose Docker does not answer still shows "? guest unavailable" with Docker's error.
+
 ## [2026.12.5] - 2026-12-10
 
 ### Fixed

@@ -283,6 +283,10 @@ struct BackendConfig {
     // /data-base; dataDir then becomes the per-instance /data-diff (upper+work) instead of a
     // plain /data bind. Unset → a per-backend default shared by all profiles on that host.
     std::optional<QString> dataBaseDir;
+    // The durable half of a data dir under /tmp (data_sync_dir=, bd remora-z84a): synced into the
+    // live tmpfs dir at start and back out at stop. Read only when the data dir is volatile;
+    // unset → the resolver's per-instance default.
+    std::optional<QString> dataSyncDir;
     std::optional<int> hostAdbPort;
     // Host address the bridge-mode adb port is published on (adb_bind=). Unset → the resolver's
     // per-backend default: loopback on bare, every interface on remote. "0.0.0.0" publishes on

@@ -6668,6 +6668,7 @@ void MainWindow::probeRunStatuses() {
         };
         QHash<QString, RowState> states;
         std::optional<bool> guestRunning;
+        GuestVm::Status guest;
         for (const Deployment &d : deps) {
             RemoraConfig cfg = loadInstance(settingsPath, d.profile);
             // the row's host decides the target, exactly as runProfile applies it — empty
@@ -6683,7 +6684,8 @@ void MainWindow::probeRunStatuses() {
             if (st.managedGuest) {
                 if (!guestRunning.has_value()) {
                     RealSpawner sp;
-                    guestRunning = GuestVm(sp).status().running;
+                    guest = GuestVm(sp).status();
+                    guestRunning = guest.running;
                     // A guest begun by the CLI may be using a new block of loopback ports.
                     if (*guestRunning) GuestVm::registerFromState();
                 }
@@ -6707,9 +6709,10 @@ void MainWindow::probeRunStatuses() {
             }
             states.insert(d.name, st);
         }
+        const QString guestDir = GuestVm::stateDir();
         QMetaObject::invokeMethod(
             this,
-            [this, states] {
+            [this, states, guest, guestDir] {
                 // a chain in flight owns the chips — its transitory verbs must not be
                 // overwritten with a pre-action snapshot
                 if (running_) return;
@@ -6718,13 +6721,15 @@ void MainWindow::probeRunStatuses() {
                     const QString n = it->data(0, Qt::UserRole).toString();
                     if (!states.contains(n)) continue;
                     const RowState st = states.value(n);
-                    if (st.guestStopped)
-                        setRunPill(it, QStringLiteral("○ guest stopped"), QStringLiteral("down"),
-                                   QStringLiteral("Connect starts Remora's Linux guest. If it "
-                                                  "fails to start, open the Log pane for details."));
+                    const GuestChip chip =
+                        st.managedGuest ? guestRunnerChip(!st.guestStopped, guest.failedStep,
+                                                          guest.failureReason, st.dockerError,
+                                                          guestDir)
+                                        : GuestChip{};
+                    if (!chip.text.isEmpty())
+                        setRunPill(it, chip.text, chip.state, chip.tooltip);
                     else if (!st.dockerError.isEmpty())
-                        setRunPill(it, st.managedGuest ? QStringLiteral("? guest unavailable")
-                                                      : QStringLiteral("? docker unreachable"),
+                        setRunPill(it, QStringLiteral("? docker unreachable"),
                                    QStringLiteral("unknown"), st.dockerError);
                     else if (st.container == PsState::Paused)
                         setRunPill(it, QStringLiteral("◐ asleep"), QStringLiteral("asleep"),

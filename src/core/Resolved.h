@@ -56,6 +56,10 @@ struct ResolvedConfig {
     // image tag was derived from. Asked where the release changes what the HOST must provide.
     int androidVersion = 16;
     QString dataBaseDir;  // overlayfs shared lower layer — mounted only when useOverlayfs
+    // The durable half of a volatile data dir (bd remora-z84a): empty when dataDir is not under
+    // /tmp (no sync), otherwise the absolute on-disk dir dataDir is synced from at start and back
+    // to at stop. data_sync_dir= when the profile sets one, else one per data dir under $HOME.
+    QString dataSyncDir;
     std::optional<QString> rezmodsDir;  // shared staging tree on the docker host (opt-in)
     // Where the in-Android updater and `remora update-watch` meet, bind-mounted at the
     // /rezmods/updater the RemoraUpdater app reads its state from and leaves Apply in. Empty when

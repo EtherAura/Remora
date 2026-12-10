@@ -44,6 +44,11 @@ public:
         int sshPort = 0;
         QString accel;
         QString image;             // "Alpine …, kernel …" from the manifest
+        // The last start's failure, as ensureRunning recorded it (last-start-failure.json in
+        // stateDir()): the step's name and its one-line reason. Empty when the last start
+        // succeeded or none has failed.
+        QString failedStep;
+        QString failureReason;
     };
     Status status() const;
 
@@ -75,5 +80,18 @@ private:
     Spawner &sp_;
     int startBudgetMs_;
 };
+
+// What a guest row's chip on the Runners tab says, from the guest's state alone. Pure: no probe,
+// no file read. `running` is Status::running, `failedStep`/`failureReason` its last failure,
+// `dockerError` the first line of a Docker that did not answer in a running guest, and
+// `stateDir` where the logs are (GuestVm::stateDir()). An empty text means the guest runs and
+// its Docker answered, so the container's own state is the row's.
+struct GuestChip {
+    QString text;
+    QString state;  // the pill's style: "down" or "unknown"
+    QString tooltip;
+};
+GuestChip guestRunnerChip(bool running, const QString &failedStep, const QString &failureReason,
+                          const QString &dockerError, const QString &stateDir);
 
 }  // namespace remora

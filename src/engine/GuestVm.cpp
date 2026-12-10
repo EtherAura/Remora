@@ -189,7 +189,47 @@ void stepDone(const LineSink &log, const QString &step, const QString &note = {}
                             : QStringLiteral("guest start: %1: ok (%2)").arg(step, note));
 }
 
+// The last start's failure, kept beside state.json so a status asked later (the Runners tab, a
+// second process) can name it after the start's own output is gone. One line each: the reason is
+// shown in a tooltip, and the start's full output stays in its log.
+const QString kFailureFile = QStringLiteral("last-start-failure.json");
+
+QString firstLine(const QString &text) {
+    return text.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
+}
+
+void recordStartFailure(const QString &step, const QString &why) {
+    if (!QDir().mkpath(GuestVm::stateDir())) return;
+    const QString out = path(kFailureFile);
+    // QSaveFile writes through a symlink to its target: a link here goes, and is never followed.
+    if (QFileInfo(out).isSymLink() && !QFile::remove(out)) return;
+    QJsonObject o;
+    o.insert(QStringLiteral("step"), step);
+    o.insert(QStringLiteral("reason"), firstLine(why));
+    QSaveFile f(out);
+    const QByteArray json = QJsonDocument(o).toJson();
+    if (f.open(QIODevice::WriteOnly) && f.write(json) == json.size()) f.commit();
+}
+
+void clearStartFailure() {
+    const QString out = path(kFailureFile);
+    if (QFileInfo::exists(out) || QFileInfo(out).isSymLink()) QFile::remove(out);
+}
+
+// {step, reason}, both empty when there is no record, or none that names a step.
+QPair<QString, QString> readStartFailure() {
+    const QString in = path(kFailureFile);
+    if (!QFileInfo(in).isFile() || QFileInfo(in).isSymLink()) return {};
+    QFile f(in);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QJsonObject o = QJsonDocument::fromJson(f.read(64 * 1024)).object();
+    const QString step = firstLine(o.value(QStringLiteral("step")).toString());
+    if (step.isEmpty()) return {};
+    return {step, firstLine(o.value(QStringLiteral("reason")).toString())};
+}
+
 StepResult failedAt(const QString &step, const QString &why, const QString &tail = {}) {
+    recordStartFailure(step, why);
     return StepResult::fail(
         QStringLiteral("guest start failed at step \"%1\": %2").arg(step, why), tail);
 }
@@ -319,6 +359,9 @@ GuestVm::Status GuestVm::status() const {
     st.pid = st.running ? s.pid : 0;
     st.sshPort = s.sshPort;
     st.accel = s.accel;
+    const auto failure = readStartFailure();
+    st.failedStep = failure.first;
+    st.failureReason = failure.second;
     return st;
 }
 
@@ -330,7 +373,36 @@ bool GuestVm::isReady() {
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log) {
-    return ensureRunning(rc, log, false);
+    // A failure records itself where it is made (failedAt); a start that gets through forgets
+    // the last one.
+    const StepResult r = ensureRunning(rc, log, false);
+    if (r.ok) clearStartFailure();
+    return r;
+}
+
+GuestChip guestRunnerChip(bool running, const QString &failedStep, const QString &failureReason,
+                          const QString &dockerError, const QString &stateDir) {
+    if (running) {
+        if (dockerError.isEmpty()) return {};
+        return {QStringLiteral("? guest unavailable"), QStringLiteral("unknown"),
+                QStringLiteral("Remora's Linux guest is running, but Docker in it did not "
+                               "answer: %1").arg(dockerError)};
+    }
+    if (failedStep.isEmpty())
+        return {QStringLiteral("○ guest stopped"), QStringLiteral("down"),
+                QStringLiteral("Connect starts Remora's Linux guest. If it fails to start, open "
+                               "the Log pane for details.")};
+    const QString dir = QDir::toNativeSeparators(stateDir);
+    const QString sep(QDir::separator());
+    QString tip = QStringLiteral("Remora's Linux guest did not start: step \"%1\" failed")
+                      .arg(failedStep);
+    if (!failureReason.isEmpty()) tip += QStringLiteral(": ") + failureReason;
+    tip += QStringLiteral("\n\nLinux console log: %1%2console.log\n"
+                          "`remora guest diagnose` writes a report for a bug to %1%2diagnose.txt\n"
+                          "Connect tries the start again.")
+               .arg(dir, sep);
+    return {QStringLiteral("✕ guest start failed: %1").arg(failedStep), QStringLiteral("down"),
+            tip};
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
