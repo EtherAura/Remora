@@ -6,6 +6,7 @@
 #include "core/DesktopEntries.h"
 #include "core/GpuMemory.h"
 #include "core/ManagedHost.h"
+#include "core/OutputLayout.h"
 #include "core/Parsers.h"
 #include "core/QrCode.h"
 
@@ -20,6 +21,31 @@ static QString fx(const QString &name) {
 class TestParsers : public QObject {
     Q_OBJECT
 private slots:
+    void kscreenEnabledPrecedence_data() {
+        QTest::addColumn<QByteArray>("json");
+        QTest::addColumn<bool>("expectedEnabled");
+
+        QTest::newRow("disabled-but-connected") << QByteArray(
+            R"({"outputs":[{"name":"DP-1","enabled":false,"connected":true}]})") << false;
+        QTest::newRow("enabled-but-disconnected") << QByteArray(
+            R"({"outputs":[{"name":"DP-1","enabled":true,"connected":false}]})") << true;
+        QTest::newRow("connected-only") << QByteArray(
+            R"({"outputs":[{"name":"DP-1","connected":true}]})") << true;
+        QTest::newRow("disconnected-only") << QByteArray(
+            R"({"outputs":[{"name":"DP-1","connected":false}]})") << false;
+        QTest::newRow("neither-field") << QByteArray(
+            R"({"outputs":[{"name":"DP-1"}]})") << false;
+    }
+
+    void kscreenEnabledPrecedence() {
+        QFETCH(QByteArray, json);
+        QFETCH(bool, expectedEnabled);
+
+        const auto outputs = remora::outputs::parseKScreenJson(json);
+        QCOMPARE(outputs.size(), 1);
+        QCOMPARE(outputs.front().enabled, expectedEnabled);
+    }
+
     void desktopEntryLocaleFallbackOrder() {
         const QString locale = QStringLiteral("sr_RS.UTF-8@latin");
         const QString countryModifier = QStringLiteral("Name[sr_RS@latin]=Serbian (Serbia, Latin)\n");
