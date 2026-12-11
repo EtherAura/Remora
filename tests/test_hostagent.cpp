@@ -784,6 +784,39 @@ private slots:
         QVERIFY(t.translate(m).isEmpty());
     }
 
+    void cancelReleasesAllTouchesInIdOrder() {
+        hostinput::Translator t;
+        t.setOutput(QRectF(0, 0, 100, 200));
+        mirror::ControlMessage m;
+        m.type = mirror::ControlRecord::Pointer;
+        m.tool = mirror::PointerTool::Finger;
+        m.at = {0.1f, 0.5f};
+        m.action = 0;  // DOWN
+        m.pointerId = 9;
+        t.translate(m);
+        m.pointerId = 3;
+        t.translate(m);
+
+        m.action = 3;  // CANCEL
+        const auto ops = t.translate(m);
+        QCOMPARE(ops.size(), 3);
+        QCOMPARE(ops[0].kind, hostinput::InputOp::TouchUp);
+        QCOMPARE(ops[0].code, quint32(3));
+        QCOMPARE(ops[1].kind, hostinput::InputOp::TouchUp);
+        QCOMPARE(ops[1].code, quint32(9));
+        QCOMPARE(ops[2].kind, hostinput::InputOp::TouchFrame);
+        QCOMPARE(ops[2].code, quint32(0));
+
+        for (const quint32 id : {3u, 9u}) {
+            m.pointerId = id;
+            m.action = 2;  // MOVE
+            QVERIFY(t.translate(m).isEmpty());
+            m.action = 1;  // UP
+            QVERIFY(t.translate(m).isEmpty());
+        }
+        QVERIFY(t.releaseAll().isEmpty());
+    }
+
     void wheelScrollsUnderThePointer() {
         hostinput::Translator t;
         t.setOutput(QRectF(0, 0, 100, 100));
