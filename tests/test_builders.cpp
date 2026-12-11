@@ -4284,11 +4284,33 @@ private slots:
         //    every per-project record has to go BEFORE it runs — a survivor would claim "applied" for
         //    a project that was just reset to upstream. Made safe by construction, not by reasoning.
         QCOMPARE(pass("R1", "A2", "B2"), 0);
-        QCOMPARE(sh(buildPatchStatePrologue(tree, "R2", fps("A2", "B2"), {})), 0);
+        // Leave the marker behind as an interrupted incremental build would.
+        QCOMPARE(sh(buildPatchStatePrologue(tree, "R1", fps("A2", "B2"), {})), 0);
+        QVERIFY(QFile::exists(f.skipMark));
+        const QString fullPrologue = buildPatchStatePrologue(tree, "R2", fps("A2", "B2"), {});
+        const QString downstream = tree + QStringLiteral("/global-sync-ran");
+        const QString recordSync = QStringLiteral(": > %1").arg(downstream);
+        const QString globalSyncGuard = QStringLiteral("[ -f %1 ] || { %2 ; }")
+                                            .arg(f.skipMark, recordSync);
+        QCOMPARE(sh(fullPrologue + QStringLiteral(" && ") + globalSyncGuard), 0);
         QVERIFY(!QFile::exists(f.skipMark));
+        QVERIFY(QFile::exists(downstream));
         QVERIFY(QDir(f.stateDir).entryList(QDir::Files).isEmpty());
         QVERIFY(!QFile::exists(fbMark));
         QVERIFY(!QFile::exists(c2Mark));
+
+        QVERIFY(QFile::remove(downstream));
+        QVERIFY(QDir().mkdir(f.skipMark));
+        QCOMPARE(sh(fullPrologue + QStringLiteral(" && ") + recordSync), 1);
+        QVERIFY(QFileInfo(f.skipMark).isDir());
+        QVERIFY(!QFile::exists(downstream));
+        QVERIFY(QDir().rmdir(f.skipMark));
+
+        QVERIFY(QFile::link(f.stateDir, f.skipMark));
+        QCOMPARE(sh(fullPrologue + QStringLiteral(" && ") + globalSyncGuard), 0);
+        QVERIFY(!QFileInfo(f.skipMark).isSymLink());
+        QVERIFY(QFileInfo(f.stateDir).isDir());
+        QVERIFY(QFile::exists(downstream));
 
         // 7. A record for a project this build does not manage — a registry entry that went away, or
         //    a tree written by a different Remora. Nothing can be concluded about it, so: full pass.

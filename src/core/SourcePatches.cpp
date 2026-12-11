@@ -1442,7 +1442,8 @@ QString buildPatchStatePrologue(const QString &tree, const QString &repoFp,
                "for e in $RP_E $RP_C; do [ \"$n\" = \"${e%%|*}\" ] && k=1; done; "
                "[ -n \"$k\" ] && continue; RP_FULL=1; "
                "echo \"patch state: unrecognised record $b — forcing a full pass\"; done; "
-               "if [ -n \"$RP_FULL\" ]; then rm -f %2/*; "
+               // An interrupted incremental pass can leave the global sync skip marker behind.
+               "if [ -n \"$RP_FULL\" ]; then rm -f %7 || exit 1; rm -f %2/*; "
                "echo 'patch inputs changed (or first build) — full reset, sync and apply'; "
                "else touch %7; "
                "for e in $RP_E; do s=${e%%|*}; r=${e#*|}; p=${r%%|*}; g=${e##*|}; ok=; "
