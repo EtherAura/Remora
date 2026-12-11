@@ -57,7 +57,15 @@ QString windowsFileName(const QString &name) {
     static const QRegularExpression kDevice(
         QStringLiteral("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?$"),
         QRegularExpression::CaseInsensitiveOption);
-    if (s.isEmpty() || kDevice.match(s).hasMatch()) s += QLatin1Char('_');
+    if (s.isEmpty()) return QStringLiteral("_");
+    const QRegularExpressionMatch device = kDevice.match(s);
+    if (device.hasMatch()) {
+        s.insert(device.capturedLength(1), QLatin1Char('_'));
+        if (s.size() > 100) {
+            s.truncate(100);
+            while (s.endsWith(QLatin1Char('.')) || s.endsWith(QLatin1Char(' '))) s.chop(1);
+        }
+    }
     return s;
 }
 

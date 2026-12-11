@@ -5109,10 +5109,24 @@ private slots:
         QCOMPARE(windowsFileName(QStringLiteral("a/b\\c|d*")), QStringLiteral("a_b_c_d_"));
         QCOMPARE(windowsFileName(QStringLiteral("Done. ")), QStringLiteral("Done"));
         QCOMPARE(windowsFileName(QStringLiteral("CON")), QStringLiteral("CON_"));
-        QCOMPARE(windowsFileName(QStringLiteral("nul.txt")), QStringLiteral("nul.txt_"));
+        QCOMPARE(windowsFileName(QStringLiteral("nul.txt")), QStringLiteral("nul_.txt"));
         QCOMPARE(windowsFileName(QStringLiteral("Console")), QStringLiteral("Console"));
         QCOMPARE(windowsFileName(QString()), QStringLiteral("_"));
         QCOMPARE(windowsFileName(QString(300, QLatin1Char('x'))).size(), 100);
+        QCOMPARE(windowsFileName(QStringLiteral("Com1.Tar.Gz")), QStringLiteral("Com1_.Tar.Gz"));
+        QCOMPARE(windowsFileName(QStringLiteral("Console.txt")), QStringLiteral("Console.txt"));
+        QCOMPARE(windowsFileName(QStringLiteral("Lpt9.\nlog")), QStringLiteral("Lpt9_._log"));
+        QCOMPARE(windowsFileName(QStringLiteral("PRN.")), QStringLiteral("PRN_"));
+        QCOMPARE(windowsFileName(QStringLiteral("NUL.") + QString(96, QLatin1Char('x'))),
+                 QStringLiteral("NUL_.") + QString(95, QLatin1Char('x')));
+        QCOMPARE(windowsFileName(QStringLiteral("AUX.") + QString(94, QLatin1Char('x')) +
+                                 QStringLiteral(".x")),
+                 QStringLiteral("AUX_.") + QString(94, QLatin1Char('x')));
+        for (const QString &name : {QStringLiteral("CON"), QStringLiteral("nul.txt"),
+                                    QStringLiteral("Com1.Tar.Gz")}) {
+            const QString shortcut = windowsFileName(name) + QStringLiteral(".lnk");
+            QCOMPARE(windowsFileName(shortcut), shortcut);
+        }
     }
 
     // The agent renders 192-pixel PNGs; Windows reads a PNG inside an .ico as it is.

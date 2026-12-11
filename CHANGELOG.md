@@ -17,6 +17,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Windows Start menu shortcuts now work for app names that use a reserved device name with an extension, such as `nul.txt`.
 - Source builds now run the full sync when inputs change after an interrupted incremental build.
 - `--shortcut-mod` now rejects values with empty terms, such as `,` or `lctrl++lalt`.
 - When Remora's Linux guest failed to start, the Runners tab showed it only as stopped. Its
