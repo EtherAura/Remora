@@ -46,6 +46,35 @@ private slots:
         QCOMPARE(outputs.front().enabled, expectedEnabled);
     }
 
+    void kscreenSelectsExactModeId_data() {
+        QTest::addColumn<QByteArray>("json");
+        QTest::addColumn<QSize>("expectedPixelSize");
+
+        QTest::newRow("numeric-current-string-mode") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":12,"modes":[
+            {"id":"112","size":{"width":1280,"height":720}},
+            {"id":"12","size":{"width":1920,"height":1080}}]}
+        ]})") << QSize(1920, 1080);
+        QTest::newRow("string-current-numeric-mode") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"12","modes":[
+            {"id":112,"size":{"width":1280,"height":720}},
+            {"id":12,"size":{"width":1920,"height":1080}}]}
+        ]})") << QSize(1920, 1080);
+        QTest::newRow("unmatched-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":12,"modes":[
+            {"id":"112","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
+    }
+
+    void kscreenSelectsExactModeId() {
+        QFETCH(QByteArray, json);
+        QFETCH(QSize, expectedPixelSize);
+
+        const auto outputs = remora::outputs::parseKScreenJson(json);
+        QCOMPARE(outputs.size(), 1);
+        QCOMPARE(outputs.front().pixelSize, expectedPixelSize);
+    }
+
     void desktopEntryLocaleFallbackOrder() {
         const QString locale = QStringLiteral("sr_RS.UTF-8@latin");
         const QString countryModifier = QStringLiteral("Name[sr_RS@latin]=Serbian (Serbia, Latin)\n");
