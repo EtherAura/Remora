@@ -16,6 +16,12 @@ QHash<QString, QString> gRoots;  // dockerHost '\n' tag -> registered root ("" =
 QString key(const QString &dockerHost, const QString &tag) {
     return dockerHost + QLatin1Char('\n') + tag;
 }
+
+QString firstRegisteredTag(const QStringList &tags) {
+    for (const QString &t : tags)
+        if (findImageTag(t)) return t;
+    return QString();
+}
 }  // namespace
 
 QString imageHostKey(const ResolvedConfig &r) {
@@ -40,8 +46,7 @@ void forgetImageRoots() {
 }
 
 QString registeredTagAmong(const QStringList &tags) {
-    for (const QString &t : tags)
-        if (findImageTag(t)) return t;
+    if (const QString exact = firstRegisteredTag(tags); !exact.isEmpty()) return exact;
     QString best;
     for (const QString &t : tags)
         for (const ImageTag &r : imageTags())
@@ -83,20 +88,15 @@ QString parseImageRootProbe(const QString &out, const QString &pin) {
     if (self == images.cend() || self->layers.isEmpty()) return QString();
     // Exact names only from here on: layers are evidence, and the suffix rule is a guess from a
     // name, which is all the label path has left once a root's plain tag has moved on.
-    const auto exact = [](const QStringList &tags) {
-        for (const QString &t : tags)
-            if (findImageTag(t)) return t;
-        return QString();
-    };
     // The pin under a registered name as well is that image, retagged.
-    if (const QString same = exact(self->tags); !same.isEmpty()) return same;
+    if (const QString same = firstRegisteredTag(self->tags); !same.isEmpty()) return same;
     QString best;
     qsizetype bestDepth = 0;
     for (const Image &i : images) {
         const qsizetype n = i.layers.size();
         if (n == 0 || n > self->layers.size() || n <= bestDepth) continue;
         if (self->layers.mid(0, n) != i.layers) continue;
-        if (const QString t = exact(i.tags); !t.isEmpty()) {
+        if (const QString t = firstRegisteredTag(i.tags); !t.isEmpty()) {
             best = t;
             bestDepth = n;
         }
