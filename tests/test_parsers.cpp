@@ -3,6 +3,7 @@
 
 #include "TestPlatform.h"
 #include "core/Backend.h"
+#include "core/DesktopEntries.h"
 #include "core/GpuMemory.h"
 #include "core/ManagedHost.h"
 #include "core/Parsers.h"
@@ -19,6 +20,42 @@ static QString fx(const QString &name) {
 class TestParsers : public QObject {
     Q_OBJECT
 private slots:
+    void desktopEntryLocaleFallbackOrder() {
+        const QString locale = QStringLiteral("sr_RS.UTF-8@latin");
+        const QString countryModifier = QStringLiteral("Name[sr_RS@latin]=Serbian (Serbia, Latin)\n");
+        const QString country = QStringLiteral("Name[sr_RS]=Serbian (Serbia)\n");
+        const QString modifier = QStringLiteral("Name[sr@latin]=Serbian (Latin)\n");
+        const QString language = QStringLiteral("Name[sr]=Serbian\n");
+        const QString defaultName = QStringLiteral("Example");
+        QString entryText = QStringLiteral("[Desktop Entry]\n"
+                                           "Type=Application\n"
+                                           "Exec=example\n"
+                                           "Name=Example\n")
+                            + countryModifier + country + modifier + language;
+
+        const auto nameForLocale = [&](const QString &requestedLocale) {
+            const auto entry = desktop::parseDesktopEntry(QStringLiteral("example"), entryText,
+                                                          {}, requestedLocale);
+            return entry ? entry->name : QString();
+        };
+
+        QCOMPARE(nameForLocale(locale), QStringLiteral("Serbian (Serbia, Latin)"));
+        QCOMPARE(nameForLocale(QString()), defaultName);
+        QCOMPARE(nameForLocale(QStringLiteral("sr_RS.UTF-8@latinextra")),
+                 QStringLiteral("Serbian (Serbia)"));
+
+        entryText.remove(countryModifier);
+        QCOMPARE(nameForLocale(locale), QStringLiteral("Serbian (Serbia)"));
+        entryText.remove(country);
+        QCOMPARE(nameForLocale(locale), QStringLiteral("Serbian (Latin)"));
+        QCOMPARE(nameForLocale(QStringLiteral("sr_RS.UTF-8@latinextra")),
+                 QStringLiteral("Serbian"));
+        entryText.remove(modifier);
+        QCOMPARE(nameForLocale(locale), QStringLiteral("Serbian"));
+        entryText.remove(language);
+        QCOMPARE(nameForLocale(locale), defaultName);
+    }
+
     void terminalQrArtPadsOddFinalRow() {
         const QString art = remora::qr::terminalArt(QList<QList<bool>>{{true}}, 1);
         const QString expected = QStringLiteral("\x1b[40;37m\u2588\u2580\u2588\x1b[0m\n"
