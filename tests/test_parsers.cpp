@@ -75,6 +75,16 @@ private slots:
         QCOMPARE(outputs.front().pixelSize, expectedPixelSize);
     }
 
+    void repairParksBesideNegativeDesk() {
+        const outputs::OutputState monitor{QStringLiteral("DP-1"), true, QPoint(-300, -100),
+                                           1.0, 1, QSize(200, 80)};
+        const outputs::OutputState virtualOutput{QStringLiteral("Virtual-remora-1"), true,
+                                                 QPoint(0, 0), 1.0, 2, QSize(100, 80)};
+
+        QCOMPARE(outputs::repairArgs({monitor}, {monitor, virtualOutput}, {{virtualOutput.name}}),
+                 QStringList{QStringLiteral("output.Virtual-remora-1.position.-100,-100")});
+    }
+
     void desktopEntryLocaleFallbackOrder() {
         const QString locale = QStringLiteral("sr_RS.UTF-8@latin");
         const QString countryModifier = QStringLiteral("Name[sr_RS@latin]=Serbian (Serbia, Latin)\n");
