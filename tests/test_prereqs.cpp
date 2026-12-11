@@ -1558,10 +1558,16 @@ private slots:
         QVERIFY(!isReady(checkReadiness(Backend::Remote, c)));
     }
 
-    // The adb row blocks a local host: on an otherwise-ready bare host a missing adb is the sole
-    // blocker, named with its package, and a present one leaves the host ready. linuxClient()
-    // pins the remedy's wording, which follows the client OS rather than the target.
-    void bareAdbMissingIsTheSoleRequiredBlocker() {
+    void adbMissingIsTheSoleRequiredBlocker_data() {
+        QTest::addColumn<bool>("remote");
+        QTest::newRow("bare") << false;
+        QTest::newRow("remote") << true;
+    }
+
+    // Both targets require the client's adb. Use a Linux client to pin the package remedy.
+    void adbMissingIsTheSoleRequiredBlocker() {
+        QFETCH(bool, remote);
+        const Backend backend = remote ? Backend::Remote : Backend::Bare;
         const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
             int found = 0;
             PrereqResult row;
@@ -1573,12 +1579,17 @@ private slots:
             return qMakePair(found, row);
         };
         HostCapabilities c = linuxClient();
-        c.inDockerGroup = true;
-        c.dockerDaemonOk = true;
-        c.modAshmem = true;
+        if (remote) {
+            c.sshReachable = true;
+            c.remoteDockerOk = true;
+        } else {
+            c.inDockerGroup = true;
+            c.dockerDaemonOk = true;
+            c.modAshmem = true;
+        }
 
         c.adbPresent = false;
-        const QVector<PrereqResult> missing = checkReadiness(Backend::Bare, c);
+        const QVector<PrereqResult> missing = checkReadiness(backend, c);
         const auto [missingCount, bad] = find(missing, QStringLiteral("adb"));
         QCOMPARE(missingCount, 1);
         QCOMPARE(bad.label, QStringLiteral("adb present on the host"));
@@ -1595,7 +1606,7 @@ private slots:
         QCOMPARE(blocking.first().severity, QStringLiteral("required"));
 
         c.adbPresent = true;
-        const QVector<PrereqResult> present = checkReadiness(Backend::Bare, c);
+        const QVector<PrereqResult> present = checkReadiness(backend, c);
         const auto [presentCount, good] = find(present, QStringLiteral("adb"));
         QCOMPARE(presentCount, 1);
         QCOMPARE(good.label, QStringLiteral("adb present on the host"));
