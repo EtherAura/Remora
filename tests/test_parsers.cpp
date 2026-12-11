@@ -75,6 +75,48 @@ private slots:
         QCOMPARE(outputs.front().pixelSize, expectedPixelSize);
     }
 
+    void repairParksBesideNegativeDesk() {
+        const outputs::OutputState monitor{QStringLiteral("DP-1"), true, QPoint(-300, -100),
+                                           1.0, 1, QSize(200, 80)};
+        const outputs::OutputState virtualOutput{QStringLiteral("Virtual-remora-1"), true,
+                                                 QPoint(0, 0), 1.0, 2, QSize(100, 80)};
+
+        QCOMPARE(outputs::repairArgs({monitor}, {monitor, virtualOutput}, {{virtualOutput.name}}),
+                 QStringList{QStringLiteral("output.Virtual-remora-1.position.-100,-100")});
+    }
+
+    void repairLeavesUnavailableSnapshotOutputAlone_data() {
+        QTest::addColumn<bool>("present");
+        QTest::addColumn<bool>("enabled");
+        QTest::addColumn<int>("replicationSource");
+
+        QTest::newRow("absent") << false << true << 0;
+        QTest::newRow("disabled") << true << false << 0;
+        QTest::newRow("replicated") << true << true << 1;
+    }
+
+    void repairLeavesUnavailableSnapshotOutputAlone() {
+        QFETCH(bool, present);
+        QFETCH(bool, enabled);
+        QFETCH(int, replicationSource);
+
+        const outputs::OutputState monitor{QStringLiteral("DP-1"), true, QPoint(0, 0),
+                                           1.0, 1, QSize(1920, 1080)};
+        const outputs::OutputState snapshot{QStringLiteral("DP-2"), true, QPoint(1920, 0),
+                                            1.0, 2, QSize(1920, 1080)};
+        QList<outputs::OutputState> current{monitor};
+        if (present) {
+            auto changed = snapshot;
+            changed.enabled = enabled;
+            changed.pos = QPoint(0, 1080);
+            changed.priority = enabled ? 3 : 0;
+            changed.replicationSource = replicationSource;
+            current << changed;
+        }
+
+        QCOMPARE(outputs::repairArgs({monitor, snapshot}, current, {}), QStringList{});
+    }
+
     void desktopEntryLocaleFallbackOrder() {
         const QString locale = QStringLiteral("sr_RS.UTF-8@latin");
         const QString countryModifier = QStringLiteral("Name[sr_RS@latin]=Serbian (Serbia, Latin)\n");
