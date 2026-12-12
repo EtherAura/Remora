@@ -6,16 +6,24 @@ namespace remora::launchunit {
 
 namespace {
 
-// systemd's unit name escaping undone: \xNN is that byte.
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// systemd's unit name escaping undone: \xNN, exactly two hex digits, is that byte. Integer
+// parsing is not the check: it takes a sign or a space, and \x+4 is no escape.
 QString unescape(const QString &s) {
     QByteArray out;
     const QByteArray in = s.toUtf8();
     for (qsizetype i = 0; i < in.size(); ++i) {
         if (in[i] == '\\' && i + 3 < in.size() && in[i + 1] == 'x') {
-            bool ok = false;
-            const int byte = in.mid(i + 2, 2).toInt(&ok, 16);
-            if (ok) {
-                out.append(char(byte));
+            const int high = hexDigit(in[i + 2]);
+            const int low = hexDigit(in[i + 3]);
+            if (high >= 0 && low >= 0) {
+                out.append(char(high * 16 + low));
                 i += 3;
                 continue;
             }

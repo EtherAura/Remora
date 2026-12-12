@@ -5,6 +5,7 @@
 #include "core/Backend.h"
 #include "core/DesktopEntries.h"
 #include "core/GpuMemory.h"
+#include "core/LaunchUnit.h"
 #include "core/ManagedHost.h"
 #include "core/OutputLayout.h"
 #include "core/Parsers.h"
@@ -158,6 +159,37 @@ private slots:
         const QString expected = QStringLiteral("\x1b[40;37m\u2588\u2580\u2588\x1b[0m\n"
                                                 "\x1b[40;37m\u2580\u2580\u2580\x1b[0m\n");
         QCOMPARE(art, expected);
+    }
+
+    // A unit-name escape is a backslash, x and exactly two hex digits; anything else is literal.
+    void launchedAppDecodesOnlyTwoHexDigitEscapes_data() {
+        QTest::addColumn<QByteArray>("unit");
+        QTest::addColumn<QString>("id");
+        QTest::newRow("signed pair") << QByteArray("app-foo\\x+4@1a2b.service")
+                                     << QStringLiteral("foo\\x+4");
+        QTest::newRow("signed scope") << QByteArray("app-foo\\x+4bar-1234.scope")
+                                      << QStringLiteral("foo\\x+4bar");
+        QTest::newRow("space pair") << QByteArray("app-foo\\x 4@1a2b.service")
+                                    << QStringLiteral("foo\\x 4");
+        QTest::newRow("short escape") << QByteArray("app-foo\\x4@1a2b.service")
+                                      << QStringLiteral("foo\\x4");
+        QTest::newRow("short at end") << QByteArray("app-foo\\x4.service")
+                                      << QStringLiteral("foo\\x4");
+        QTest::newRow("non-hex pair") << QByteArray("app-foo\\xg1@1a2b.service")
+                                      << QStringLiteral("foo\\xg1");
+        QTest::newRow("half hex pair") << QByteArray("app-foo\\x4g@1a2b.service")
+                                       << QStringLiteral("foo\\x4g");
+        QTest::newRow("uppercase pair") << QByteArray("app-wine\\x2Dnotepad@1a2b.service")
+                                        << QStringLiteral("wine-notepad");
+        QTest::newRow("uppercase at end") << QByteArray("app-foo\\x2D.service")
+                                          << QStringLiteral("foo-");
+    }
+
+    void launchedAppDecodesOnlyTwoHexDigitEscapes() {
+        QFETCH(QByteArray, unit);
+        QFETCH(QString, id);
+        const QByteArray cgroup = "0::/user.slice/user@1000.service/app.slice/" + unit + "\n";
+        QCOMPARE(remora::launchunit::launchedApp(cgroup), id);
     }
 
     void gpuMemoryRejectsInvalidReadings() {

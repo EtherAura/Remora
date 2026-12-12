@@ -27,6 +27,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   runs but whose Docker does not answer still shows "? guest unavailable" with Docker's error.
 - Boot animations keep their frames when a ZIP comment contains bytes that resemble the end of
   the archive.
+- Window placement no longer misreads an app's launch unit whose name holds a malformed byte
+  escape such as `\x+4`: only a backslash, `x` and two hex digits decode, and anything else stays
+  as written.
 
 ## [2026.12.5] - 2026-12-10
 
