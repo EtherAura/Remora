@@ -4,9 +4,11 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <optional>
 
 #include "core/MirrorProto.h"
 
+struct AVCodec;
 struct AVCodecContext;
 struct AVFrame;
 struct AVPacket;
@@ -37,6 +39,10 @@ public:
     // The decoder opens lazily on the first media packet, because opus/aac/flac carry their
     // codec headers in a CONFIG packet that arrives first and becomes extradata.
     bool init(quint8 codecId, QString *error);
+    using CodecLookup = const AVCodec *(*)(int codecId);
+    // A null pointer means raw PCM. An empty optional means unsupported or unavailable.
+    static std::optional<const AVCodec *> selectDecoder(quint8 codecId, QString *error,
+                                                       CodecLookup lookup = nullptr);
     void submit(const MediaPacket &packet);
     void stop();
 
@@ -56,7 +62,6 @@ private:
     static constexpr int kMaxBacklogMs = 80;
 
     quint8 codecId_ = 0;
-    bool raw_ = false;      // kCodecRawAudio: the payload already is s16le 48 kHz stereo
     bool opened_ = false;
     bool failed_ = false;
     QByteArray extradata_;  // stashed from the config packet until the codec opens

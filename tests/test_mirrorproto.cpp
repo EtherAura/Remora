@@ -8,6 +8,7 @@
 #include "core/MirrorInput.h"
 #include "core/MirrorProto.h"
 #include "core/SplashFormats.h"
+#include "mirror/AudioPlayer.h"
 #include "mirror/Decoder.h"
 
 extern "C" {
@@ -1181,8 +1182,11 @@ private slots:
             lookups.append(codecId);
             return nullptr;
         };
-        for (const quint8 id : {quint8(0x00), quint8(0x04), quint8(0x7f), quint8(0xff), kCodecOpus,
-                                kCodecAac, kCodecFlac, kCodecRawAudio}) {
+        const std::pair<quint8, AVCodecID> allowed[] = {
+            {quint8(0x01), AV_CODEC_ID_H264}, {quint8(0x02), AV_CODEC_ID_HEVC}, {quint8(0x03), AV_CODEC_ID_AV1}};
+        for (int wire = 0; wire <= 0xff; ++wire) {
+            const auto id = quint8(wire);
+            if (id == 0x01 || id == 0x02 || id == 0x03) continue;
             lookups.clear();
             Decoder dec;
             dec.setCodecLookup(spy);
@@ -1191,8 +1195,8 @@ private slots:
             QVERIFY2(lookups.isEmpty(), qPrintable(QString::number(id, 16)));
             QCOMPARE(error, QStringLiteral("unsupported video codec 0x%1").arg(id, 2, 16, QLatin1Char('0')));
         }
-        const std::pair<quint8, AVCodecID> allowed[] = {
-            {quint8(0x01), AV_CODEC_ID_H264}, {quint8(0x02), AV_CODEC_ID_HEVC}, {quint8(0x03), AV_CODEC_ID_AV1}};
+        // Wire bytes 0x01 and 0x02 select H.264 and HEVC even though the corresponding
+        // integer AVCodecID values name MPEG-1 and MPEG-2. Check the actual lookup argument.
         for (const auto &[id, avId] : allowed) {
             lookups.clear();
             Decoder dec;
@@ -1201,6 +1205,50 @@ private slots:
             QVERIFY(!dec.init(id, QStringLiteral("auto"), &error));
             QCOMPARE(lookups, QList<int>{int(avId)});
             QCOMPARE(error, QStringLiteral("no decoder for codec 0x%1").arg(id, 2, 16, QLatin1Char('0')));
+        }
+    }
+
+    void audioDecoderSelectionAllowlist() {
+        static QList<int> lookups;
+        static const AVCodec decoder{};
+        const auto spy = [](int codecId) -> const AVCodec * {
+            lookups.append(codecId);
+            return &decoder;
+        };
+        for (int wire = 0; wire <= 0xff; ++wire) {
+            const auto id = quint8(wire);
+            lookups.clear();
+            QString error;
+            const auto selected = AudioPlayer::selectDecoder(id, &error, spy);
+            switch (wire) {
+                case 0x81:
+                case 0x82:
+                case 0x83: {
+                    const int expected[] = {AV_CODEC_ID_OPUS, AV_CODEC_ID_AAC, AV_CODEC_ID_FLAC};
+                    QCOMPARE(lookups, QList<int>{expected[wire - 0x81]});
+                    QVERIFY(selected.has_value());
+                    QCOMPARE(*selected, &decoder);
+                    QVERIFY(error.isEmpty());
+                    break;
+                }
+                case 0x84:
+                    QVERIFY(lookups.isEmpty());
+                    QVERIFY(selected.has_value());
+                    QVERIFY(*selected == nullptr);
+                    QVERIFY(error.isEmpty());
+                    break;
+                default:
+                    QVERIFY2(lookups.isEmpty(), qPrintable(QString::number(id, 16)));
+                    QVERIFY(!selected.has_value());
+                    QCOMPARE(error, QStringLiteral("unknown audio codec 0x%1").arg(id, 2, 16, QLatin1Char('0')));
+                    break;
+            }
+        }
+        const auto missing = [](int) -> const AVCodec * { return nullptr; };
+        for (const quint8 id : {kCodecOpus, kCodecAac, kCodecFlac}) {
+            QString error;
+            QVERIFY(!AudioPlayer::selectDecoder(id, &error, missing).has_value());
+            QCOMPARE(error, QStringLiteral("no decoder for audio codec ?"));
         }
     }
 

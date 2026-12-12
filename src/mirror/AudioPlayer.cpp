@@ -30,7 +30,6 @@ AudioPlayer::~AudioPlayer() {
 
 bool AudioPlayer::init(quint8 codecId, QString *error) {
     codecId_ = codecId;
-    raw_ = codecId == kCodecRawAudio;
 
     QAudioFormat fmt;
     fmt.setSampleRate(kRate);
@@ -68,24 +67,34 @@ bool AudioPlayer::init(quint8 codecId, QString *error) {
     return true;
 }
 
+std::optional<const AVCodec *> AudioPlayer::selectDecoder(quint8 codecId, QString *error,
+                                                         CodecLookup lookup) {
+    AVCodecID id;
+    switch (codecId) {
+        case kCodecOpus: id = AV_CODEC_ID_OPUS; break;
+        case kCodecAac: id = AV_CODEC_ID_AAC; break;
+        case kCodecFlac: id = AV_CODEC_ID_FLAC; break;
+        case kCodecRawAudio: return nullptr;
+        default:
+            if (error) *error = QStringLiteral("unknown audio codec 0x%1").arg(codecId, 2, 16, QLatin1Char('0'));
+            return std::nullopt;
+    }
+    const AVCodec *codec = lookup ? lookup(id) : avcodec_find_decoder(id);
+    if (!codec) {
+        if (error) *error = QStringLiteral("no decoder for audio codec ?");
+        return std::nullopt;
+    }
+    return codec;
+}
+
 // The codec headers travel in the stream's CONFIG packet (OpusHead / AudioSpecificConfig / the
 // fLaC header slice — the server pre-slices them to exactly the extradata libavcodec wants), so
 // the codec cannot open until that packet has arrived. Raw needs no codec at all.
 bool AudioPlayer::openCodec(QString *error) {
-    AVCodecID id;
-    switch (codecId_) {
-        case kCodecOpus: id = AV_CODEC_ID_OPUS; break;
-        case kCodecAac: id = AV_CODEC_ID_AAC; break;
-        case kCodecFlac: id = AV_CODEC_ID_FLAC; break;
-        default:
-            if (error) *error = QStringLiteral("unknown audio codec 0x%1").arg(codecId_, 2, 16, QLatin1Char('0'));
-            return false;
-    }
-    const AVCodec *codec = avcodec_find_decoder(id);
-    if (!codec) {
-        if (error) *error = QStringLiteral("no decoder for audio codec %1").arg(codec ? codec->name : "?");
-        return false;
-    }
+    const auto selected = selectDecoder(codecId_, error);
+    if (!selected) return false;
+    const AVCodec *codec = *selected;
+    if (!codec) return true;
     ctx_ = avcodec_alloc_context3(codec);
     frame_ = av_frame_alloc();
     pkt_ = av_packet_alloc();
@@ -110,11 +119,7 @@ bool AudioPlayer::openCodec(QString *error) {
 void AudioPlayer::submit(const MediaPacket &packet) {
     if (failed_ || !sink_) return;
 
-    if (raw_) {
-        play(packet.payload.constData(), packet.payload.size());
-        return;
-    }
-    if (packet.config) {
+    if (packet.config && codecId_ != kCodecRawAudio) {
         extradata_ = packet.payload;
         return;
     }
@@ -127,6 +132,10 @@ void AudioPlayer::submit(const MediaPacket &packet) {
             return;
         }
         opened_ = true;
+    }
+    if (!ctx_) {
+        play(packet.payload.constData(), packet.payload.size());
+        return;
     }
 
     if (av_new_packet(pkt_, packet.payload.size()) < 0) return;
