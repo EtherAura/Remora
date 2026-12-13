@@ -25,6 +25,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   gives the reason and where the logs are: the Linux console log in the guest's folder and the
   report `remora guest diagnose` writes. The next start that succeeds clears it. A guest that
   runs but whose Docker does not answer still shows "? guest unavailable" with Docker's error.
+- Starting Remora's Linux guest no longer waits forever when making its keys or disks hangs.
+  `ssh-keygen` and `qemu-img create` now get 60 seconds each. Past that the start fails at
+  "guest disks and keys ready", and the reason names the tool and the limit, in
+  `remora guest start` and in the Runners tab.
 - Boot animations keep their frames when a ZIP comment contains bytes that resemble the end of
   the archive.
 - Window placement no longer misreads an app's launch unit whose name holds a malformed byte

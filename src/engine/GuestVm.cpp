@@ -36,6 +36,10 @@ constexpr int kDefaultSshPort = 47022;
 constexpr int kDefaultAdbFirst = 47555;
 constexpr int kAdbCount = 20;
 constexpr int kGuestProbeTimeoutMs = 8000;
+// ssh-keygen and qemu-img create finish in well under a second; past this one is hung, and the
+// start names the provision step instead of waiting on it for ever.
+constexpr int kGuestProvisionTimeoutMs = 60000;
+constexpr int kGuestProvisionTimeoutS = kGuestProvisionTimeoutMs / 1000;
 const QString kUser = QStringLiteral("remora");
 
 bool videoPrototype() { return qEnvironmentVariableIntValue("REMORA_GUEST_VIDEO_PROTOTYPE") == 1; }
@@ -442,12 +446,22 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                             std::pair{QStringLiteral("ssh_host_ed25519_key"),
                                                       QStringLiteral("remora-guest")}}) {
             if (QFileInfo::exists(path(file))) continue;
-            const ProcResult r = sp_.run({QStringLiteral("ssh-keygen"), QStringLiteral("-q"),
-                                          QStringLiteral("-t"), QStringLiteral("ed25519"),
-                                          QStringLiteral("-N"), QString(), QStringLiteral("-C"),
-                                          comment, QStringLiteral("-f"),
-                                          QDir::toNativeSeparators(path(file))},
-                                         {}, log);
+            const ProcResult r = sp_.runTimed({QStringLiteral("ssh-keygen"), QStringLiteral("-q"),
+                                               QStringLiteral("-t"), QStringLiteral("ed25519"),
+                                               QStringLiteral("-N"), QString(), QStringLiteral("-C"),
+                                               comment, QStringLiteral("-f"),
+                                               QDir::toNativeSeparators(path(file))},
+                                              kGuestProvisionTimeoutMs, log);
+            if (r.rc == 124) {
+                // Killed part-way: a half-written key would be taken as made by the next start.
+                QFile::remove(path(file));
+                QFile::remove(path(file) + QStringLiteral(".pub"));
+                return failedAt(kStepProvision,
+                                QStringLiteral("ssh-keygen did not finish making %1 within %2 s")
+                                    .arg(file)
+                                    .arg(kGuestProvisionTimeoutS),
+                                r.stderrTail);
+            }
             if (r.rc != 0)
                 return failedAt(kStepProvision,
                                 QStringLiteral("ssh-keygen could not make %1").arg(file),
@@ -493,12 +507,20 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         const QString overlay = path(QStringLiteral("system-overlay.qcow2"));
         if (!QFileInfo::exists(overlay) || s.imageSha != sha || s.imageDir != img) {
             QFile::remove(overlay);
-            const ProcResult r = sp_.run({qemuImg(), QStringLiteral("create"), QStringLiteral("-q"),
-                                          QStringLiteral("-f"), QStringLiteral("qcow2"),
-                                          QStringLiteral("-b"), QDir::toNativeSeparators(sysImg),
-                                          QStringLiteral("-F"), QStringLiteral("qcow2"),
-                                          QDir::toNativeSeparators(overlay)},
-                                         {}, log);
+            const ProcResult r = sp_.runTimed({qemuImg(), QStringLiteral("create"), QStringLiteral("-q"),
+                                               QStringLiteral("-f"), QStringLiteral("qcow2"),
+                                               QStringLiteral("-b"), QDir::toNativeSeparators(sysImg),
+                                               QStringLiteral("-F"), QStringLiteral("qcow2"),
+                                               QDir::toNativeSeparators(overlay)},
+                                              kGuestProvisionTimeoutMs, log);
+            if (r.rc == 124) {
+                QFile::remove(overlay);  // killed part-way; the next start makes it again
+                return failedAt(kStepProvision,
+                                QStringLiteral("qemu-img did not finish creating the system "
+                                               "overlay within %1 s")
+                                    .arg(kGuestProvisionTimeoutS),
+                                r.stderrTail);
+            }
             if (r.rc != 0)
                 return failedAt(kStepProvision,
                                 QStringLiteral("qemu-img could not create the system overlay"),
@@ -511,10 +533,19 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         const QString data = path(QStringLiteral("data.qcow2"));
         if (!QFileInfo::exists(data)) {
             // Sparse: it takes what the guest writes, up to this.
-            const ProcResult r = sp_.run({qemuImg(), QStringLiteral("create"), QStringLiteral("-q"),
-                                          QStringLiteral("-f"), QStringLiteral("qcow2"),
-                                          QDir::toNativeSeparators(data), QStringLiteral("256G")},
-                                         {}, log);
+            const ProcResult r = sp_.runTimed({qemuImg(), QStringLiteral("create"), QStringLiteral("-q"),
+                                               QStringLiteral("-f"), QStringLiteral("qcow2"),
+                                               QDir::toNativeSeparators(data), QStringLiteral("256G")},
+                                              kGuestProvisionTimeoutMs, log);
+            if (r.rc == 124) {
+                // It did not exist before this run, so nothing the guest wrote is lost.
+                QFile::remove(data);
+                return failedAt(kStepProvision,
+                                QStringLiteral("qemu-img did not finish creating the data disk "
+                                               "within %1 s")
+                                    .arg(kGuestProvisionTimeoutS),
+                                r.stderrTail);
+            }
             if (r.rc != 0)
                 return failedAt(kStepProvision,
                                 QStringLiteral("qemu-img could not create the data disk"),

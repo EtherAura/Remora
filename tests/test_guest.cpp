@@ -165,10 +165,21 @@ public:
     int untimedProbes = 0;
     std::vector<std::unique_ptr<FakeQmp>> monitors;
     std::function<void(int probes)> onProbe;  // after each probe, e.g. to let the guest die
+    // A provisioning command (ssh-keygen, qemu-img) this answers with provisionRc, by default
+    // runTimed's 124: hung past its deadline and killed.
+    std::function<bool(const QStringList &argv)> hangsProvision;
+    int provisionRc = 124;
+    QList<int> provisionTimeouts;  // the deadline each provisioning command was given
+    int untimedProvision = 0;      // provisioning commands run with no deadline at all
+
+    static bool isProvision(const QStringList &argv) {
+        return argv.value(0) == QLatin1String("ssh-keygen") || argv.value(0) == kQemuImg;
+    }
 
     ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
                    const LineSink &) override {
         calls << argv.join(QLatin1Char(' '));
+        if (isProvision(argv)) ++untimedProvision;
         if (isDockerProbe(argv)) {
             ++untimedProbes;
             const ProcResult r = probe(-1);
@@ -192,7 +203,26 @@ public:
         return {};
     }
     ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &onLine) override {
-        if (!isDockerProbe(argv)) return run(argv, {}, onLine);
+        if (!isDockerProbe(argv)) {
+            const bool provision = isProvision(argv);
+            if (provision) {
+                provisionTimeouts << timeoutMs;
+                if (hangsProvision && hangsProvision(argv)) {
+                    calls << argv.join(QLatin1Char(' '));
+                    // What a tool killed part-way leaves: its output, half written.
+                    const QString state = GuestVm::stateDir();
+                    for (const QString &a : argv) {
+                        const QString p = QDir::fromNativeSeparators(a);
+                        if (p.startsWith(state)) write(p, "partial");
+                    }
+                    return ProcResult{provisionRc, {}, QStringLiteral("fake provisioning failure")};
+                }
+            }
+            const int before = untimedProvision;
+            const ProcResult r = run(argv, {}, onLine);
+            if (provision) untimedProvision = before;  // it came through here, with a deadline
+            return r;
+        }
         calls << argv.join(QLatin1Char(' '));
         probeTimeouts << timeoutMs;
         const ProcResult r = probe(timeoutMs);
@@ -388,6 +418,9 @@ private slots:
         QCOMPARE(sp.qemuStarts.size(), 1);
         QCOMPARE(sp.probes(), 3);
         QCOMPARE(sp.untimedProbes, 0);
+        // Both keys and both disks, each under the provisioning deadline and none without one.
+        QCOMPARE(sp.provisionTimeouts, (QList<int>{60000, 60000, 60000, 60000}));
+        QCOMPARE(sp.untimedProvision, 0);
         QVERIFY(log.says(QStringLiteral("starting Remora's Linux guest (kvm, 2048 MB, 2 CPUs)")));
 
         const QJsonObject st = stateJson();
@@ -955,6 +988,84 @@ private slots:
                      "SSH and Docker did not become ready in the Linux guest within")),
                  qPrintable(st.failureReason));
         QVERIFY(!st.failureReason.contains(QLatin1Char('\n')));
+    }
+    // A provisioning command that hangs is killed at its deadline (runTimed's 124), and the start
+    // names the provision step and the limit rather than waiting on it.
+    void hungProvisioningNamesTheStep_data() {
+        QTest::addColumn<QString>("tool");
+        QTest::addColumn<QString>("argMarker");
+        QTest::addColumn<QString>("reason");
+        QTest::addColumn<QStringList>("removed");  // the half-written output, not left behind
+        QTest::newRow("client key") << QStringLiteral("ssh-keygen") << QStringLiteral("remora-client")
+                                    << QStringLiteral("ssh-keygen did not finish making client within 60 s")
+                                    << QStringList{QStringLiteral("client"),
+                                                   QStringLiteral("client.pub")};
+        QTest::newRow("host key") << QStringLiteral("ssh-keygen") << QStringLiteral("remora-guest")
+                                  << QStringLiteral("ssh-keygen did not finish making "
+                                                    "ssh_host_ed25519_key within 60 s")
+                                  << QStringList{QStringLiteral("ssh_host_ed25519_key"),
+                                                 QStringLiteral("ssh_host_ed25519_key.pub")};
+        QTest::newRow("system overlay") << kQemuImg << QStringLiteral("-b")
+                                        << QStringLiteral("qemu-img did not finish creating the "
+                                                          "system overlay within 60 s")
+                                        << QStringList{QStringLiteral("system-overlay.qcow2")};
+        QTest::newRow("data disk") << kQemuImg << QStringLiteral("256G")
+                                   << QStringLiteral("qemu-img did not finish creating the data "
+                                                     "disk within 60 s")
+                                   << QStringList{QStringLiteral("data.qcow2")};
+    }
+    void hungProvisioningNamesTheStep() {
+        QFETCH(QString, tool);
+        QFETCH(QString, argMarker);
+        QFETCH(QString, reason);
+        QFETCH(QStringList, removed);
+        GuestSpawner sp;
+        reserveBlock();
+        sp.hangsProvision = [&](const QStringList &argv) {
+            return argv.value(0) == tool && argv.contains(argMarker);
+        };
+        Log log;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"guest disks and keys "
+                                          "ready\": ") + reason);
+        QVERIFY(sp.qemuStarts.isEmpty());  // nothing past the step that hung
+        QCOMPARE(sp.probes(), 0);
+        QCOMPARE(sp.untimedProvision, 0);
+        QVERIFY(!sp.provisionTimeouts.isEmpty());
+        for (int t : sp.provisionTimeouts) QCOMPARE(t, 60000);
+        for (const QString &f : removed)
+            QVERIFY2(!QFileInfo::exists(GuestVm::stateDir() + QLatin1Char('/') + f), qPrintable(f));
+
+        const GuestVm::Status st = GuestVm(sp).status();
+        QVERIFY(!st.running);
+        QCOMPARE(st.failedStep, QStringLiteral("guest disks and keys ready"));
+        QCOMPARE(st.failureReason, reason);
+
+        // The next start makes what the killed one did not, and gets through.
+        sp.hangsProvision = {};
+        const StepResult again = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(again.ok, qPrintable(again.detail));
+        for (const QString &f : removed) {
+            QFile made(GuestVm::stateDir() + QLatin1Char('/') + f);
+            if (f.endsWith(QLatin1String(".pub")) || !made.open(QIODevice::ReadOnly)) continue;
+            QVERIFY2(made.readAll() != "partial", qPrintable(f));
+        }
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+    }
+    // Any other failure of the same commands keeps its own message: only 124 is a time limit.
+    void failedProvisioningIsNotCalledATimeLimit() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.hangsProvision = [](const QStringList &argv) {
+            return argv.value(0) == kQemuImg && argv.contains(QStringLiteral("256G"));
+        };
+        sp.provisionRc = 1;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        const GuestVm::Status st = GuestVm(sp).status();
+        QCOMPARE(st.failedStep, QStringLiteral("guest disks and keys ready"));
+        QCOMPARE(st.failureReason, QStringLiteral("qemu-img could not create the data disk"));
     }
     // A start that gets through forgets the failure before it; one that fails again replaces it.
     void successfulStartClearsTheRecordedFailure() {
