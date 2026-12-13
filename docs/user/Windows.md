@@ -68,9 +68,45 @@ console window. `remora.exe` is the same program for a terminal: every command o
 
 Leave the runner's **Host** field blank to use this PC. In **Runners**, click **Connect** (▶) to
 start the guest and launch Android once the profile's image is available. If Connect fails, the
-error dialog and the **Log** pane show where it stopped. Remora shows **guest unavailable** when
-the VM responds and the Docker check over SSH fails. `remora.exe guest start` also reports the
-latest SSH or Docker error and the available QEMU and Linux console output on failure.
+error dialog and the **Log** pane show where it stopped.
+
+On the Runners tab, a row that uses this PC shows the guest's state while Android is not up:
+
+- **guest unavailable**: the guest is running, but Docker in it did not answer over SSH. The
+  tooltip holds Docker's error.
+- **guest start failed: *step***: the guest is stopped and its last start failed at that step.
+  The tooltip holds the reason and where the Linux console log is. **Connect** tries again.
+- **guest stopped**: the guest is stopped and its last start did not fail.
+
+`remora.exe guest start` prints a line for each step of the start as it passes it, in this order,
+with other messages between them:
+
+```text
+guest start: OpenSSH Client present: ok
+guest start: guest files present: ok (...)
+guest start: guest disks and keys ready: ok
+guest start: QEMU started: ok (pid ...)
+guest start: SSH reachable: ok (127.0.0.1:...)
+guest start: Docker reachable: ok
+guest running (whpx)
+```
+
+If the guest is already running, the files and disks steps are skipped and the QEMU line says
+`already running`. A start that fails stops at the failed step and exits with a non-zero code. Its
+last message names the step and the reason, for example:
+
+```text
+guest start failed at step "SSH reachable": SSH and Docker did not become ready in the Linux guest within 180 s
+```
+
+When SSH or Docker did not answer, the latest SSH or Docker error follows, then the end of QEMU's
+output and of the Linux console.
+
+A start does not wait forever. Remora gives SSH and Docker 180 seconds to answer after the guest
+starts, or 15 minutes with `guest_accel=tcg`. Each command that makes the guest's keys and disks
+gets 60 seconds. When a limit passes, the start fails at the step it was on: **SSH reachable** or
+**Docker reachable** for the first, **guest disks and keys ready** for the second.
+
 When a start fails and you report it, run `remora.exe guest diagnose` and attach the file it
 writes. It writes `diagnose.txt` in `%LOCALAPPDATA%\remora\guest` and prints its path. The file
 lists the Remora version, the Windows version and build, and each check a guest start makes. It
@@ -117,6 +153,26 @@ session, such as `shutdown /r` over ssh, which Windows does not hold for anyone;
 
 It is reachable only from this PC. Its ssh and adb ports are forwarded on `127.0.0.1` alone, with
 a key Remora generated and a host key Remora pinned before the first connection.
+
+### Docker unreachable
+
+Runners shows **docker unreachable** for a row on another host. For a row that uses this PC, it
+shows **guest unavailable** or **guest start failed: *step*** instead, by whether the guest runs.
+
+- **guest unavailable** means the guest is running but Docker in it did not answer over SSH.
+- **guest start failed: *step*** means the guest is not running: its last start stopped at
+  that step.
+
+To find out more, run these in PowerShell from the Remora install directory:
+
+```powershell
+.\remora.exe guest status
+.\remora.exe guest start
+```
+
+`guest status` says whether the guest is running. `guest start` starts it if needed and names the
+step that fails, with its reason. If it still fails, run `.\remora.exe guest diagnose` and attach
+the `diagnose.txt` it writes to your bug report.
 
 ### Settings
 
@@ -179,7 +235,8 @@ kernel release. When changing the kernel, build and sign a matching module befor
 the RX 580 passthrough profile.
 
 During guest startup, Remora waits for SSH and Docker while the QEMU process is alive,
-even if its monitor is temporarily unavailable. If startup fails, the error includes
+even if its monitor is temporarily unavailable, up to the time limit described under
+[The guest](#the-guest). If startup fails, the error names the failed step and includes
 the available QEMU output and Linux console log.
 
 A WINQ preview installer rebuilt from the published preview source with this startup
