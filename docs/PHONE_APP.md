@@ -195,14 +195,27 @@ Fake input drives pointer, touch, keys and keysyms. A pointer or a touch lands o
 output by position, and it moves the desk's one real pointer there: the shared seat, in practice.
 Keys go to whichever window has keyboard focus, so the agent tracks it: the session's KWin script
 reports whether focus is on a window on the phone's screen (one it placed, or a dialog over it; not
-the desktop there, where typing starts a search on the desk). While it is not, the phone's keys are
-dropped, not typed into a window on the desk, and the phone is told why (a NOTICE): tap the app,
-then type. The agent once gave the phone's window focus back and typed the held keys after it; with
-someone working at the desk, that took focus from them at every key the phone sent, and the keys
-sent in the moment before KWin's report arrived landed in their windows. The desk and the phone
-share one seat — one keyboard focus, one pointer — so using both at once takes turns. Desktop apps
-are pointer-first, so the phone has a pointer mode, on for this computer's apps (the source's
-`kind` is `computer`) and off for Android's, and switched per source in the session's controls: the
+the desktop there, where typing starts a search on the desk). Pointer and touch events pass
+immediately, and a touch can focus the app by itself. When KWin reports that the session's
+window gained focus, the agent gives it 100 ms to settle. Keys are queued during that wait
+and replayed in the order the phone sent them once focus settles. If focus goes elsewhere
+before then, the queue expires immediately. If the session's window lacks focus and no
+settling timer is running, keys that would have to wait expire immediately too. Expired
+keystrokes are never typed later.
+
+A key already pressed into the session's window still gets its release wherever focus went,
+so it cannot stay down on the shared seat. The release goes through immediately unless a
+key is already waiting. In that case the release queues behind it so a modifier's release
+cannot overtake the key it modifies. On expiry, only releases for keys already pressed into
+the session's window are sent. When the queue expires,
+the agent can send the phone a NOTICE advising you to tap the app, then type. The agent used
+to take focus back to type the phone's keys, which interrupted whoever was working at the
+desk and could send the keys into their windows.
+
+The desk and the phone share one seat — one keyboard focus, one pointer — so using both at
+once takes turns. Desktop apps are pointer-first, so the phone has a pointer mode, on for
+this computer's apps (the source's `kind` is `computer`) and off for Android's, and switched
+per source in the session's controls: the
 pointer goes where the finger is, a tap clicks there, a long press clicks the secondary button, one
 finger dragged holds the primary button, and two fingers scroll, the content following them.
 

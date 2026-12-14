@@ -756,6 +756,36 @@ private slots:
         QCOMPARE(ops[2], (hostinput::InputOp{hostinput::InputOp::PointerButton, {}, 0x111, false}));
     }
 
+    void mouseButtonsReleaseWhenSessionEndsMidDrag() {
+        hostinput::Translator t;
+        t.setOutput(QRectF(0, 0, 100, 200));
+        mirror::ControlMessage m;
+        m.type = mirror::ControlRecord::Pointer;
+        m.tool = mirror::PointerTool::Mouse;
+        m.at = {0.5f, 0.5f};
+        m.action = 11;  // BUTTON_PRESS secondary
+        m.actionButton = 2;
+        m.buttons = 2;
+        auto ops = t.translate(m);
+        QCOMPARE(ops.size(), 2);
+        QCOMPARE(ops.last(), (hostinput::InputOp{hostinput::InputOp::PointerButton, {}, 0x111, true}));
+
+        m.action = 0;  // DOWN primary, secondary still held
+        m.actionButton = 1;
+        m.buttons = 3;
+        ops = t.translate(m);
+        QCOMPARE(ops.size(), 2);
+        QCOMPARE(ops.last(), (hostinput::InputOp{hostinput::InputOp::PointerButton, {}, 0x110, true}));
+        QVERIFY(t.buttonsHeld());
+
+        ops = t.releaseAll();
+        QCOMPARE(ops.size(), 2);
+        QCOMPARE(ops[0], (hostinput::InputOp{hostinput::InputOp::PointerButton, {}, 0x110, false}));
+        QCOMPARE(ops[1], (hostinput::InputOp{hostinput::InputOp::PointerButton, {}, 0x111, false}));
+        QVERIFY(!t.buttonsHeld());
+        QVERIFY(t.releaseAll().isEmpty());
+    }
+
     void fingersAreTouches() {
         hostinput::Translator t;
         t.setOutput(QRectF(0, 0, 100, 200));

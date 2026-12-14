@@ -1071,6 +1071,96 @@ private slots:
         QVERIFY(rv.maskedGpuNodes.contains(QStringLiteral("/dev/dri/card2")));
     }
 
+    void resolverVaEncodeFollowsSelectedGpu() {
+        const RenderNode encode{QStringLiteral("/dev/dri/renderD128"), QStringLiteral("amdgpu")};
+        const RenderNode decode{QStringLiteral("/dev/dri/renderD129"), QStringLiteral("nvidia")};
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            HostCapabilities caps;
+            caps.renderNodes = {encode, decode};
+            caps.hostRenderNode = encode.node;
+            caps.hostRenderDriver = encode.driver;
+            RemoraConfig c;
+            c.gpu.mode = GpuMode::Host;
+            c.mirror.videoCodec = QStringLiteral("h265");
+            c.gpu.gpuNode = decode.node;
+            c.gpu.gpuDriver = encode.driver;
+            const auto byNode = resolve(c, backend, caps);
+            QVERIFY(byNode.gpuNode == c.gpu.gpuNode);
+            QCOMPARE(byNode.videoCodec, QStringLiteral("h264"));
+            QVERIFY(byNode.videoCodecFallback.value_or(QString())
+                        .contains(QStringLiteral("'nvidia'")));
+            QVERIFY(byNode.vaEncodeUnusable);
+
+            c.gpu.vaDriver = QStringLiteral("iHD");
+            const auto overridden = resolve(c, backend, caps);
+            QCOMPARE(overridden.videoCodec, QStringLiteral("h265"));
+            QVERIFY(!overridden.videoCodecFallback.has_value());
+            QVERIFY(!overridden.vaEncodeUnusable);
+
+            caps.renderNodes = {decode, encode};
+            caps.hostRenderNode = decode.node;
+            caps.hostRenderDriver = decode.driver;
+            c.gpu.gpuNode.reset();
+            c.gpu.vaDriver.reset();
+            const auto byDriver = resolve(c, backend, caps);
+            QVERIFY(byDriver.gpuNode == std::optional<QString>(encode.node));
+            QCOMPARE(byDriver.videoCodec, QStringLiteral("h265"));
+            QVERIFY(!byDriver.videoCodecFallback.has_value());
+            QVERIFY(!byDriver.vaEncodeUnusable);
+
+            c.gpu.gpuDriver.reset();
+            const auto automatic = resolve(c, backend, caps);
+            QCOMPARE(automatic.videoCodec, QStringLiteral("h264"));
+            QVERIFY(automatic.videoCodecFallback == byNode.videoCodecFallback);
+            QVERIFY(automatic.vaEncodeUnusable);
+        }
+    }
+
+    void resolverVaEncodeHandlesUnmatchedGpuSelections() {
+        const RenderNode decode{QStringLiteral("/dev/dri/renderD129"), QStringLiteral("nvidia")};
+        HostCapabilities caps;
+        caps.hostRenderNode = decode.node;
+        caps.hostRenderDriver = decode.driver;
+        caps.renderNodes = {decode};
+        RemoraConfig c;
+        c.gpu.mode = GpuMode::Host;
+        c.mirror.videoCodec = QStringLiteral("h265");
+
+        for (const QString &node : {QStringLiteral(""), decode.node + QStringLiteral("0"),
+                                    decode.node + QStringLiteral("\n")}) {
+            c.gpu.gpuNode = node;
+            const auto unmatched = resolve(c, Backend::Remote, caps);
+            QCOMPARE(unmatched.videoCodec, QStringLiteral("h265"));
+            QVERIFY(!unmatched.videoCodecFallback.has_value());
+            QVERIFY(!unmatched.vaEncodeUnusable);
+        }
+        c.gpu.gpuNode = decode.node;
+        caps.renderNodes.clear();
+        const auto firstPick = resolve(c, Backend::Remote, caps);
+        QCOMPARE(firstPick.videoCodec, QStringLiteral("h264"));
+        QVERIFY(firstPick.vaEncodeUnusable);
+
+        c.gpu.gpuNode.reset();
+        caps.hostRenderDriver.reset();
+        const auto unknown = resolve(c, Backend::Remote, caps);
+        QCOMPARE(unknown.videoCodec, QStringLiteral("h265"));
+        QVERIFY(!unknown.videoCodecFallback.has_value());
+        QVERIFY(!unknown.vaEncodeUnusable);
+
+        c.gpu.gpuDriver = QStringLiteral("amdgpu-extra");
+        const auto unrecognized = resolve(c, Backend::Remote, caps);
+        QVERIFY(!unrecognized.gpuNode.has_value());
+        QCOMPARE(unrecognized.videoCodec, QStringLiteral("h264"));
+        QVERIFY(unrecognized.videoCodecFallback.value_or(QString())
+                    .contains(QStringLiteral("'amdgpu-extra'")));
+        QVERIFY(unrecognized.vaEncodeUnusable);
+
+        const auto unprobed = resolve(c, Backend::Remote);
+        QCOMPARE(unprobed.videoCodec, QStringLiteral("h265"));
+        QVERIFY(!unprobed.videoCodecFallback.has_value());
+        QVERIFY(!unprobed.vaEncodeUnusable);
+    }
+
     void resolverGpuDriverSelectsAmongNodes() {
         HostCapabilities caps;
         caps.renderNodes = {RenderNode{QStringLiteral("/dev/dri/renderD129"), QStringLiteral("xe")},

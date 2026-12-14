@@ -69,7 +69,7 @@ static std::optional<QString> vulkanIcdFor(const std::optional<QString> &driver)
 }
 
 struct HostGpu {
-    std::optional<QString> node, gralloc, vaDriver, vulkan;
+    std::optional<QString> node, driver, gralloc, vaDriver, vulkan;
     QStringList masked;  // non-selected GPUs' /dev/dri entries, to hide (bd remora-n4qx)
     bool venus = false;
     std::optional<QString> venusNode, venusSocketDir, venusLibDir, venusServerPath;
@@ -92,20 +92,19 @@ static HostGpu resolveHostGpu(const GpuConfig &g, const std::optional<HostCapabi
     // not, bd remora-e5x.1) > the probe's first pick. The selected driver comes from the probe's
     // full node list wherever possible, so an explicitly named node still gets its driver's
     // gralloc/VA treatment instead of anonymous defaults.
-    std::optional<QString> selDriver;
     if (g.gpuNode.has_value()) {
         h.node = g.gpuNode;
         if (caps.has_value()) {
             for (const RenderNode &n : caps->renderNodes)
-                if (n.node == *g.gpuNode) selDriver = n.driver;
-            if (!selDriver.has_value() && caps->hostRenderNode == h.node)
-                selDriver = caps->hostRenderDriver;
+                if (n.node == *g.gpuNode) h.driver = n.driver;
+            if (!h.driver.has_value() && caps->hostRenderNode == h.node)
+                h.driver = caps->hostRenderDriver;
         }
     } else if (g.gpuDriver.has_value()) {
         // The driver name is the user's statement even when no such node is live right now —
         // the node stays unset and the preflight names the gap, but the VA/gralloc rules still
         // follow the requested driver rather than silently reverting to another GPU's.
-        selDriver = g.gpuDriver;
+        h.driver = g.gpuDriver;
         if (caps.has_value())
             for (const RenderNode &n : caps->renderNodes)
                 if (n.driver == *g.gpuDriver) {
@@ -114,7 +113,7 @@ static HostGpu resolveHostGpu(const GpuConfig &g, const std::optional<HostCapabi
                 }
     } else {
         h.node = caps.has_value() ? caps->hostRenderNode : std::nullopt;
-        selDriver = caps.has_value() ? caps->hostRenderDriver : std::nullopt;
+        h.driver = caps.has_value() ? caps->hostRenderDriver : std::nullopt;
     }
     // VA driver selection (bd remora-4ei.80): explicit override, else mapped from the SELECTED
     // driver. Only amdgpu needs naming — iHD is the .rc's own default, so Intel emits nothing —
@@ -124,7 +123,7 @@ static HostGpu resolveHostGpu(const GpuConfig &g, const std::optional<HostCapabi
     // Set BEFORE the early returns below so the venus path carries it too.
     h.vaDriver = g.vaDriver.has_value()
                      ? g.vaDriver
-                     : ((selDriver == std::optional<QString>(QStringLiteral("amdgpu")))
+                     : ((h.driver == std::optional<QString>(QStringLiteral("amdgpu")))
                             ? std::optional<QString>(QStringLiteral("radeonsi"))
                             : std::nullopt);
 
@@ -164,7 +163,7 @@ static HostGpu resolveHostGpu(const GpuConfig &g, const std::optional<HostCapabi
     h.vulkan = g.vulkan.has_value()
                    ? g.vulkan
                    : (h.venus ? std::optional<QString>(QStringLiteral("virtio"))
-                              : vulkanIcdFor(selDriver));
+                              : vulkanIcdFor(h.driver));
 
     if (!h.node.has_value() && !h.venus)
         return h;  // host mode with nothing to point at — preflight reports it
@@ -215,8 +214,8 @@ static HostGpu resolveHostGpu(const GpuConfig &g, const std::optional<HostCapabi
     // translate — and flipping it here would break any pre-Mesa-26 image redeployed on AMD (no
     // wrapper exists in those at all). It follows the step-4 retirement set: flip only when no
     // pre-Mesa-26 image remains deployable.
-    const bool xe = selDriver == std::optional<QString>(QStringLiteral("xe"));
-    const bool amd = selDriver == std::optional<QString>(QStringLiteral("amdgpu"));
+    const bool xe = h.driver == std::optional<QString>(QStringLiteral("xe"));
+    const bool amd = h.driver == std::optional<QString>(QStringLiteral("amdgpu"));
     h.gralloc = g.gralloc.has_value()
                     ? g.gralloc
                     : (xe    ? std::optional<QString>(QStringLiteral("minigbm_intel"))
@@ -480,6 +479,10 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     };
     const QString home = QDir::homePath();
 
+    r.gpuMode = pick(g.mode, GpuMode::Guest);
+    const HostGpu hostGpu = resolveHostGpu(g, caps, r.gpuMode, backend);
+    applyHostGpu(r, hostGpu);
+
     if (backend == Backend::Bare) {
         r.imageTag = imageTag(QStringLiteral("remora23:x86_64-gapps"));
         r.containerName = pick(bk.containerName, QStringLiteral("remora-bm"));
@@ -497,10 +500,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         // operator knows the layout of. Unset means companion apps are named by their own path and
         // push-app has nothing to copy to (the local docker host is already reachable).
         r.rezmodsDir = bk.rezmodsDir;
-        r.gpuMode = pick(g.mode, GpuMode::Guest);
-        // gpu_mode=host on a local docker host: the live render node the probe picked instead of
-        // SwiftShader — or, when the NVIDIA Venus prerequisites are present, that stack instead.
-        applyHostGpu(r, resolveHostGpu(g, caps, r.gpuMode, backend));
         applyNetwork(r, n, caps, QStringLiteral("bridge"));
         r.containerAdbPort = 5556;  // in-container fwd shim (A16 adbd is IPv6-only)
         // LOOPBACK BY DEFAULT. A bare instance is reached from this machine only, and a plain
@@ -517,9 +516,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         // dataSyncDir stays empty: whether /tmp on a remote docker host is a tmpfs, and where its
         // durable half would live, is undecided (bd remora-z84a), so remote gets no sync.
         r.rezmodsDir = bk.rezmodsDir;  // as bare: no baked default, and no remorarc key sets it
-        r.gpuMode = pick(g.mode, GpuMode::Guest);
-        // same host-GPU path as bare, scanned over ssh on the remote docker host
-        applyHostGpu(r, resolveHostGpu(g, caps, r.gpuMode, backend));
         applyNetwork(r, n, caps, QStringLiteral("bridge"));
         r.containerAdbPort = 5556;
         // Every interface by default: the client connects from ANOTHER machine, so loopback would
@@ -668,14 +664,14 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
                                QStringLiteral("/.cache/remora/venus-%1").arg(r.containerName);
     }
 
-    if (hostGpuBackend && !r.hostEncode && r.videoCodec == QLatin1String("h265") &&
-        !g.vaDriver.has_value() &&
-        caps.has_value() && caps->hostRenderDriver.has_value() &&
-        !driverHasVaEncode(*caps->hostRenderDriver)) {
+    const bool hostVaEncodeUnusable = hostGpuBackend && !g.vaDriver.has_value() &&
+                                      caps.has_value() && hostGpu.driver.has_value() &&
+                                      !driverHasVaEncode(*hostGpu.driver);
+    if (hostVaEncodeUnusable && !r.hostEncode && r.videoCodec == QLatin1String("h265")) {
         r.videoCodecFallback =
             QStringLiteral("h265 needs the VAAPI HEVC encoder and '%1' has no VA-API encode "
                            "entrypoint (the image ships no software HEVC encoder) — using h264")
-                .arg(*caps->hostRenderDriver);
+                .arg(*hostGpu.driver);
         r.videoCodec = QStringLiteral("h264");
     }
     // Guest rendering is the same dead end from the other side (bd remora-hsdz): its gralloc cannot
@@ -694,10 +690,7 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // as unable to use the VAAPI AVC encoder, and nothing above says so when h264 was the choice.
     // Device encoding is still used by app windows and PIP when the main mirror
     // uses the host encoder. Record the device capability independently of it.
-    r.vaEncodeUnusable =
-        r.gpuMode == GpuMode::Guest ||
-        (hostGpuBackend && !g.vaDriver.has_value() && caps.has_value() &&
-         caps->hostRenderDriver.has_value() && !driverHasVaEncode(*caps->hostRenderDriver));
+    r.vaEncodeUnusable = r.gpuMode == GpuMode::Guest || hostVaEncodeUnusable;
 
     // GOOGLE PLAY, LAST (bd remora-6laf.8). Everything above decided what the image can do from
     // the registered tag; the overlay only adds Google's apps, so the swap to the image the
