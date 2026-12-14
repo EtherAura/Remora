@@ -879,6 +879,59 @@ private slots:
             QVERIFY2(sessionaudio::streamProcess(input(json), pids) == 0, json);
     }
 
+    void sessionStreamsResolveNumericAndStringZero() {
+        for (const QByteArray &index : {QByteArray("0"), QByteArray(R"("0")")}) {
+            const auto pids = sessionaudio::clientProcesses(
+                R"([{"index":)" + index + R"(,"properties":{"application.process.id":"42"}}])");
+            QVERIFY(pids.contains(0));
+            QCOMPARE(sessionaudio::streamProcess(QJsonObject{{QStringLiteral("client"), 0}}, pids),
+                     42);
+            QCOMPARE(sessionaudio::streamProcess(
+                         QJsonObject{{QStringLiteral("client"), QStringLiteral("0")}}, pids),
+                     42);
+            const auto direct = QJsonDocument::fromJson(
+                R"({"client":0,"properties":{"application.process.id":"84"}})").object();
+            QCOMPARE(sessionaudio::streamProcess(direct, pids), 84);
+        }
+    }
+
+    void sessionStreamsRejectMalformedClientIds_data() {
+        QTest::addColumn<QByteArray>("field");
+        QTest::newRow("missing") << QByteArray();
+        QTest::newRow("null") << QByteArray("null,");
+        QTest::newRow("empty") << QByteArray(R"("",)");
+        QTest::newRow("false") << QByteArray("false,");
+        QTest::newRow("true") << QByteArray("true,");
+        QTest::newRow("fractional-number") << QByteArray("1.5,");
+        QTest::newRow("fractional-string") << QByteArray(R"("1.5",)");
+        QTest::newRow("nonnumeric") << QByteArray(R"("abc",)");
+        QTest::newRow("numeric-prefix") << QByteArray(R"("12abc",)");
+        QTest::newRow("newline") << QByteArray(R"("0\n",)");
+        QTest::newRow("object") << QByteArray("{},");
+        QTest::newRow("array") << QByteArray("[],");
+        QTest::newRow("overflow-number") << QByteArray("9223372036854775808,");
+        QTest::newRow("overflow-string") << QByteArray(R"("9223372036854775808",)");
+    }
+
+    void sessionStreamsRejectMalformedClientIds() {
+        QFETCH(QByteArray, field);
+        const QByteArray index = field.isEmpty() ? QByteArray() : R"("index":)" + field;
+        const auto pids = sessionaudio::clientProcesses(
+            R"([{"index":0,"properties":{"application.process.id":"42"}},{)" + index +
+            R"("properties":{"application.process.id":"99"}}])");
+        QCOMPARE(pids.size(), 1);
+        QCOMPARE(pids.value(0), 42);
+
+        const QByteArray client = field.isEmpty() ? QByteArray() : R"("client":)" + field;
+        const auto unmatched = QJsonDocument::fromJson(
+            "{" + client + R"("properties":{}})").object();
+        const QHash<qint64, int> candidates{{0, 42}, {1, 43}, {2, 44}, {12, 45}};
+        QCOMPARE(sessionaudio::streamProcess(unmatched, candidates), 0);
+        const auto direct = QJsonDocument::fromJson(
+            "{" + client + R"("properties":{"application.process.id":"84"}})").object();
+        QCOMPARE(sessionaudio::streamProcess(direct, candidates), 84);
+    }
+
     // Which way a session's frames come out of KWin (remora-7h0s). NVIDIA's layout as KWin offered
     // it on the desk; Intel's and AMD's for the GPUs where nothing was seen wrong.
     void capturePathAvoidsNvidiaDmaBufOnSmallOutputs() {

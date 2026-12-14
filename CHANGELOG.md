@@ -17,6 +17,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Session audio no longer attributes playback to the wrong app when the sound server reports a malformed client ID.
 - Rebuild hints now quote the source checkout path so it can be copied into a shell even when it
   contains spaces, apostrophes, dollar signs, or line breaks.
 - Overlay builds now keep the registry port and repository path in the default image tag
