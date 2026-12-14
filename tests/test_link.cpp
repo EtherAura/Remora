@@ -50,6 +50,32 @@ private slots:
         QCOMPARE(r->sourceId, QStringLiteral("android:Android 17"));
     }
 
+    void requestFieldLengthLimit() {
+        constexpr int tokenLength = 65535;
+        const QByteArray tokenBytes(tokenLength, 'a');
+        const QString token = QString::fromLatin1(tokenBytes);
+        const QString deviceName = QStringLiteral("Phone");
+        const QByteArray frame = link::pairRequest(token, deviceName);
+        const QByteArray oversizedFrame = link::pairRequest(token + QLatin1Char('b'), deviceName);
+
+        for (const QByteArray &encoded : {frame, oversizedFrame}) {
+            QCOMPARE(encoded.size(), 7 + 2 + tokenLength + 2 + deviceName.size());
+            QCOMPARE(encoded.mid(7, 2), QByteArray("\xff\xff", 2));
+            QCOMPARE(encoded.mid(9, tokenLength), tokenBytes);
+        }
+        QCOMPARE(oversizedFrame, frame);
+
+        int consumed = 0;
+        QString error;
+        const auto request = link::parseRequest(frame + "trailing", &consumed, &error);
+        QVERIFY2(request, qPrintable(error));
+        QCOMPARE(request->kind, link::RequestKind::Pair);
+        QCOMPARE(request->token.size(), tokenLength);
+        QCOMPARE(request->token, token);
+        QCOMPARE(request->deviceName, deviceName);
+        QCOMPARE(consumed, frame.size());
+    }
+
     void requestFramePrefixes() {
         const QString deviceName = QStringLiteral("Phone\nCafé");
         const QString sourceId = QStringLiteral("android:Android 17");
@@ -126,6 +152,26 @@ private slots:
         QVERIFY(r && !r->ok);
         QCOMPARE(QString::fromUtf8(r->payload), QStringLiteral("not paired"));
         QCOMPARE(link::parseReply(link::okReply(), &consumed)->payload, QByteArray());
+    }
+
+    void replyFramePrefixesAndStatus() {
+        const QByteArray frame("\xff\x00\x00\x00\x03" "A\0\n", 8);
+        const QByteArray payload("A\0\n", 3);
+        constexpr int sentinel = -7;
+
+        for (qsizetype length = 0; length < frame.size(); ++length) {
+            const QString context = QStringLiteral("Reply prefix length %1").arg(length);
+            int consumed = sentinel;
+            QVERIFY2(!link::parseReply(frame.left(length), &consumed), qPrintable(context));
+            QVERIFY2(consumed == sentinel, qPrintable(context));
+        }
+
+        int consumed = sentinel;
+        const auto reply = link::parseReply(frame + "trailing", &consumed);
+        QVERIFY(reply.has_value());
+        QVERIFY(!reply->ok);
+        QCOMPARE(reply->payload, payload);
+        QCOMPARE(consumed, frame.size());
     }
 
     void replySizeLimit() {

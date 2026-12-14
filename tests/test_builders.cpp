@@ -166,6 +166,28 @@ private slots:
                  QStringLiteral("FROM %1").arg(base));
     }
 
+    void addonLayerDockerfileFiltersAndDeduplicatesNames() {
+        const QString arm = QStringLiteral("arm_translate");
+        const QString root = QStringLiteral("magisk_root");
+        const auto dockerfileFor = [](const QStringList &addons) {
+            return addonLayerDockerfile(addons, QStringLiteral("remora-local:play-base"), 17,
+                                       QStringLiteral("sha256:base"), QStringLiteral("sha256:root"),
+                                       QStringLiteral("cafe"));
+        };
+
+        const QString canonical = dockerfileFor({arm, root});
+        const QString mixed = dockerfileFor({root, QStringLiteral(""), QStringLiteral("gapps"),
+                                             arm, root, QStringLiteral("magisk_root_extra"),
+                                             QStringLiteral("magisk_root\n")});
+        QCOMPARE(mixed, canonical);
+
+        const QStringList lines = mixed.split(QLatin1Char('\n'));
+        QCOMPARE(lines.count(QStringLiteral("COPY ndkguest/system/ /system/")), 1);
+        QCOMPARE(lines.count(QStringLiteral("COPY magisk/magisk.rc /system/etc/init/magisk.rc")), 1);
+        QCOMPARE(lines.filter(QStringLiteral("LABEL org.remora.addons.list=")),
+                 QStringList{QStringLiteral("LABEL org.remora.addons.list=\"arm_translate magisk_root\"")});
+    }
+
     // The Alt+D LaunchSpec round-trips any argv byte-for-byte (bd remora-7oih.2): it replaced a
     // shell line, and the whole point is that nothing re-parses an argument on the way. Anything
     // that is not a spec — the shell line a mirror from an older Remora carries, an empty argv,
