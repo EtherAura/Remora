@@ -50,6 +50,52 @@ private slots:
         QCOMPARE(r->sourceId, QStringLiteral("android:Android 17"));
     }
 
+    void requestFramePrefixes() {
+        const QString deviceName = QStringLiteral("Phone\nCafé");
+        const QString sourceId = QStringLiteral("android:Android 17");
+        const struct {
+            const char *name;
+            QByteArray frame;
+            link::Request expected;
+        } cases[] = {
+            {"Pair", link::pairRequest({}, deviceName),
+             {link::RequestKind::Pair, {}, deviceName, {}}},
+            {"Sources", link::sourcesRequest(), {link::RequestKind::Sources, {}, {}, {}}},
+            {"Connect", link::connectRequest(sourceId),
+             {link::RequestKind::Connect, {}, {}, sourceId}},
+        };
+
+        constexpr int sentinel = -12345;
+        for (const auto &test : cases) {
+            for (qsizetype length = 0; length < test.frame.size(); ++length) {
+                const QString context = QStringLiteral("%1 prefix length %2")
+                                            .arg(QString::fromLatin1(test.name)).arg(length);
+                int consumed = sentinel;
+                QString error;
+                const auto request = link::parseRequest(test.frame.left(length), &consumed, &error);
+                QVERIFY2(!request, qPrintable(context));
+                QVERIFY2(error.isEmpty(), qPrintable(context + QStringLiteral(": ") + error));
+                QVERIFY2(consumed == sentinel, qPrintable(context + QStringLiteral(": consumed %1")
+                                                                        .arg(consumed)));
+            }
+
+            for (const QByteArray &buffer : {test.frame, test.frame + "trailing"}) {
+                int consumed = sentinel;
+                QString error;
+                const auto request = link::parseRequest(buffer, &consumed, &error);
+                const QString context = QStringLiteral("%1 complete frame, buffer length %2")
+                                            .arg(QString::fromLatin1(test.name)).arg(buffer.size());
+                QVERIFY2(request, qPrintable(context));
+                QVERIFY2(error.isEmpty(), qPrintable(context + QStringLiteral(": ") + error));
+                QCOMPARE(consumed, test.frame.size());
+                QCOMPARE(request->kind, test.expected.kind);
+                QCOMPARE(request->token, test.expected.token);
+                QCOMPARE(request->deviceName, test.expected.deviceName);
+                QCOMPARE(request->sourceId, test.expected.sourceId);
+            }
+        }
+    }
+
     void refusesWhatIsNotALinkRequest() {
         int consumed = 0;
         QString error;

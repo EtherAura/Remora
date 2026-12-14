@@ -17,6 +17,7 @@
 #include <QtEndian>
 #include "core/Gating.h"
 #include "core/Guest.h"
+#include "core/ImageBuild.h"
 #include "core/ImageLineage.h"
 #include "core/ManagedHost.h"
 #include "core/SourcePatches.h"
@@ -97,6 +98,41 @@ static ResolvedConfig macvlanCfg() {
 class TestBuilders : public QObject {
     Q_OBJECT
 private slots:
+    void overlayImageTag_data() {
+        QTest::addColumn<QString>("base");
+        QTest::addColumn<QString>("outputTag");
+        QTest::addColumn<QString>("expectedTag");
+
+        QTest::newRow("tagged-registry-port")
+            << QStringLiteral("registry.example:5000/team/base:a17") << QString()
+            << QStringLiteral("registry.example:5000/team/base:custom");
+        QTest::newRow("tagged-local")
+            << QStringLiteral("remora-local:a17") << QStringLiteral("")
+            << QStringLiteral("remora-local:custom");
+        QTest::newRow("untagged-registry-port")
+            << QStringLiteral("registry.example:5000/team/base") << QString()
+            << QStringLiteral("registry.example:5000/team/base:custom");
+        QTest::newRow("untagged-local")
+            << QStringLiteral("remora-local") << QString() << QStringLiteral("remora-local:custom");
+        QTest::newRow("explicit-output-tag")
+            << QStringLiteral("registry.example:5000/team/base:a17")
+            << QStringLiteral("registry.example:5000/team/overlay:custom-a17")
+            << QStringLiteral("registry.example:5000/team/overlay:custom-a17");
+    }
+
+    void overlayImageTag() {
+        QFETCH(QString, base);
+        QFETCH(QString, outputTag);
+        QFETCH(QString, expectedTag);
+
+        const ImageRecipe recipe = buildRecipe({"magisk_root"}, 17, outputTag, {}, {}, base);
+        QVERIFY(recipe.needsBuild);
+        QCOMPARE(recipe.tag, expectedTag);
+        QCOMPARE(recipe.baseTag, base);
+        QCOMPARE(recipe.dockerfile.section(QLatin1Char('\n'), 0, 0),
+                 QStringLiteral("FROM %1").arg(base));
+    }
+
     // The Alt+D LaunchSpec round-trips any argv byte-for-byte (bd remora-7oih.2): it replaced a
     // shell line, and the whole point is that nothing re-parses an argument on the way. Anything
     // that is not a spec — the shell line a mirror from an older Remora carries, an empty argv,
@@ -5008,6 +5044,46 @@ private slots:
         QCOMPARE(dockerHostOf(QStringLiteral(" me@nas ")), QStringLiteral("me@nas"));
         forgetManagedHost(guestAlias());
         QVERIFY(!managedHost(guestAlias()).has_value());
+    }
+
+    // A padded ssh_host (a quoted remorarc value keeps its spaces) is the host it names: ssh,
+    // docker and the adb target all get the trimmed name, and whitespace alone is blank.
+    void paddedSshHostIsTrimmedForRemote() {
+        const std::optional<ManagedHost> before = managedHost(guestAlias());
+        const auto restore = qScopeGuard([&] {
+            forgetManagedHost(guestAlias());
+            if (before) registerManagedHost(*before);
+        });
+        {
+            const ScopedLocalDockerIsGuest daemon(false);
+            RemoraConfig padded;
+            padded.backend.sshHost = QStringLiteral(" me@nas ");
+            const ResolvedConfig rc = resolve(padded, Backend::Remote);
+            QCOMPARE(rc.sshHost.value_or(QString()), QStringLiteral("me@nas"));
+            QCOMPARE(rc.target, QStringLiteral("nas:5555"));
+            RemoraConfig bare;
+            bare.backend.sshHost = QStringLiteral("\tnas\n");
+            const ResolvedConfig rb = resolve(bare, Backend::Remote);
+            QCOMPARE(rb.sshHost.value_or(QString()), QStringLiteral("nas"));
+            QCOMPARE(rb.target, QStringLiteral("nas:5555"));
+            RemoraConfig spaces;
+            spaces.backend.sshHost = QStringLiteral("   ");
+            const ResolvedConfig rs = resolve(spaces, Backend::Remote);
+            QCOMPARE(rs.sshHost.value_or(QStringLiteral("unset")), QString());
+            QCOMPARE(rs.target, QStringLiteral("localhost:5555"));
+        }
+        {
+            const ScopedLocalDockerIsGuest guest(true);
+            forgetManagedHost(guestAlias());
+            RemoraConfig spaces;
+            spaces.backend.sshHost = QStringLiteral("   ");
+            const ResolvedConfig rs = resolve(spaces, Backend::Remote);
+            QCOMPARE(rs.sshHost.value_or(QString()), guestAlias());
+            QCOMPARE(rs.target, QStringLiteral("remora-guest:5555"));
+            RemoraConfig padded;
+            padded.backend.sshHost = QStringLiteral(" me@nas ");
+            QCOMPARE(resolve(padded, Backend::Remote).target, QStringLiteral("nas:5555"));
+        }
     }
 
     void managedAdbPortsCoverOnlyTheForwardedRange() {

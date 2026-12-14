@@ -17,6 +17,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Overlay builds now keep the registry port and repository path in the default image tag
+  when `--tag` is omitted.
 - Windows Start menu shortcuts now work for app names that use a reserved device name with an extension, such as `nul.txt`.
 - Source builds now run the full sync when inputs change after an interrupted incremental build.
 - `--shortcut-mod` now rejects values with empty terms, such as `,` or `lctrl++lalt`.
@@ -34,6 +36,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - Window placement no longer misreads an app's launch unit whose name holds a malformed byte
   escape such as `\x+4`: only a backslash, `x` and two hex digits decode, and anything else stays
   as written.
+- A remote `ssh_host` written with spaces around it, such as `ssh_host=" me@nas "`, now reaches
+  `me@nas`: ssh, docker and adb (`nas:5555`) all get the trimmed name instead of a broken one.
 
 ## [2026.12.5] - 2026-12-10
 

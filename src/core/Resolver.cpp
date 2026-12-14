@@ -525,14 +525,16 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         // Every interface by default: the client connects from ANOTHER machine, so loopback would
         // be unreachable. Narrow it with adb_bind= to the interface the client comes in on.
         r.adbBindAddress = pick(bk.adbBindAddress, QString());
-        r.sshHost = pick(bk.sshHost, QString());
+        // Trimmed once here, so ssh, docker, the guest check and the adb target all see one name:
+        // a quoted remorarc value keeps its padding, and " me@nas " is the host me@nas.
+        r.sshHost = pick(bk.sshHost, QString()).trimmed();
         // Sized for one Android at a time with room for a second: Android alone wants ~2 GB.
         r.guestAccel = pick(bk.guestAccel, QStringLiteral("auto"));
         r.guestMemoryMb = pick(bk.guestMemoryMb, 6144);
         r.guestCpus = pick(bk.guestCpus, 0);  // 0: GuestVm sizes it to the machine
         // A blank host is this machine, and where this machine's docker is Remora's own guest
         // (Windows) that is the guest's reserved name (bd remora-7oih.5).
-        if (r.sshHost->trimmed().isEmpty() && localDockerIsGuest()) r.sshHost = guestAlias();
+        if (r.sshHost->isEmpty() && localDockerIsGuest()) r.sshHost = guestAlias();
         const QString host = r.sshHost->contains('@') ? r.sshHost->section('@', -1)
                              : (r.sshHost->isEmpty() ? QStringLiteral("localhost") : *r.sshHost);
         r.target = QStringLiteral("%1:%2").arg(host).arg(r.hostAdbPort);

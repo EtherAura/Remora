@@ -241,8 +241,10 @@ ImageRecipe buildRecipe(const QSet<QString> &featuresIn, int androidVersion, con
     if (needsBuild) lines << QStringLiteral("LABEL remora.public_release=\"false\"");
     QString dockerfile = lines.join(QLatin1Char('\n')).trimmed() + "\n";
 
-    const QString base0 = sel.tag.section(QLatin1Char(':'), 0, 0);
-    const QString resultTag = !tag.isEmpty() ? tag : (base0 + ":custom");
+    const auto lastColon = sel.tag.lastIndexOf(QLatin1Char(':'));
+    const auto lastSlash = sel.tag.lastIndexOf(QLatin1Char('/'));
+    const QString repository = lastColon > lastSlash ? sel.tag.left(lastColon) : sel.tag;
+    const QString resultTag = !tag.isEmpty() ? tag : repository + QStringLiteral(":custom");
 
     ImageRecipe r;
     r.baseTag = sel.tag;

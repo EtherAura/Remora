@@ -85,6 +85,9 @@ if [ ! -f "$KOUT/vmlinuz" ]; then
     # A built kernel is never built again, so its tree (about 12 GB) goes. It is worth keeping
     # only while the configuration is still being changed: REMORA_GUEST_KEEP_TREE=1 keeps it.
     [ "${KEEP_TREE:-0}" = 1 ] || rm -rf "$TREE"
+    # The cache is in the home of whoever ran guest/build.sh: what stays there is theirs, not root's.
+    chown -R "${OWNER:-0:0}" "$KOUT" "$TAR"
+    [ ! -d "$TREE" ] || chown -R "${OWNER:-0:0}" "$TREE"
 fi
 
 mkdir -p "$R/etc/apk"
