@@ -802,6 +802,14 @@ private slots:
         QVERIFY(releaseConfigFor(18).isEmpty());
     }
 
+    void lunchTargetsAreExact() {
+        QCOMPARE(lunchConfigFor(16), QStringLiteral("remora_x86_64-bp2a-userdebug"));
+        QCOMPARE(lunchConfigFor(17), QStringLiteral("remora_x86_64-cp2a-userdebug"));
+        QVERIFY(lunchConfigFor(15).isEmpty());
+        QVERIFY(lunchConfigFor(18).isEmpty());
+        QVERIFY(lunchConfigFor(0).isEmpty());
+    }
+
     // bd remora-82c.2. The per-version facts now come from ONE registry, and every accessor reads
     // from it — so this pins that they cannot drift apart, and that an unknown version is empty
     // EVERYWHERE (the property the scattered literals kept getting wrong one site at a time).

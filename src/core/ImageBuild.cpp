@@ -181,6 +181,11 @@ static ImageSelection selectionForBase(const QSet<QString> &want, const QString 
     return {base, miss, !miss.isEmpty()};
 }
 
+static QString shellQuote(QString word) {
+    word.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + word + QLatin1Char('\'');
+}
+
 ImageRecipe buildRecipe(const QSet<QString> &featuresIn, int androidVersion, const QString &tag,
                         const QString &sourceTree, const QString &sourceKind,
                         const QString &baseOverride) {
@@ -256,7 +261,8 @@ ImageRecipe buildRecipe(const QSet<QString> &featuresIn, int androidVersion, con
     r.needsBuild = needsBuild;
     r.needsSourceBuild = !unbuildable.isEmpty();
     if (r.needsSourceBuild) {
-        const QString tree = sourceTree.isEmpty() ? QStringLiteral("<source dir>") : sourceTree;
+        const QString tree =
+            sourceTree.isEmpty() ? QStringLiteral("<source dir>") : shellQuote(sourceTree);
         // Lunch config per Android version. Shared with the engine, which passes it to the build
         // as BUILD_LUNCH — so what is displayed here and what is lunched cannot diverge.
         const QString lunch = lunchConfigFor(androidVersion);

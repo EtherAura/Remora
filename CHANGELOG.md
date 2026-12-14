@@ -17,6 +17,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Rebuild hints now quote the source checkout path so it can be copied into a shell even when it
+  contains spaces, apostrophes, dollar signs, or line breaks.
 - Overlay builds now keep the registry port and repository path in the default image tag
   when `--tag` is omitted.
 - Windows Start menu shortcuts now work for app names that use a reserved device name with an extension, such as `nul.txt`.

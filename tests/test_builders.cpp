@@ -98,6 +98,39 @@ static ResolvedConfig macvlanCfg() {
 class TestBuilders : public QObject {
     Q_OBJECT
 private slots:
+    void sourceBuildHintQuotesCheckout_data() {
+        QTest::addColumn<QString>("sourceTree");
+        QTest::addColumn<QString>("expectedOperand");
+
+        QTest::newRow("spaces")
+            << QStringLiteral("/checkout/source tree") << QStringLiteral("'/checkout/source tree'");
+        QTest::newRow("apostrophe")
+            << QStringLiteral("/checkout/tree's") << QStringLiteral("'/checkout/tree'\\''s'");
+        QTest::newRow("dollar")
+            << QStringLiteral("/checkout/$HOME") << QStringLiteral("'/checkout/$HOME'");
+        QTest::newRow("newline")
+            << QStringLiteral("/checkout/source\ntree") << QStringLiteral("'/checkout/source\ntree'");
+        QTest::newRow("omitted") << QString() << QStringLiteral("<source dir>");
+    }
+
+    void sourceBuildHintQuotesCheckout() {
+        QFETCH(QString, sourceTree);
+        QFETCH(QString, expectedOperand);
+
+        const ImageRecipe aosp = buildRecipe({"microg"}, 17, {}, sourceTree, QStringLiteral("aosp"));
+        QVERIFY(aosp.needsSourceBuild);
+        QCOMPARE(aosp.sourceBuildHint.section(QLatin1String(": cd "), 1)
+                     .section(QLatin1String(" && source build/envsetup.sh"), 0, 0),
+                 expectedOperand);
+
+        const ImageRecipe lineage =
+            buildRecipe({"microg"}, 17, {}, sourceTree, QStringLiteral("lineage"));
+        QVERIFY(lineage.needsSourceBuild);
+        QCOMPARE(lineage.sourceBuildHint.section(QLatin1String(": cd "), 1)
+                     .section(QLatin1String(" && ./do-build.sh"), 0, 0),
+                 expectedOperand);
+    }
+
     void overlayImageTag_data() {
         QTest::addColumn<QString>("base");
         QTest::addColumn<QString>("outputTag");
