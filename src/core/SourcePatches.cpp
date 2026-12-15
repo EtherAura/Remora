@@ -698,14 +698,15 @@ QStringList canonicalPatchKeys(const QStringList &keys) {
 bool patchAppliesTo(const SourcePatch &p, int androidVersion, const VendorReader &read) {
     const QString base = QStringLiteral("source-patches/") + p.dir;
     // Same precedence as the apply loop: the per-version override wins when it has content.
-    QList<QPair<QString, QByteArray>> files =
-        read(base + QStringLiteral("-a%1").arg(androidVersion));
+    const QString verDir = base + QStringLiteral("-a%1").arg(androidVersion);
+    QList<QPair<QString, QByteArray>> files = read(verDir);
+    const QString dir = files.isEmpty() ? base : verDir;
     if (files.isEmpty()) files = read(base);
     if (files.isEmpty()) return false;
-    // SKIP means "this release needs nothing here" — the series exists but is absorbed upstream,
-    // so offering it would be offering a no-op.
+    // The apply loop checks for SKIP directly in the selected directory.
+    const QString marker = dir + QStringLiteral("/SKIP");
     for (const QPair<QString, QByteArray> &e : files)
-        if (e.first.endsWith(QLatin1String("/SKIP"))) return false;
+        if (e.first == marker) return false;
     return true;
 }
 
@@ -756,10 +757,11 @@ QVector<PatchAssetGap> auditPatchAssets(int androidVersion, const VendorReader &
         }
         bool skip = false;
         QStringList present;
+        const QString marker = dir + QStringLiteral("/SKIP");
         for (const QPair<QString, QByteArray> &e : files) {
-            const QString name = e.first.section(QLatin1Char('/'), -1);
-            if (name == QLatin1String("SKIP")) skip = true;
-            present << name;
+            if (e.first == marker) skip = true;
+            if (e.first.endsWith(QLatin1String(".patch")))
+                present << e.first.section(QLatin1Char('/'), -1);
         }
         DirClaim &claim = claims[dir];
         claim.keys << p.key;

@@ -154,6 +154,18 @@ private slots:
         QCOMPARE(nameForLocale(locale), defaultName);
     }
 
+    void qrByteModeLevelMCapacity() {
+        QByteArray payload(2331, 'a');
+        const auto matrix = remora::qr::encode(payload);
+        QCOMPARE(matrix.size(), 177);
+        for (const auto &row : matrix) {
+            QCOMPARE(row.size(), 177);
+        }
+
+        payload.append('a');
+        QVERIFY(remora::qr::encode(payload).isEmpty());
+    }
+
     void terminalQrArtPadsOddFinalRow() {
         const QString art = remora::qr::terminalArt(QList<QList<bool>>{{true}}, 1);
         const QString expected = QStringLiteral("\x1b[40;37m\u2588\u2580\u2588\x1b[0m\n"

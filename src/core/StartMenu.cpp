@@ -55,7 +55,7 @@ QString windowsFileName(const QString &name) {
     if (s.size() > 100) s = s.left(100).trimmed();
     // A device name is reserved with any extension, so "NUL.lnk" opens the device, not a file.
     static const QRegularExpression kDevice(
-        QStringLiteral("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?$"),
+        QStringLiteral("^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00B9\u00B2\u00B3])(\\..*)?$"),
         QRegularExpression::CaseInsensitiveOption);
     if (s.isEmpty()) return QStringLiteral("_");
     const QRegularExpressionMatch device = kDevice.match(s);

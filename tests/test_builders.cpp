@@ -3954,6 +3954,61 @@ private slots:
                                                            g.missing.join(QStringLiteral(", ")))));
     }
 
+    void patchSeriesSkipMarker_data() {
+        QTest::addColumn<bool>("useOverride");
+        QTest::addColumn<QString>("marker");
+        QTest::addColumn<bool>("patchPresent");
+        QTest::addColumn<bool>("applies");
+        QTest::addColumn<bool>("missing");
+        QTest::newRow("nested-override-complete")
+            << true << QStringLiteral("nested/SKIP") << true << true << false;
+        QTest::newRow("nested-override-missing")
+            << true << QStringLiteral("nested/SKIP") << false << true << true;
+        QTest::newRow("root-override-skip")
+            << true << QStringLiteral("SKIP") << false << false << false;
+        QTest::newRow("nested-shared-missing")
+            << false << QStringLiteral("nested/SKIP") << false << true << true;
+        QTest::newRow("root-shared-skip")
+            << false << QStringLiteral("SKIP") << false << false << false;
+        QTest::newRow("marker-name-with-suffix")
+            << true << QStringLiteral("SKIP\nbackup") << true << true << false;
+        QTest::newRow("directory-named-skip")
+            << true << QStringLiteral("SKIP/keep") << true << true << false;
+    }
+
+    void patchSeriesSkipMarker() {
+        QFETCH(bool, useOverride);
+        QFETCH(QString, marker);
+        QFETCH(bool, patchPresent);
+        QFETCH(bool, applies);
+        QFETCH(bool, missing);
+
+        const SourcePatch *patch = nullptr;
+        for (const SourcePatch &p : sourcePatches())
+            if (p.key == QStringLiteral("v4l2_av1_enum")) { patch = &p; break; }
+        QVERIFY(patch);
+        QCOMPARE(patch->patches.size(), 1);
+        const QString file = patch->patches.first();
+        const QString base = QStringLiteral("source-patches/") + patch->dir;
+        const QString dir = useOverride ? base + QStringLiteral("-a17") : base;
+        FakeVendor tree;
+        if (useOverride) tree.files[base + QLatin1Char('/') + file] = "x";
+        tree.files[dir + QLatin1Char('/') + marker] = "";
+        if (patchPresent) tree.files[dir + QLatin1Char('/') + file] = "x";
+
+        const bool actualApplies = patchAppliesTo(*patch, 17, tree);
+        int gapCount = 0;
+        for (const PatchAssetGap &gap : auditPatchAssets(17, tree)) {
+            if (gap.key != patch->key) continue;
+            ++gapCount;
+            QCOMPARE(gap.dir, dir);
+            QCOMPARE(gap.missing, QStringList{file});
+            QVERIFY(gap.unknown.isEmpty());
+        }
+        QCOMPARE(gapCount, missing ? 1 : 0);
+        QCOMPARE(actualApplies, applies);
+    }
+
     // The stale-BINARY direction of the same audit (bd remora-y9y9): a .patch file present in a
     // dir the registry claims but NAMED BY NO ENTRY is silently not applied — the build succeeds
     // and ships without it, which is how /usr/bin/remora would have staged five of the six
@@ -5063,8 +5118,8 @@ private slots:
         g.adbLocalFirst = 47555;
         g.adbCount = 2;
         g.qmpPort = 47021;
-        g.authorizedKey = QStringLiteral("C:/state/client.pub");
-        g.hostKey = QStringLiteral("C:/state/ssh_host_ed25519_key");
+        g.authorizedKey = QStringLiteral("C:/state,guest/client.pub");
+        g.hostKey = QStringLiteral("C:/state,guest/ssh_host_ed25519_key");
         g.consoleLog = QStringLiteral("C:/state/console.log");
         const QStringList want{
             "qemu-system-x86_64", "-name", "remora-guest", "-accel", "whpx,kernel-irqchip=off",
@@ -5077,8 +5132,8 @@ private slots:
             "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:47022-:22,"
                        "hostfwd=tcp:127.0.0.1:47555-:5555,hostfwd=tcp:127.0.0.1:47556-:5556",
             "-device", "virtio-net-pci,netdev=n0,romfile=", "-device", "virtio-rng-pci",
-            "-fw_cfg", "name=opt/remora/authorized_key,file=C:/state/client.pub",
-            "-fw_cfg", "name=opt/remora/host_key,file=C:/state/ssh_host_ed25519_key",
+            "-fw_cfg", "name=opt/remora/authorized_key,file=C:/state,,guest/client.pub",
+            "-fw_cfg", "name=opt/remora/host_key,file=C:/state,,guest/ssh_host_ed25519_key",
             "-serial", "file:C:/state/console.log", "-monitor", "none",
             "-qmp", "tcp:127.0.0.1:47021,server=on,wait=off"};
         QCOMPARE(buildGuestQemuArgv(g), want);
@@ -5348,6 +5403,30 @@ private slots:
             const QString shortcut = windowsFileName(name) + QStringLiteral(".lnk");
             QCOMPARE(windowsFileName(shortcut), shortcut);
         }
+    }
+
+    void windowsFileNamesEscapeSuperscriptDevices() {
+        for (const QString &prefix : {QStringLiteral("COM"), QStringLiteral("LPT")}) {
+            for (const QChar digit : {QChar(0x00B9), QChar(0x00B2), QChar(0x00B3)}) {
+                const QString name = prefix + digit;
+                QCOMPARE(windowsFileName(name), name + QStringLiteral("_"));
+                QCOMPARE(windowsFileName(name + QStringLiteral(".lnk")),
+                         name + QStringLiteral("_.lnk"));
+            }
+        }
+
+        const QString lptThree = QStringLiteral("lpt") + QChar(0x00B3);
+        QCOMPARE(windowsFileName(lptThree + QStringLiteral(".TxT")),
+                 lptThree + QStringLiteral("_.TxT"));
+        QCOMPARE(windowsFileName(lptThree + QStringLiteral(".\nlog")),
+                 lptThree + QStringLiteral("_._log"));
+        QCOMPARE(windowsFileName(lptThree + QStringLiteral(". ")), lptThree + QStringLiteral("_"));
+
+        const QString comOne = QStringLiteral("COM") + QChar(0x00B9);
+        const QString lookalike = comOne + QStringLiteral("x");
+        QCOMPARE(windowsFileName(lookalike), lookalike);
+        QCOMPARE(windowsFileName(comOne + QStringLiteral(".") + QString(95, QLatin1Char('x'))),
+                 comOne + QStringLiteral("_.") + QString(94, QLatin1Char('x')));
     }
 
     // The agent renders 192-pixel PNGs; Windows reads a PNG inside an .ico as it is.
