@@ -100,7 +100,6 @@ std::optional<MirrorEntry> mirrorEntryFromArgv(const QStringList &argv) {
     e.registered = false;
     bool newDisplay = false, bootAnimation = false;
     QString appId;
-    bool titled = false;
     // Both spellings QCommandLineParser takes, `--opt value` and `--opt=value`: the builders use
     // the first for -s and --window-title and the second for nearly everything else.
     const auto value = [&](int &i, const QString &a, const QString &longName,
@@ -123,12 +122,10 @@ std::optional<MirrorEntry> mirrorEntryFromArgv(const QStringList &argv) {
             e.serial = v;
         } else if (value(i, a, QStringLiteral("--window-title"), QString(), &v)) {
             e.title = v;
-            titled = true;
         } else if (value(i, a, QStringLiteral("--app-id"), QString(), &v)) {
             appId = v;
-        } else if (a == QLatin1String("--new-display")
-                   || a.startsWith(QLatin1String("--new-display="))) {
-            newDisplay = true;
+        } else if (value(i, a, QStringLiteral("--new-display"), QString(), &v)) {
+            newDisplay = !v.isEmpty();
         } else if (a == QLatin1String("--boot-animation")) {
             bootAnimation = true;
         }
@@ -136,7 +133,7 @@ std::optional<MirrorEntry> mirrorEntryFromArgv(const QStringList &argv) {
     if (e.serial.isEmpty()) return std::nullopt;
     // The title the mirror itself falls back to (MirrorApp), so an untitled legacy session reads
     // the same whether it registered or was found by its command line.
-    if (!titled) e.title = QStringLiteral("Remora mirror — %1").arg(e.serial);
+    if (e.title.isEmpty()) e.title = QStringLiteral("Remora mirror — %1").arg(e.serial);
     e.kind = mirrorKindFor(newDisplay, bootAnimation, appId, e.title);
     return e;
 }

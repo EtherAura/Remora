@@ -9129,6 +9129,31 @@ private slots:
         QVERIFY(win);
         QCOMPARE(win->serial, QStringLiteral("x:1"));
         QCOMPARE(win->title, QStringLiteral("Remora mirror — x:1"));  // MirrorApp's own default
+        QCOMPARE(win->kind, MirrorKind::Main);
+
+        const QStringList legacyArgv{"remora", "mirror", "-s", "x:1"};
+        for (const QStringList &options : {QStringList{"--new-display", ""},
+                                           QStringList{"--new-display="},
+                                           QStringList{"--window-title", ""},
+                                           QStringList{"--window-title="}}) {
+            const auto entry = mirrorEntryFromArgv(legacyArgv + options);
+            QVERIFY(entry);
+            QCOMPARE(entry->kind, MirrorKind::Main);
+            QCOMPARE(entry->title, QStringLiteral("Remora mirror — x:1"));
+        }
+
+        const QString multilineTitle = QStringLiteral("Maps\nNavigation");
+        const auto automatic = mirrorEntryFromArgv(
+            legacyArgv + QStringList{"--new-display=auto", "--window-title", multilineTitle});
+        QVERIFY(automatic);
+        QCOMPARE(automatic->kind, MirrorKind::App);
+        QCOMPARE(automatic->title, multilineTitle);
+
+        const auto sized = mirrorEntryFromArgv(
+            legacyArgv + QStringList{"--new-display", "1920x1080/240", "--window-title="});
+        QVERIFY(sized);
+        QCOMPARE(sized->kind, MirrorKind::App);
+        QCOMPARE(sized->title, QStringLiteral("Remora mirror — x:1"));
     }
 
     void instanceTitleMatchesTheProfileExactly() {

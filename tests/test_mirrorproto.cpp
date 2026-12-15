@@ -1103,6 +1103,20 @@ private slots:
                               QStringLiteral("d3d11va:2"), QStringLiteral("d3d11va:3")}));
         QCOMPARE(hwPlan("vaapi", HwDecodePlatform::Linux),
                  QStringList{QStringLiteral("vaapi-probe")});
+        for (const char *m : {"Vaapi", "VAAPI"}) {
+            const QString mode = QString::fromLatin1(m);
+            QVERIFY2(hwDecodeRequested(mode), m);
+            const auto attempts = hwDecodeAttempts(mode, HwDecodePlatform::Linux);
+            QVERIFY2(attempts.size() == 1, m);
+            QVERIFY2(attempts.first().api == HwDecodeApi::Vaapi, m);
+            QVERIFY2(attempts.first().node.isEmpty(), m);
+            QVERIFY2(hwDecodeAttempts(mode, HwDecodePlatform::Windows).isEmpty(), m);
+        }
+        const QString explicitNode = QStringLiteral("/dev/dri/VAAPI-node");
+        const auto attempts = hwDecodeAttempts(explicitNode, HwDecodePlatform::Linux);
+        QCOMPARE(attempts.size(), 1);
+        QCOMPARE(attempts.first().api, HwDecodeApi::Vaapi);
+        QCOMPARE(attempts.first().node, explicitNode);
         // The node keeps its case: lowercased, renderD129 is a path that does not exist.
         QCOMPARE(hwPlan("/dev/dri/renderD129", HwDecodePlatform::Linux),
                  QStringList{QStringLiteral("vaapi:/dev/dri/renderD129")});

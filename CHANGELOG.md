@@ -17,6 +17,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora now finds older mirrors started with an empty display or window title option using the
+  same display kind and title as registered mirrors.
 - Boot animations whose `desc.txt` uses tabs now play, including their ending.
 - Skipping a source patch series for an Android version now prevents partial application when
   stale patch files are installed.
