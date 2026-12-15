@@ -34,6 +34,16 @@ namespace remora {
 static const QSet<QString> kOverlayable = {"widevine_l3", "gapps",   "magisk_root",
                                            "arm_translate", "play_spoof", "shamiko"};
 
+// Each group occupies one line of the directory COPY. The rc has its own destination.
+static const QList<QStringList> kMagiskCopyLines{
+    {"magisk/magisk/magisk", "magisk/magisk/magiskboot", "magisk/magisk/magiskinit"},
+    {"magisk/magisk/magiskpolicy", "magisk/magisk/busybox"},
+    {"magisk/magisk/magisk.apk", "magisk/magisk/stub.apk"},
+    {"magisk/magisk/util_functions.sh", "magisk/magisk/boot_patch.sh"},
+    {"magisk/magisk-setup.sh"},
+};
+static const QString kMagiskRc = QStringLiteral("magisk/magisk.rc");
+
 static QString fragment(const QString &feature) {
     if (feature == QLatin1String("widevine_l3"))
         return QStringLiteral(
@@ -58,22 +68,23 @@ static QString fragment(const QString &feature) {
             "# sysconfig XMLs, byte-identical to what a source build installs.\n"
             "COPY gapps/product/ /system/product/\n"
             "COPY gapps/system_ext/ /system/system_ext/");
-    if (feature == QLatin1String("magisk_root"))
+    if (feature == QLatin1String("magisk_root")) {
         // The context's magisk/ is vendor/source-build/features/magisk after `fetch-payloads.sh
         // magisk`, so these are that tree's paths. Named file by file because the payload
         // directory also holds PROVENANCE.md, which a source build does not install either. No
         // file needs an executable bit in the image: magisk.rc runs both scripts through
         // /system/bin/sh, and magisk-setup.sh copies the binaries into its tmpfs and chmods them
         // there.
+        QStringList copyLines;
+        for (const QStringList &files : kMagiskCopyLines)
+            copyLines << files.join(QLatin1Char(' '));
         return QStringLiteral(
             "# Magisk v30.7 (su + DenyList), started from init: the upstream binaries, apks and\n"
             "# scripts plus Remora's setup script, and the rc that runs them.\n"
-            "COPY magisk/magisk/magisk magisk/magisk/magiskboot magisk/magisk/magiskinit \\\n"
-            "     magisk/magisk/magiskpolicy magisk/magisk/busybox \\\n"
-            "     magisk/magisk/magisk.apk magisk/magisk/stub.apk \\\n"
-            "     magisk/magisk/util_functions.sh magisk/magisk/boot_patch.sh \\\n"
-            "     magisk/magisk-setup.sh /system/etc/init/magisk/\n"
-            "COPY magisk/magisk.rc /system/etc/init/magisk.rc");
+            "COPY %1 /system/etc/init/magisk/\n"
+            "COPY %2 /system/etc/init/magisk.rc")
+            .arg(copyLines.join(QStringLiteral(" \\\n     ")), kMagiskRc);
+    }
     if (feature == QLatin1String("play_spoof"))
         // spoof/ is what vendor/source-build/stage-spoof-layer.sh --spoof stages. Dormant in the
         // image: the deploy installs it to /data/adb/modules only when play_spoof=true.
@@ -101,10 +112,9 @@ static QString fragment(const QString &feature) {
 // binaries (vendor/PAYLOADS.md), so the directory exists there and would pass.
 static QStringList magiskPayloads() {
     QStringList p;
-    for (const char *f : {"magisk", "magiskboot", "magiskinit", "magiskpolicy", "busybox",
-                          "magisk.apk", "stub.apk", "util_functions.sh", "boot_patch.sh"})
-        p << QStringLiteral("magisk/magisk/") + QLatin1String(f);
-    p << QStringLiteral("magisk/magisk-setup.sh") << QStringLiteral("magisk/magisk.rc");
+    for (const QStringList &files : kMagiskCopyLines)
+        p << files;
+    p << kMagiskRc;
     return p;
 }
 

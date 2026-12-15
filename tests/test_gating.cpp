@@ -1009,6 +1009,20 @@ private slots:
         QVERIFY(r.payloads.contains(QStringLiteral("magisk/magisk/magisk.apk")));
         QVERIFY(r.payloads.contains(QStringLiteral("magisk/magisk-setup.sh")));
         QVERIFY(r.payloads.contains(QStringLiteral("magisk/magisk.rc")));
+        const QStringList expectedPayloads{
+            "magisk/magisk/magisk",
+            "magisk/magisk/magiskboot",
+            "magisk/magisk/magiskinit",
+            "magisk/magisk/magiskpolicy",
+            "magisk/magisk/busybox",
+            "magisk/magisk/magisk.apk",
+            "magisk/magisk/stub.apk",
+            "magisk/magisk/util_functions.sh",
+            "magisk/magisk/boot_patch.sh",
+            "magisk/magisk-setup.sh",
+            "magisk/magisk.rc",
+        };
+        QCOMPARE(r.payloads, expectedPayloads);
         for (const QString &p : r.payloads)
             QVERIFY2(r.dockerfile.contains(p), qPrintable(p));
     }
