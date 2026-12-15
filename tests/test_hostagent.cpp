@@ -402,6 +402,17 @@ private slots:
                  QByteArray(" - firefox  firefox\n - Kate (user copy)  org.kde.kate\n"));
     }
 
+    void listsEscapedDesktopNameOnOneLine() {
+        const QString text = QStringLiteral(
+            "[Desktop Entry]\nType=Application\nExec=example\nName=Caf\u00e9\\nMenu\n");
+        const auto entry = desktop::parseDesktopEntry(QStringLiteral("org.example.twoline"), text,
+                                                       {}, QStringLiteral("en"));
+        QVERIFY(entry);
+        QCOMPARE(entry->name, QStringLiteral("Caf\u00e9\nMenu"));
+        QCOMPARE(desktop::listAppsBlob({*entry}),
+                 QByteArray(" - Caf\xc3\xa9 Menu  org.example.twoline\n"));
+    }
+
     // --- protocol v3, the agent's side ---------------------------------------------------------
 
     void hellos() {
