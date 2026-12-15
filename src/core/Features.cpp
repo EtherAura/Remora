@@ -349,12 +349,20 @@ std::optional<int> refAndroidVersion(const QString &ref) {
     }
     // android-<N>… (AOSP tags: android-16.0.0_r1) / android<N>-… (branches: android16-release)
     if (ref.startsWith(QLatin1String("android"))) {
-        QString rest = ref.mid(7);
-        if (rest.startsWith(QLatin1Char('-'))) rest = rest.mid(1);
+        const bool tag = ref.startsWith(QLatin1String("android-"));
+        const QString rest = ref.mid(tag ? 8 : 7);
         int n = 0;
         while (n < rest.size() && rest.at(n).isDigit()) ++n;
-        if (n > 0) return rest.left(n).toInt();
-        return std::nullopt;
+        if (n == 0) return std::nullopt;
+        if (n < rest.size()) {
+            const QChar separator = rest.at(n);
+            const bool validSeparator = tag ? (separator == QLatin1Char('.') || separator == QLatin1Char('_'))
+                                            : separator == QLatin1Char('-');
+            if (!validSeparator) return std::nullopt;
+        }
+        bool ok = false;
+        const int version = rest.left(n).toInt(&ok);
+        return ok ? std::optional<int>(version) : std::nullopt;
     }
     // Any other ref form (e.g. <vendor>-16.0.0) resolves to no version, which the callers already
     // handle as "unknown" and refuse on, rather than silently mapping a branch name that points at

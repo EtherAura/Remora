@@ -867,6 +867,21 @@ private slots:
         QCOMPARE(refAndroidVersion("android-17.0.0_r1"), std::optional<int>(17));
         QCOMPARE(refAndroidVersion("android-8.1.0_r33"), std::optional<int>(8));
         QCOMPARE(refAndroidVersion("android16-release"), std::optional<int>(16));
+        QCOMPARE(refAndroidVersion("android117-release"), std::optional<int>(117));
+        QCOMPARE(refAndroidVersion("android-17_r1"), std::optional<int>(17));
+        QCOMPARE(refAndroidVersion("android-17"), std::optional<int>(17));
+        QCOMPARE(refAndroidVersion("android17"), std::optional<int>(17));
+        QVERIFY(!refAndroidVersion("android17preview"));
+        QVERIFY(!refAndroidVersion("android-17preview"));
+        QVERIFY(!refAndroidVersion("android-release"));
+        QVERIFY(!refAndroidVersion("android-.0.0_r1"));
+        QVERIFY(!refAndroidVersion("android1\n7-release"));
+        QVERIFY(!refAndroidVersion("android-17\n.0.0_r1"));
+        QVERIFY(!refAndroidVersion("android-17-release"));
+        QVERIFY(!refAndroidVersion("android17.0.0_r1"));
+        QVERIFY(!refAndroidVersion("android17_r1"));
+        QVERIFY(!refAndroidVersion("android2147483648-release"));
+        QVERIFY(!refAndroidVersion("android-2147483648.0.0_r1"));
         // Any other <prefix>-<version> ref carries no version claim, which is what the callers
         // refuse on: the parser must not map a branch naming that points at nothing in either tree
         // to a release.
