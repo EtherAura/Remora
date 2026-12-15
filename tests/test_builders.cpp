@@ -5063,8 +5063,8 @@ private slots:
         g.adbLocalFirst = 47555;
         g.adbCount = 2;
         g.qmpPort = 47021;
-        g.authorizedKey = QStringLiteral("C:/state/client.pub");
-        g.hostKey = QStringLiteral("C:/state/ssh_host_ed25519_key");
+        g.authorizedKey = QStringLiteral("C:/state,guest/client.pub");
+        g.hostKey = QStringLiteral("C:/state,guest/ssh_host_ed25519_key");
         g.consoleLog = QStringLiteral("C:/state/console.log");
         const QStringList want{
             "qemu-system-x86_64", "-name", "remora-guest", "-accel", "whpx,kernel-irqchip=off",
@@ -5077,8 +5077,8 @@ private slots:
             "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:47022-:22,"
                        "hostfwd=tcp:127.0.0.1:47555-:5555,hostfwd=tcp:127.0.0.1:47556-:5556",
             "-device", "virtio-net-pci,netdev=n0,romfile=", "-device", "virtio-rng-pci",
-            "-fw_cfg", "name=opt/remora/authorized_key,file=C:/state/client.pub",
-            "-fw_cfg", "name=opt/remora/host_key,file=C:/state/ssh_host_ed25519_key",
+            "-fw_cfg", "name=opt/remora/authorized_key,file=C:/state,,guest/client.pub",
+            "-fw_cfg", "name=opt/remora/host_key,file=C:/state,,guest/ssh_host_ed25519_key",
             "-serial", "file:C:/state/console.log", "-monitor", "none",
             "-qmp", "tcp:127.0.0.1:47021,server=on,wait=off"};
         QCOMPARE(buildGuestQemuArgv(g), want);
