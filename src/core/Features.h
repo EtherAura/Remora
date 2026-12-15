@@ -7,8 +7,6 @@
 
 namespace remora {
 
-// Build is the only stage: every registry entry is a build feature (Runtime never had a member).
-enum class Stage { Build };
 enum class FeatureStatus { Ok, Caveat, Parked, Deferred, Mandatory };
 
 QString featureStatusToString(FeatureStatus s);
@@ -28,7 +26,6 @@ QString featureSectionForPatchGroup(const QString &group);
 
 struct Feature {
     QString key, label, category;
-    Stage stage;
     bool defaultOn = false;
     QStringList requires_;   // feature keys that must also be enabled
     QStringList conflicts;

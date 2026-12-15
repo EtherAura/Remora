@@ -45,32 +45,32 @@ QString featureStatusToString(FeatureStatus s) {
 
 const QVector<Feature> &buildFeatures() {
     static const QVector<Feature> f = {
-        {"gapps", "Google Apps (Play Store/Services)", "apps", Stage::Build, true,
+        {"gapps", "Google Apps (Play Store/Services)", "apps", true,
          {}, {"microg"}, FeatureStatus::Ok,
          "The audited Google APKs support x86_64; ARM translation is separate app compatibility. "
          "The optional direct-download installer supports Android 17 Google-free bases."},
-        {"microg", "microG (de-Googled Play services)", "apps", Stage::Build, false, {},
+        {"microg", "microG (de-Googled Play services)", "apps", false, {},
          {"gapps"}, FeatureStatus::Caveat,
          "GmsCore + Companion (priv-app) + Aurora Store storefront — the Play-free alternative "
          "to gapps (mutually exclusive). FCM push, check-in, location and Aurora installs work; "
          "signature spoofing is NOT wired yet, so apps hard-verifying the Play signature via "
          "the GMS client library still refuse (follow-up: spoof via the ReZygisk stack). "
          "AOSP rebuild only."},
-        {"arm_translate", "ARM app translation (native bridge)", "compat", Stage::Build, true,
+        {"arm_translate", "ARM app translation (native bridge)", "compat", true,
          {}, {}, FeatureStatus::Caveat,
          "libndk/berberis; abilist-order execution risk (upstream issue #669)."},
-        {"system_updater", "In-Android system updater (host-applied)", "compat", Stage::Build,
+        {"system_updater", "In-Android system updater (host-applied)", "compat",
          false, {}, {}, FeatureStatus::Ok,
          "Settings > System > Remora Updater; Apply signals the host over /rezmods.",
          // Without the overlay the stock 'System update' entry (GMS's OTA client) shadows the
          // injected RemoraUpdater tile — the feature ships looking broken (bd remora-82c.9).
          {"settings_hide_stock_updater"}},
-        {"play_spoof", "Play spoof (Zygisk/PIF, per-app Pixel)", "compat", Stage::Build,
+        {"play_spoof", "Play spoof (Zygisk/PIF, per-app Pixel)", "compat",
          false, {"magisk_root"}, {}, FeatureStatus::Ok,
          "Bakes the patched ReZygisk + PlayIntegrityFix stack into the image so Google Play sees a "
          "certified Pixel *inside GMS/Play only* (system build.prop untouched, adb stable). Dormant "
          "until the play_spoof runtime option turns it on — then bringup activates it automatically."},
-        {"webview_pairip_fix", "WebView PairIP x86_64 fix", "compat", Stage::Build, true,
+        {"webview_pairip_fix", "WebView PairIP x86_64 fix", "compat", true,
          {"arm_translate"}, {}, FeatureStatus::Caveat,
          "RECORDED, NOT IMPLEMENTED HERE. This entry was mined from the predecessor catalog as a "
          "property the pre-built A16 golden images already had; Remora has never carried an "
@@ -84,7 +84,7 @@ const QVector<Feature> &buildFeatures() {
          "nothing left to do. Do not read ChatGPT launching as proof either way: it runs natively "
          "on the source-built A17 image, but that build ships no pairip lib at all, so it no "
          "longer tests what it was chosen to test."},
-        {"camera_v4l2", "Camera (external UVC/V4L2 provider)", "hw", Stage::Build, false, {}, {},
+        {"camera_v4l2", "Camera (external UVC/V4L2 provider)", "hw", false, {}, {},
          FeatureStatus::Caveat,
          "Builds AOSP's OWN external camera provider (android.hardware.camera.provider-V1-external-"
          "service) plus /vendor/etc/external_camera_config.xml and the camera.external feature "
@@ -96,7 +96,7 @@ const QVector<Feature> &buildFeatures() {
          "appears on the docker host later needs a container RECREATE, not a restart, because "
          "devices are bound at create time.",
          },
-        {"usb_audio", "Microphone (USB audio HAL)", "hw", Stage::Build, false, {}, {},
+        {"usb_audio", "Microphone (USB audio HAL)", "hw", false, {}, {},
          FeatureStatus::Caveat,
          "Builds AOSP's OWN tinyalsa USB audio HAL (audio.usb.default), its policy fragment and "
          "tinycap. Nothing here is a hand-written HAL (bd remora-4ei.37). "
@@ -117,7 +117,7 @@ const QVector<Feature> &buildFeatures() {
          // image for (bd remora-4ei.53). Without the patch this feature installs a HAL that is
          // never opened, which is indistinguishable from working until somebody listens.
          {"usb_audio_policy"}},
-        {"widevine_l3", "Widevine L3 DRM", "drm", Stage::Build, false, {}, {}, FeatureStatus::Ok,
+        {"widevine_l3", "Widevine L3 DRM", "drm", false, {}, {}, FeatureStatus::Ok,
          "-wv overlay only; L1 impossible (no TEE in a container)."},
         // The ONE feature whose payload Remora builds itself rather than downloading, because
         // there is nowhere to download it from: Mesa has no soong build (external/mesa3d's
@@ -146,7 +146,7 @@ const QVector<Feature> &buildFeatures() {
         //    the feature and the cmdSourceBuild gate fires for both — but Mandatory stays wrong
         //    anyway, because it is cosmetic-only and enforces nothing.
         //  * defaultOn=true with defaultOnFor={17} looks like the mirror_agent precedent and is
-        //    not: mesa_source is Stage::Build and cannot be overlaid, so flipping it default-on
+        //    not: mesa_source is built into the image and cannot be overlaid, so flipping it default-on
         //    makes the A17 DEFAULT SET need a source build. a17ResolvesToItsSourceBuiltImage exists
         //    to forbid exactly that — the A17 default must keep resolving to an already-tested
         //    image tag instead of committing every profile to an hour of compiling.
@@ -156,7 +156,7 @@ const QVector<Feature> &buildFeatures() {
         // enforced where builds happen and nowhere else: cmdSourceBuild refuses in about a second,
         // and device-remora/remora.mk carries a $(error) gated on TARGET_PRODUCT that a manual
         // do-build.sh run hits about two minutes in. Neither changes what anyone's profile means.
-        {"mesa_source", "Mesa from source (replaces the 24.0.8 prebuilts)", "gpu", Stage::Build,
+        {"mesa_source", "Mesa from source (replaces the 24.0.8 prebuilts)", "gpu",
          false, {}, {}, FeatureStatus::Ok,
          "Builds Mesa 26.x for Android x86_64 with its own meson + an NDK cross-file "
          "(vendor/host-prereqs/mesa-android/build-mesa.sh) and installs it over the prebuilt "
@@ -177,13 +177,13 @@ const QVector<Feature> &buildFeatures() {
         // gpu_setup_guest's pastel. The driver is a per-deploy fact, not a per-image one, so it
         // moved to the host as androidboot.remora_vulkan; see Resolver's vulkanIcdFor. A key left
         // in an old profile's features= is dropped by buildRecipe's orphan filter, not refused.
-        {"magisk_root", "Magisk root (su + DenyList)", "root", Stage::Build, true, {}, {},
+        {"magisk_root", "Magisk root (su + DenyList)", "root", true, {}, {},
          FeatureStatus::Ok, "su + native DenyList unmount both work."},
         // No zygisk_hiding entry any more: it sat Parked from the day it was registered — the
         // deep-hiding pass it was parked for never happened, and play_spoof carries the fixed
         // ReZygisk injector, which is all anything actually needed. A key left in an old
         // profile's features= is dropped by buildRecipe's orphan filter, not refused.
-        {"shamiko", "Shamiko denylist unmount", "root", Stage::Build, false,
+        {"shamiko", "Shamiko denylist unmount", "root", false,
          {"magisk_root", "play_spoof"}, {}, FeatureStatus::Caveat,
          "Unmounts Magisk's modifications from denylisted processes — the one hiding job "
          "remora_devicespoof cannot do, since that only rewrites properties. Vendored at v1.2.5 "
@@ -200,12 +200,12 @@ const QVector<Feature> &buildFeatures() {
         // a deploy-time property the host now resolves per boot, so a build-time feature was never
         // the right place to assert it — and asserting it there made hw_video_decode unselectable
         // without a flag whose only effect was pinning an ICD name.
-        {"hw_video_decode", "HW video decode (VA Codec2)", "media", Stage::Build, false,
+        {"hw_video_decode", "HW video decode (VA Codec2)", "media", false,
          {}, {}, FeatureStatus::Caveat,
          "Authored c2.remora.vaapi.* on iHD/libva (not Mesa gallium); AOSP rebuild only "
          "(VNDK-bound, not overlayable) + a real host GPU. Helps clear content; Widevine L3 "
          "decrypts to normal buffers, so no secure-buffer block. See docs/HW-VIDEO-DECODE.md."},
-        {"sensors", "Sensors (accel/gyro, host-injectable)", "hw", Stage::Build, false, {}, {},
+        {"sensors", "Sensors (accel/gyro, host-injectable)", "hw", false, {}, {},
          FeatureStatus::Ok,
          "AOSP example sensors HAL as a vendor APEX + remora property injection "
          "(debug.remora.sensor.*) — auto-rotate and motion games; `remora rotate` drives it. "
@@ -216,16 +216,16 @@ const QVector<Feature> &buildFeatures() {
          // "No Sensors on the device" (bd remora-4ei.53). A device reporting zero sensors is also
          // a textbook emulator signal, so the silence cost more than auto-rotate.
          {"sensors_hal", "sensors_product"}},
-        {"lineage_frameworks", "LineageOS frameworks", "base", Stage::Build, true, {}, {},
+        {"lineage_frameworks", "LineageOS frameworks", "base", true, {}, {},
          FeatureStatus::Ok, "LineageOS 23 parts vs plain AOSP."},
-        {"container_compat_patches", "Container-compat patch set", "base", Stage::Build, true, {},
+        {"container_compat_patches", "Container-compat patch set", "base", true, {},
          {}, FeatureStatus::Mandatory,
          "binder auto-alloc, selinux-stub, seccomp-off, ro-prop-override — won't boot without them."},
         // Default-on for A17 ONLY (defaultOnFor — the flip, bd remora-28ix.3.4): the
         // A17 source tags advertise it and the bake is live-verified. Never unscoped: no A16
         // golden tag carries the agent and A16 is out of plan, so a universal default would flip
         // every A16 profile to needsSourceBuild — defaultsSelectGappsTag guards that.
-        {"mirror_agent", "In-image mirror agent", "base", Stage::Build,
+        {"mirror_agent", "In-image mirror agent", "base",
          true, {}, {}, FeatureStatus::Ok,
          "Bakes the Remora agent into the image as a boot service — the mirror's device half, and "
          "the only one. It captures the display, injects input, carries audio and answers the app "
@@ -241,7 +241,7 @@ const QVector<Feature> &buildFeatures() {
         // root or spoofing payload outright instead of skipping it quietly. The conflicts are
         // the payloads docs/IMAGE_MIRROR.md excludes from every published image; magisk_root is
         // there for the policy (no root in the public base), not for its licence.
-        {"public_release", "Public release profile (redistributable)", "base", Stage::Build,
+        {"public_release", "Public release profile (redistributable)", "base",
          false, {"mirror_agent", "mesa_source"},
          {"gapps", "microg", "arm_translate", "webview_pairip_fix", "widevine_l3", "magisk_root",
           "play_spoof", "shamiko"},
@@ -403,7 +403,7 @@ const QVector<ImageTag> &imageTags() {
                   "Deploys with use_remora_c2=1."});
         // No registered tag provides shamiko, so the consequence is worth naming: asking for it
         // resolves to no pre-built image and demands a source build, which is where it is baked
-        // anyway (the shamiko feature is Stage::Build and rides the play_spoof/ReZygisk stack).
+        // anyway (the shamiko feature rides the play_spoof/ReZygisk stack).
         // --- A17, built from source (LineageOS ship no A17 prebuilt) ---
         // WITHOUT these the registry has NO A17 entry at all, so selectImage() falls to its
         // "(no pre-built image for A17)" sentinel even with the image sitting in `docker images`.

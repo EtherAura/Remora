@@ -5316,8 +5316,14 @@ private slots:
                  "root=/dev/vda rw clearcpuid=xsavec");
         QVERIFY(video.contains(QStringLiteral("virtio-gpu-gl-pci,blob=on,hostmem=4G,venus=on,romfile=")));
 
-        g.videoDisplay.clear();
         g.disableXsave = true;
+        const QStringList videoRetry = buildGuestQemuArgv(g);
+        QCOMPARE(videoRetry.value(videoRetry.indexOf(QStringLiteral("-append")) + 1),
+                 "root=/dev/vda rw clearcpuid=xsave");
+        QCOMPARE(videoRetry.value(videoRetry.indexOf(QStringLiteral("-accel")) + 1), "whpx");
+        QCOMPARE(videoRetry.value(videoRetry.indexOf(QStringLiteral("-display")) + 1), "sdl,gl=on");
+
+        g.videoDisplay.clear();
         const QStringList compatibility = buildGuestQemuArgv(g);
         QCOMPARE(compatibility.value(compatibility.indexOf(QStringLiteral("-append")) + 1),
                  "root=/dev/vda rw clearcpuid=xsave");

@@ -104,6 +104,14 @@ private slots:
           {"name":"DP-1","currentModeId":"1","modes":[
             {"id":"10","size":{"width":1280,"height":720}}]}
         ]})") << QSize();
+        QTest::newRow("trailing-newline-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"1","modes":[
+            {"id":"1\n","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
+        QTest::newRow("trailing-newline-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"1\n","modes":[
+            {"id":"1","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
     }
 
     void kscreenSelectsExactModeId() {
