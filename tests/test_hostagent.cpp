@@ -1059,6 +1059,7 @@ private slots:
         // Other GPUs, and nothing to go on, stay on DMA-BUF.
         QVERIFY(!sharedMemoryCapture(QSize(576, 1280), intel));
         QVERIFY(!sharedMemoryCapture(QSize(576, 1280), amd));
+        QVERIFY(!sharedMemoryCapture(QSize(576, 1280), QList<quint64>{0x0200000000000003ull}));
         QVERIFY(!sharedMemoryCapture(QSize(576, 1280), {}));
         QVERIFY(!sharedMemoryCapture(QSize(576, 1280), QList<quint64>{0}));
         QVERIFY(!sharedMemoryCapture(QSize(), nvidia));
