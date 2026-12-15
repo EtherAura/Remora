@@ -2397,6 +2397,46 @@ private slots:
         forgetImageRoots();
     }
 
+    void recordedImageRootsDistinguishMissFromEmptyPerHost() {
+        forgetImageRoots();
+        const auto cleanup = qScopeGuard([] { forgetImageRoots(); });
+        const QString pin = QStringLiteral("remora-local:lineage-test");
+        const QString root = QStringLiteral("remora24:x86_64-public");
+        const QString remoteRoot = QStringLiteral("remora24:x86_64");
+        const QString remoteHost = QStringLiteral("user@host");
+        const QString paddedHost = QStringLiteral("  user@host  ");
+
+        ResolvedConfig bare;
+        bare.backend = Backend::Bare;
+        bare.sshHost = paddedHost;
+        QCOMPARE(imageHostKey(bare), QString());
+        ResolvedConfig remote;
+        remote.backend = Backend::Remote;
+        remote.sshHost = paddedHost;
+        QCOMPARE(imageHostKey(remote), remoteHost);
+
+        QVERIFY(recordedImageRoot(QString(), pin) == std::nullopt);
+        recordImageRoot(imageHostKey(bare), pin, QString());
+        const auto recordedEmpty = recordedImageRoot(QString(), pin);
+        QVERIFY(recordedEmpty.has_value());
+        QVERIFY(recordedEmpty.value().isEmpty());
+        QVERIFY(recordedImageRoot(remoteHost, pin) == std::nullopt);
+
+        recordImageRoot(imageHostKey(bare), pin, root);
+        QVERIFY(recordedImageRoot(QString(), pin) == root);
+        QVERIFY(recordedImageRoot(remoteHost, pin) == std::nullopt);
+
+        recordImageRoot(imageHostKey(remote), pin, remoteRoot);
+        QVERIFY(recordedImageRoot(remoteHost, pin) == remoteRoot);
+        QVERIFY(recordedImageRoot(QString(), pin) == root);
+        QVERIFY(recordedImageRoot(paddedHost, pin) == std::nullopt);
+
+        forgetImageRoots();
+        QVERIFY(recordedImageRoot(QString(), pin) == std::nullopt);
+        QVERIFY(recordedImageRoot(remoteHost, pin) == std::nullopt);
+        QVERIFY(recordedImageRoot(paddedHost, pin) == std::nullopt);
+    }
+
     // The root image's tags come back from the docker host; the registry speaks in names.
     void registeredTagAmongPrefersExactThenTheLongestRegisteredPrefix() {
         const QString pub = QStringLiteral("remora24:x86_64-public");

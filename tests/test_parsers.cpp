@@ -204,6 +204,35 @@ private slots:
         QCOMPARE(remora::launchunit::launchedApp(cgroup), id);
     }
 
+    void launchedAppSelectsCgroupRecordAndUnit_data() {
+        QTest::addColumn<QByteArray>("cgroup");
+        QTest::addColumn<QString>("id");
+        QTest::newRow("v2 scope with trailing v1 record")
+            << QByteArray("0::/user.slice/user@1000.service/app.slice/"
+                          "app-launcher-org.example.Editor-1234.scope\n"
+                          "1:name=systemd:/user.slice/app-other-9999.scope\n")
+            << QStringLiteral("org.example.Editor");
+        QTest::newRow("v1 only")
+            << QByteArray("1:name=systemd:/user.slice/app-other-9999.scope\n") << QString{};
+        QTest::newRow("empty v2 path") << QByteArray("0::\n") << QString{};
+        QTest::newRow("misleading service suffix")
+            << QByteArray("0::/user.slice/app-foo.service.bak\n") << QString{};
+        QTest::newRow("non-app leaf")
+            << QByteArray("0::/user.slice/app-foo-1234.scope/child.scope\n") << QString{};
+        QTest::newRow("last v2 record wins")
+            << QByteArray("0::/user.slice/app-other-9999.scope\n"
+                          "0::/user.slice/app-launcher-org.example.Editor@instance.service \n")
+            << QStringLiteral("org.example.Editor");
+        QTest::newRow("scope without random part")
+            << QByteArray("0::/user.slice/app-foo.scope\n") << QString{};
+    }
+
+    void launchedAppSelectsCgroupRecordAndUnit() {
+        QFETCH(QByteArray, cgroup);
+        QFETCH(QString, id);
+        QCOMPARE(remora::launchunit::launchedApp(cgroup), id);
+    }
+
     void gpuMemoryRejectsInvalidReadings() {
         using gpumem::fromAmdgpuBytes;
         using gpumem::parseNvidiaSmi;
