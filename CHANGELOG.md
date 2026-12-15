@@ -17,6 +17,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora no longer uses an unidentified display mode's size when KScreen omits the current mode ID.
 - Remora now finds older mirrors started with an empty display or window title option using the
   same display kind and title as registered mirrors.
 - Boot animations whose `desc.txt` uses tabs now play, including their ending.

@@ -39,12 +39,14 @@ QList<OutputState> parseKScreenJson(const QByteArray &json) {
         s.replicationSource = o.value(QStringLiteral("replicationSource")).toInt(0);
         s.hdr = o.value(QStringLiteral("hdr")).toBool(false);
         const QString mode = o.value(QStringLiteral("currentModeId")).toVariant().toString();
-        for (const QJsonValue &m : o.value(QStringLiteral("modes")).toArray()) {
-            const QJsonObject mo = m.toObject();
-            if (mo.value(QStringLiteral("id")).toVariant().toString() != mode) continue;
-            const QJsonObject size = mo.value(QStringLiteral("size")).toObject();
-            s.pixelSize = {size.value(QStringLiteral("width")).toInt(),
-                           size.value(QStringLiteral("height")).toInt()};
+        if (!mode.isEmpty()) {
+            for (const QJsonValue &m : o.value(QStringLiteral("modes")).toArray()) {
+                const QJsonObject mo = m.toObject();
+                if (mo.value(QStringLiteral("id")).toVariant().toString() != mode) continue;
+                const QJsonObject size = mo.value(QStringLiteral("size")).toObject();
+                s.pixelSize = {size.value(QStringLiteral("width")).toInt(),
+                               size.value(QStringLiteral("height")).toInt()};
+            }
         }
         out << s;
     }

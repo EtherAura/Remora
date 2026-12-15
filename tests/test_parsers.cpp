@@ -65,6 +65,45 @@ private slots:
           {"name":"DP-1","currentModeId":12,"modes":[
             {"id":"112","size":{"width":1280,"height":720}}]}
         ]})") << QSize();
+        QTest::newRow("missing-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","modes":[
+            {"size":{"width":1280,"height":720}},
+            {"id":"","size":{"width":1920,"height":1080}}]}
+        ]})") << QSize();
+        QTest::newRow("null-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":null,"modes":[
+            {"size":{"width":1280,"height":720}},
+            {"id":"","size":{"width":1920,"height":1080}}]}
+        ]})") << QSize();
+        QTest::newRow("empty-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"","modes":[
+            {"size":{"width":1280,"height":720}},
+            {"id":"","size":{"width":1920,"height":1080}}]}
+        ]})") << QSize();
+        QTest::newRow("missing-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"0","modes":[
+            {"size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
+        QTest::newRow("empty-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":0,"modes":[
+            {"id":"","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
+        QTest::newRow("numeric-zero-current") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":0,"modes":[
+            {"id":"0","size":{"width":1920,"height":1080}}]}
+        ]})") << QSize(1920, 1080);
+        QTest::newRow("numeric-zero-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"0","modes":[
+            {"id":0,"size":{"width":1920,"height":1080}}]}
+        ]})") << QSize(1920, 1080);
+        QTest::newRow("newline-in-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"1","modes":[
+            {"id":"1\n0","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
+        QTest::newRow("longer-candidate") << QByteArray(R"({"outputs":[
+          {"name":"DP-1","currentModeId":"1","modes":[
+            {"id":"10","size":{"width":1280,"height":720}}]}
+        ]})") << QSize();
     }
 
     void kscreenSelectsExactModeId() {
