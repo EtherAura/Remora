@@ -313,6 +313,18 @@ private slots:
         QVERIFY(gpumem::vramRefusal({5817, 8192}, need).isEmpty());
     }
 
+    void admitsAtExactlyTheNeededFreeMemory() {
+        constexpr qint64 totalMiB = 8192;
+        constexpr qint64 needMiB = 1500;
+        QVERIFY(gpumem::vramRefusal({totalMiB - needMiB, totalMiB}, needMiB).isEmpty());
+
+        const QString refusal = gpumem::vramRefusal({totalMiB - needMiB + 1, totalMiB}, needMiB);
+        QVERIFY(!refusal.isEmpty());
+        QVERIFY(refusal.contains(QStringLiteral("1499 MiB")));
+        QVERIFY(refusal.contains(QStringLiteral("8192 MiB")));
+        QVERIFY(refusal.contains(QStringLiteral("needs about 1500 —")));
+    }
+
     // What sessions took, measured on the GPU as a whole (the encoder, KWin's buffers and the
     // app's own), stays inside the budget, and the 3760x1992 encoder alone (687 MiB) too.
     void budgetsASessionAsMeasured() {
