@@ -1030,7 +1030,7 @@ QStringList buildApplyPatchCommands(const QStringList &enabled, const QString &s
             // manufacturing one.
             cmds << guarded(
                 projectMarks, p.projectPath,
-                QStringLiteral("{ [ -n \"$np\" ] || { "
+                QStringLiteral("{ [ -n \"$np\" ] || [ -f \"$d/SKIP\" ] || { "
                                "g=$(git -C %1 rev-parse --absolute-git-dir) && "
                                "a=\"$g/info/attributes\" && mkdir -p "
                                "\"$(dirname \"$a\")\" && printf '%s\\n' "
@@ -1102,7 +1102,8 @@ QStringList buildApplyPatchCommands(const QStringList &enabled, const QString &s
                         "done")
                         .arg(proj, dir);
             cmds << guarded(projectMarks, p.projectPath,
-                            QStringLiteral("{ [ -n \"$np\" ] || { %1; }; }").arg(loop));
+                            QStringLiteral("{ [ -n \"$np\" ] || [ -f \"$d/SKIP\" ] || { %1; }; }")
+                                .arg(loop));
             // Union merge is textual and cannot see that it is merging XML: where two patches
             // carry the same block in their context it keeps both copies. That yields duplicate
             // resource names, which aapt2 rejects outright ("resource string/x already defined")
@@ -1110,7 +1111,7 @@ QStringList buildApplyPatchCommands(const QStringList &enabled, const QString &s
             // Measured: 6 duplicates on the Settings series. Semantic fix, so it survives a
             // regenerated series in a way a diff-based fixup would not.
             cmds << guarded(projectMarks, p.projectPath,
-                            QStringLiteral("{ [ -n \"$np\" ] || "
+                            QStringLiteral("{ [ -n \"$np\" ] || [ -f \"$d/SKIP\" ] || "
                                            "python3 %2/../source-build/dedupe-res.py %1; }")
                                 .arg(proj, patchRoot));
             continue;

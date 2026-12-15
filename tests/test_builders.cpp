@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QStandardPaths>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -3462,6 +3463,104 @@ private slots:
         QCOMPARE(sh(withD), 0);
     }
 
+    void sourcePatchGlobSkip_data() {
+        QTest::addColumn<QString>("marker");
+        QTest::addColumn<bool>("hasPatch");
+        QTest::addColumn<bool>("applies");
+        QTest::newRow("skip-file") << QStringLiteral("file") << true << false;
+        QTest::newRow("skip-without-patch") << QStringLiteral("file") << false << false;
+        QTest::newRow("skip-symlink-to-file") << QStringLiteral("symlink") << true << false;
+        QTest::newRow("skip-directory") << QStringLiteral("directory") << true << true;
+        QTest::newRow("no-skip") << QString() << true << true;
+        QTest::newRow("missing-series") << QString() << false << false;
+    }
+
+    void sourcePatchGlobSkip() {
+        SKIP_ON_WINDOWS("runs the generated commands through sh and git");
+        QFETCH(QString, marker);
+        QFETCH(bool, hasPatch);
+        QFETCH(bool, applies);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir root(tmp.path());
+        const QString proj = QStringLiteral("tree/packages/apps/Settings");
+        const QString series = QStringLiteral("patches/lineage-backport-packages-apps-Settings-a17");
+        const QString skip = root.filePath(series + QStringLiteral("/SKIP"));
+        QVERIFY(root.mkpath(proj));
+        QVERIFY(root.mkpath(series));
+        QVERIFY(root.mkpath(QStringLiteral("source-build")));
+
+        const auto write = [&](const QString &path, const QByteArray &bytes) {
+            QFile file(root.filePath(path));
+            return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+        };
+        if (marker == QStringLiteral("directory")) {
+            QVERIFY(root.mkpath(skip));
+        } else if (marker == QStringLiteral("symlink")) {
+            QVERIFY(write(QStringLiteral("skip-reason"), "upstream already has it\n"));
+            QVERIFY(QFile::link(root.filePath(QStringLiteral("skip-reason")), skip));
+        } else if (marker == QStringLiteral("file")) {
+            QVERIFY(write(skip, ""));
+        }
+        // Record invocation separately from Git and worktree state.
+        QVERIFY(write(QStringLiteral("source-build/dedupe-res.py"),
+                      "from pathlib import Path\nPath('dedupe-ran').touch()\n"));
+
+        QByteArray output;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HOME"), tmp.path());
+        env.insert(QStringLiteral("XDG_CONFIG_HOME"), tmp.path());
+        const auto sh = [&](const QString &cmd) {
+            QProcess p;
+            p.setWorkingDirectory(tmp.path());
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(QStringLiteral("sh"), {QStringLiteral("-c"), cmd});
+            if (!p.waitForFinished(30000)) return -1;
+            output = p.readAll();
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        QCOMPARE(sh(QStringLiteral(
+                     "git -C %1 init -q && git -C %1 config user.name Tester && "
+                     "git -C %1 config user.email tester@example.invalid && "
+                     "git -C %1 commit -q --allow-empty -m base").arg(proj)), 0);
+        QCOMPARE(sh(QStringLiteral("git -C %1 rev-parse HEAD").arg(proj)), 0);
+        const QByteArray base = output;
+        if (hasPatch) {
+            QVERIFY(write(proj + QStringLiteral("/patched.txt"), "patched\n"));
+            QCOMPARE(sh(QStringLiteral(
+                         "git -C %1 add patched.txt && git -C %1 commit -qm 'add patched file' && "
+                         "git -C %1 format-patch -1 --stdout > %2/0001-add-patched-file.patch && "
+                         "git -C %1 reset --hard -q HEAD^").arg(proj, series)), 0);
+        } else {
+            QVERIFY(write(series + QStringLiteral("/unnumbered.patch"), ""));
+        }
+
+        const QStringList commands =
+            buildApplyPatchCommands({"lineage_platform_backport"}, "tree",
+                                    root.filePath(QStringLiteral("patches")), 17);
+        const int result = sh(commands.join(QStringLiteral(" && ")));
+        if (marker == QStringLiteral("file") || marker == QStringLiteral("symlink")) {
+            QVERIFY2(result == 0, output.constData());
+            QVERIFY2(output.contains("SKIP lineage-backport-packages-apps-Settings on A17:"),
+                     output.constData());
+        } else if (hasPatch) {
+            QVERIFY2(result == 0, output.constData());
+        } else {
+            QVERIFY2(result > 0, output.constData());
+            QVERIFY2(output.contains("MISSING PATCH SERIES:"), output.constData());
+        }
+        const auto exists = [&](const QString &path) { return QFile::exists(root.filePath(path)); };
+        QCOMPARE(exists(proj + QStringLiteral("/.git/info/attributes")), applies);
+        QCOMPARE(exists(proj + QStringLiteral("/patched.txt")), applies);
+        QCOMPARE(exists(QStringLiteral("dedupe-ran")), applies);
+        QCOMPARE(sh(QStringLiteral("git -C %1 status --porcelain --untracked-files=all").arg(proj)), 0);
+        QVERIFY2(output.isEmpty(), output.constData());
+        const QString revision = applies ? QStringLiteral("HEAD^") : QStringLiteral("HEAD");
+        QCOMPARE(sh(QStringLiteral("git -C %1 rev-parse %2").arg(proj, revision)), 0);
+        QCOMPARE(output, base);
+    }
+
     // The union-merge attributes file must land in the PROJECT'S git dir no matter what the
     // shell's cwd is. bd remora-eoy.12: the command used `git -C <proj> rev-parse --git-path
     // info/attributes`, which prints a bare relative ".git/info/attributes" with nothing tying it
@@ -3491,7 +3590,7 @@ private slots:
         const QString attrs = cmds.filter(QStringLiteral("info/attributes")).value(0);
         QVERIFY2(!attrs.isEmpty(), "no union-attributes command was emitted");
         // run it from a cwd that is NOT the project — the broken form wrote ./.git/info/attributes
-        QCOMPARE(sh(QStringLiteral("cd %1 && %2").arg(elsewhere, attrs)), 0);
+        QCOMPARE(sh(QStringLiteral("cd %1 && d=. && %2").arg(elsewhere, attrs)), 0);
         QVERIFY2(QFile::exists(proj + QStringLiteral("/.git/info/attributes")),
                  "union attributes did not land in the project's git dir");
         QVERIFY2(!QFile::exists(elsewhere + QStringLiteral("/.git")),

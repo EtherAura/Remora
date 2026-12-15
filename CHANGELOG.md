@@ -17,6 +17,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Skipping a source patch series for an Android version now prevents partial application when
+  stale patch files are installed.
 - Source patch selection and checks now honor a `SKIP` file only at the root of the selected
   patch series, so a nested marker no longer hides an applicable patch or its missing-file diagnostic.
 - Windows Start menu shortcuts now work for app names such as `COM¹` and `LPT³.txt`.

@@ -166,6 +166,21 @@ private slots:
         QVERIFY(remora::qr::encode(payload).isEmpty());
     }
 
+    void qrByteModePreservesBytesAfterNul() {
+        const QByteArray payload("ab\0cd", 5);
+        QCOMPARE(payload.size(), 5);
+
+        const auto full = remora::qr::encode(payload);
+        const auto prefix = remora::qr::encode(payload.left(2));
+        const auto variant = remora::qr::encode(QByteArray("ab\0ce", 5));
+
+        QVERIFY(!full.isEmpty());
+        QVERIFY(!prefix.isEmpty());
+        QVERIFY(!variant.isEmpty());
+        QVERIFY(full != prefix);
+        QVERIFY(full != variant);
+    }
+
     void terminalQrArtPadsOddFinalRow() {
         const QString art = remora::qr::terminalArt(QList<QList<bool>>{{true}}, 1);
         const QString expected = QStringLiteral("\x1b[40;37m\u2588\u2580\u2588\x1b[0m\n"
