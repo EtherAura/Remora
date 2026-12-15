@@ -2456,6 +2456,28 @@ private slots:
         QCOMPARE(parseImageRootProbe("ROOT\nLAYERS\nsha256:a\n", pin), QString());
     }
 
+    void imageRootProbeMatchesRegistryPortPins() {
+        const QString pin = QStringLiteral("registry.example:5000/team/base");
+        const QString root = QStringLiteral("remora24:x86_64-public");
+
+        QCOMPARE(parseImageRootProbe(QStringLiteral(
+                     "ROOT\nLAYERS\n"
+                     "sha256:a,sha256:b registry.example:5000/team/base:latest\n"
+                     "sha256:a remora24:x86_64-public\n"), pin),
+                 root);
+        QCOMPARE(parseImageRootProbe(QStringLiteral(
+                     "ROOT\nLAYERS\n"
+                     "sha256:x,sha256:y registry.example:5000/team/base:latest\n"
+                     "sha256:a,sha256:b registry.example:5000/team/base:v2\n"
+                     "sha256:a remora24:x86_64-public\n"), pin + QStringLiteral(":v2")),
+                 root);
+        QCOMPARE(parseImageRootProbe(QStringLiteral(
+                     "ROOT\nLAYERS\n"
+                     "sha256:a,sha256:b registry.example:5000/team/base-other:latest\n"
+                     "sha256:a remora24:x86_64-public\n"), pin),
+                 QString());
+    }
+
     // Labels that name the pin itself say nothing about a base: its own tags — every alias of it,
     // not only the pin's spelling — must not supply a root by the name-suffix rule.
     void imageRootProbeIgnoresALabelNamingThePinItself() {
