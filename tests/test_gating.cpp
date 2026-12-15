@@ -18,6 +18,47 @@ static bool hasGate(const QVector<Gate> &gates, const QString &key, const QStrin
 class TestGating : public QObject {
     Q_OBJECT
 private slots:
+    void imageSectionKeysAreOrdered() {
+        QStringList keys;
+        for (const auto &section : featureSections())
+            keys.append(section.first);
+
+        const QStringList expected{QStringLiteral("base"), QStringLiteral("apps"),
+                                   QStringLiteral("compat"), QStringLiteral("root"),
+                                   QStringLiteral("hw")};
+        QCOMPARE(keys, expected);
+    }
+
+    void imageFeatureCategoriesMapToSections() {
+        const auto base = QStringLiteral("base");
+        const auto apps = QStringLiteral("apps");
+        const auto compat = QStringLiteral("compat");
+        const auto root = QStringLiteral("root");
+        const auto hw = QStringLiteral("hw");
+
+        QCOMPARE(featureSectionFor(base), base);
+        QCOMPARE(featureSectionFor(apps), apps);
+        QCOMPARE(featureSectionFor(compat), compat);
+        QCOMPARE(featureSectionFor(root), root);
+        QCOMPARE(featureSectionFor(hw), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("gpu")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("drm")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("media")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("unknown")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("basex")), hw);
+        QCOMPARE(featureSectionFor(QStringLiteral("base\n")), hw);
+    }
+
+    void imagePatchGroupsMapToSections() {
+        const auto base = QStringLiteral("base");
+
+        QCOMPARE(featureSectionForPatchGroup(QStringLiteral("gpu")), QStringLiteral("hw"));
+        QCOMPARE(featureSectionForPatchGroup(base), base);
+        QCOMPARE(featureSectionForPatchGroup(QStringLiteral("")), base);
+        QCOMPARE(featureSectionForPatchGroup(QStringLiteral("gpu2")), base);
+    }
+
     void normalizePullsDeps() {
         QCOMPARE(normalize({"gapps"}), QSet<QString>({"gapps"}));
         QCOMPARE(normalize({"shamiko"}), QSet<QString>({"shamiko", "magisk_root", "play_spoof"}));
