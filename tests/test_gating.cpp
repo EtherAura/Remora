@@ -1009,6 +1009,35 @@ private slots:
         QVERIFY(r.payloads.contains(QStringLiteral("gapps/system_ext/")));
     }
 
+    void recipeMatchesNamedBaseExactly_data() {
+        QTest::addColumn<QString>("base");
+        QTest::addColumn<QStringList>("expectedOverlays");
+        QTest::newRow("registered")
+            << QStringLiteral("remora24:x86_64-gapps") << QStringList{};
+        QTest::newRow("unregistered-with-shared-prefix")
+            << QStringLiteral("remora24:x86_64-gapps-extra")
+            << QStringList{QStringLiteral("gapps"), QStringLiteral("magisk_root")};
+    }
+
+    void recipeMatchesNamedBaseExactly() {
+        QFETCH(QString, base);
+        QFETCH(QStringList, expectedOverlays);
+        const QString outputTag = QStringLiteral("remora24:requested-output");
+        const ImageRecipe r = buildRecipe({QStringLiteral("gapps"), QStringLiteral("magisk_root")},
+                                          17, outputTag, {}, {}, base);
+        const bool expectedBuild = !expectedOverlays.isEmpty();
+        QCOMPARE(r.baseTag, base);
+        QCOMPARE(r.needsBuild, expectedBuild);
+        QVERIFY(!r.needsSourceBuild);
+        QVERIFY(r.unbuildable.isEmpty());
+        QCOMPARE(r.overlays, expectedOverlays);
+        QCOMPARE(r.tag, expectedBuild ? outputTag : base);
+        if (!expectedBuild) {
+            QVERIFY(r.payloads.isEmpty());
+            QCOMPARE(r.dockerfile, QStringLiteral("FROM remora24:x86_64-gapps\n"));
+        }
+    }
+
     // An override must not silently launder a request: features the named base does NOT provide
     // and no overlay can add still have to come back as needing a source build. remora24:x86_64
     // bakes no widevine_l3, and that is overlay-able; hw_video_decode is not.

@@ -152,6 +152,21 @@ private slots:
             << QStringLiteral("registry.example:5000/team/base:a17")
             << QStringLiteral("registry.example:5000/team/overlay:custom-a17")
             << QStringLiteral("registry.example:5000/team/overlay:custom-a17");
+
+        const QString digest = QStringLiteral("@sha256:") + QString(64, QLatin1Char('a'));
+        QTest::newRow("digest")
+            << (QStringLiteral("team/base") + digest) << QString()
+            << QStringLiteral("team/base:custom");
+        QTest::newRow("tagged-registry-port-with-digest")
+            << (QStringLiteral("registry.example:5000/team/base:a17") + digest) << QString()
+            << QStringLiteral("registry.example:5000/team/base:custom");
+        QTest::newRow("untagged-registry-port-with-digest")
+            << (QStringLiteral("registry.example:5000/team/base") + digest) << QString()
+            << QStringLiteral("registry.example:5000/team/base:custom");
+        QTest::newRow("digest-with-explicit-output-tag")
+            << (QStringLiteral("team/base") + digest)
+            << QStringLiteral("registry.example:5000/team/overlay:Custom-A17")
+            << QStringLiteral("registry.example:5000/team/overlay:Custom-A17");
     }
 
     void overlayImageTag() {

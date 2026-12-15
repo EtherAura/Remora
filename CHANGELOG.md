@@ -35,6 +35,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   contains spaces, apostrophes, dollar signs, or line breaks.
 - Overlay builds now keep the registry port and repository path in the default image tag
   when `--tag` is omitted.
+- Overlay builds on a digest-pinned base now produce a valid default output tag.
 - Windows Start menu shortcuts now work for app names that use a reserved device name with an extension, such as `nul.txt`.
 - Source builds now run the full sync when inputs change after an interrupted incremental build.
 - `--shortcut-mod` now rejects values with empty terms, such as `,` or `lctrl++lalt`.
