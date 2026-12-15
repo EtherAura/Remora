@@ -1,5 +1,7 @@
 #include "SplashFormats.h"
 
+#include <QRegularExpression>
+
 namespace remora::mirror {
 
 PartStep bootAnimPartStep(const BootAnimPart &part, int playthroughs, bool isLastPart,
@@ -13,11 +15,12 @@ PartStep bootAnimPartStep(const BootAnimPart &part, int playthroughs, bool isLas
 }
 
 BootAnimDesc parseBootAnimDesc(const QString &descTxt) {
+    static const QRegularExpression fieldSeparator(QStringLiteral("[ \\t]+"));
     BootAnimDesc d;
     for (const QString &raw : descTxt.split(QLatin1Char('\n'))) {
         const QString line = raw.trimmed();
         if (line.isEmpty()) continue;
-        const QStringList tok = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QStringList tok = line.split(fieldSeparator, Qt::SkipEmptyParts);
         if (d.width == 0) {
             // Header: W H FPS.
             if (tok.size() >= 3) {

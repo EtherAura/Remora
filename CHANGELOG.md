@@ -17,6 +17,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Boot animations whose `desc.txt` uses tabs now play, including their ending.
 - Skipping a source patch series for an Android version now prevents partial application when
   stale patch files are installed.
 - Source patch selection and checks now honor a `SKIP` file only at the root of the selected

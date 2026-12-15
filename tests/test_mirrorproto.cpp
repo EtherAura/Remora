@@ -962,6 +962,31 @@ private slots:
         QVERIFY(!parseBootAnimDesc(QStringLiteral("garbage")).valid());
     }
 
+    void bootAnimDescTabSeparators() {
+        const auto d = parseBootAnimDesc(QStringLiteral(
+            "1080\t360\t60\r\n"
+            "c \t1\t 2 intro\r\n"
+            " \t\r\n"
+            "p\t0  15\t\tloop\n"
+            "c\t3 0\n"
+            "orphan\r\n"
+            "c\t2 \t5 ending-long\r\n"));
+        QVERIFY(d.valid());
+        QCOMPARE(d.width, 1080);
+        QCOMPARE(d.height, 360);
+        QCOMPARE(d.fps, 60.0);
+        QCOMPARE(d.parts.size(), 3);
+        QCOMPARE(d.parts[0].count, 1);
+        QCOMPARE(d.parts[0].pause, 2);
+        QCOMPARE(d.parts[0].dir, QStringLiteral("intro"));
+        QCOMPARE(d.parts[1].count, 0);
+        QCOMPARE(d.parts[1].pause, 15);
+        QCOMPARE(d.parts[1].dir, QStringLiteral("loop"));
+        QCOMPARE(d.parts[2].count, 2);
+        QCOMPARE(d.parts[2].pause, 5);
+        QCOMPARE(d.parts[2].dir, QStringLiteral("ending-long"));
+    }
+
     // The bug this pins: the A17 animation is "c 1 0 part0 / c 0 0 part1 / c 1 0 part2" and its
     // ENDING (part2) never played, because a count=0 part loops forever and nothing ever told
     // playback that boot had finished — so part1 was terminal in practice.
