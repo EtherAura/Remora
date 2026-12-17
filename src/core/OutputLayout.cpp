@@ -75,10 +75,10 @@ int scaleSteps(double scale) {
 
 double fitScale(QSize pixels, QSize minLogical) {
     if (pixels.isEmpty() || minLogical.isEmpty()) return std::numeric_limits<double>::infinity();
-    const double most = std::min(double(pixels.width()) / minLogical.width(),
-                                 double(pixels.height()) / minLogical.height());
-    // Down to a whole step: rounded up, the output would come out a pixel too small again.
-    return std::max(std::floor(most * 120.0) / 120.0, 0.5);
+    // Integer division rounds down to a whole step and preserves exact boundaries.
+    const qint64 widthSteps = (qint64(pixels.width()) * 120) / minLogical.width();
+    const qint64 heightSteps = (qint64(pixels.height()) * 120) / minLogical.height();
+    return std::max(std::min(widthSteps, heightSteps) / 120.0, 0.5);
 }
 
 QStringList repairArgs(const QList<OutputState> &before, const QList<OutputState> &now,
@@ -86,10 +86,15 @@ QStringList repairArgs(const QList<OutputState> &before, const QList<OutputState
     QStringList args;
     int right = 0, top = 0, lastPriority = 0;
     bool any = false;
+    bool anyWidth = false;
     for (const OutputState &b : before) {
         if (!b.enabled || b.replicationSource != 0) continue;
-        const int r = b.pos.x() + b.logicalSize().width();
-        right = any ? std::max(right, r) : r;
+        const int width = b.logicalSize().width();
+        if (width > 0) {
+            const int r = b.pos.x() + width;
+            right = anyWidth ? std::max(right, r) : r;
+            anyWidth = true;
+        }
         top = any ? std::min(top, b.pos.y()) : b.pos.y();
         lastPriority = std::max(lastPriority, b.priority);
         any = true;

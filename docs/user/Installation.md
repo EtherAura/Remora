@@ -163,7 +163,9 @@ window. FreeBSD builds without it can use the manual sign-in flow. See
 [CLI Reference](CLI-Reference.md) for `remora reddit-login --user <username> --cookie -`.
 
 For Linux, install the build dependencies for your distribution first: see
-[Requirements](Requirements.md#to-build-remora-itself). Then:
+[Requirements](Requirements.md#to-build-remora-itself). Qt WebEngine is required there by default;
+add `-DREMORA_WEBENGINE=OFF` to the first `cmake` line to build without it, with the manual Reddit
+sign-in. Then:
 
 ```sh
 git clone https://github.com/EtherAura/Remora.git

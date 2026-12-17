@@ -137,8 +137,36 @@ warnings were three `-Wunused-result` in `tests/test_engine.cpp`, Qt 6.12's `[[n
 
 `decoderDecodesH264AndHevcInSoftware` in `tests/test_mirrorproto.cpp` decodes one H.264 and one
 HEVC frame through the mirror's decoder in software and checks the pixels, so these runs, and
-every CI job's, decode with the FFmpeg they built against. The Windows package's FFmpeg, BtbN's
-build of the 9.0 branch, passed the same suites in a Windows 11 VM.
+every CI job's, decode with the FFmpeg they built against. The earlier Windows package with
+FFmpeg 9.0 passed the same suites in a Windows 11 VM.
+
+## Refreshing the Windows SDK
+
+`tools/windows-sdk.sh` pins the win64 LGPL shared build `n9.1-7-gb19b76de55`. Choose a
+[month-end build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) when replacing it.
+Upstream keeps the last build of each month for two years and only the last 14 daily builds.
+Compare the ZIP's SHA-256 with the same release's `checksums.sha256` and update the URL and digest
+together. A cached ZIP can still pass verification after the download disappears.
+
+From a clean checkout, use a fresh directory on a disk with room for the SDK and build.
+With the guest already built in `build-guest`, run the following in Bash.
+
+```bash
+(
+    set -eu
+    scratch=$(mktemp -d "$PWD/windows-check.XXXXXXXX")
+    export REMORA_WINDOWS_SDK="$scratch/sdk"
+    tools/windows-sdk.sh
+    cmake -B "$scratch/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-llvm-mingw.cmake"
+    cmake --build "$scratch/build"
+    tools/windows-stage.sh "$scratch/build" "$scratch/dist" build-guest
+    tools/windows-stage.sh --tests "$scratch/build" "$scratch/dist-tests"
+)
+```
+
+The cross-build checks the headers and import libraries. Staging checks the DLLs selected by
+the binaries. Run the staged tests and installer smoke test on Windows before promotion.
 
 ## Not verified
 

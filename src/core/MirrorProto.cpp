@@ -257,8 +257,10 @@ QList<quint16> mirrorForwardPorts(const QString &forwardList, const QString &ser
     // stale is the caller's question (the lock file answers it). Any other socket name is not a
     // mirror session's and is left alone.
     QList<quint16> out;
-    static const QRegularExpression rx(QStringLiteral(
-        "^(\\S+)\\s+tcp:(\\d+)\\s+localabstract:(remora_agent)\\s*$"));
+    static const QRegularExpression rx(
+        QStringLiteral("^(\\S+)\\s+tcp:(\\d+)\\s+localabstract:(")
+        + QRegularExpression::escape(QString::fromLatin1(kAgentSocketName))
+        + QStringLiteral(")\\s*$"));
     for (const QString &line : forwardList.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const auto m = rx.match(line.trimmed());
         if (!m.hasMatch() || m.captured(1) != serial) continue;
@@ -300,8 +302,14 @@ QString agentVersionRefusal(const AgentHello &hello) {
 }
 
 QByteArray agentSessionRequest(SessionKind kind, const QStringList &params) {
+    // The length is a u16: stop at the first whole line that would push the block past it, so the
+    // length always equals the block that follows and the agent never reads the tail as records.
     QByteArray opts;
-    for (const QString &p : params) opts.append(p.toUtf8()).append('\n');
+    for (const QString &p : params) {
+        const QByteArray line = p.toUtf8();
+        if (opts.size() + line.size() + 1 > 0xFFFF) break;
+        opts.append(line).append('\n');
+    }
     QByteArray b;
     putU8(b, quint8(ConnRole::Control));
     putU8(b, quint8(kind));

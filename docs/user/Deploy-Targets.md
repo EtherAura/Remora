@@ -14,9 +14,11 @@ where docker lives and in a few default paths.
 | `bare` | this machine | `ssh_host` is empty | `localhost:<host_adb_port>` |
 | `remote` | any docker host reachable over key-based ssh | `ssh_host=user@host` is set | `<host>:<host_adb_port>` |
 
-The target is inferred from `ssh_host`. An explicit `backend=bare` or `backend=remote` in the
-profile overrides the inference, and `--backend` on the command line overrides both. An unset or
-unrecognised value means `bare`.
+When the profile has no `backend` key, the target is inferred from `ssh_host`. A `backend=` line
+in the profile overrides the inference, and `--backend` on the command line overrides both. Only
+`remote`, spelled exactly so in lower case, means `remote`. Any other value, including an empty
+one or another capitalisation such as `Remote`, means `bare`, even when `ssh_host` is set.
+`backend=vm` is refused: see [Troubleshooting](Troubleshooting.md).
 
 Both targets can render on a real GPU: see [GPU Acceleration](GPU-Acceleration.md). NVIDIA
 through Venus, `host_encode` and `host_decode` are `bare` only, because their helpers run on the

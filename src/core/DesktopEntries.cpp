@@ -102,13 +102,15 @@ std::optional<DesktopEntry> parseDesktopEntry(const QString &id, const QString &
         return std::nullopt;
     const auto only = splitList(keys.value(QStringLiteral("OnlyShowIn")));
     const auto notIn = splitList(keys.value(QStringLiteral("NotShowIn")));
-    if (!only.isEmpty() &&
-        std::none_of(only.begin(), only.end(),
-                     [&](const QString &d) { return currentDesktops.contains(d); }))
-        return std::nullopt;
-    if (std::any_of(notIn.begin(), notIn.end(),
-                    [&](const QString &d) { return currentDesktops.contains(d); }))
-        return std::nullopt;
+    bool visible = only.isEmpty();
+    for (const QString &desktop : currentDesktops) {
+        if (only.contains(desktop)) {
+            visible = true;
+            break;
+        }
+        if (notIn.contains(desktop)) return std::nullopt;
+    }
+    if (!visible) return std::nullopt;
     if (keys.value(QStringLiteral("Exec")).isEmpty() &&
         !isTrue(keys.value(QStringLiteral("DBusActivatable"))))
         return std::nullopt;
@@ -147,8 +149,12 @@ QList<DesktopEntry> collectApps(const QList<QPair<QString, QString>> &files,
 QByteArray listAppsBlob(const QList<DesktopEntry> &apps) {
     QByteArray out;
     for (const DesktopEntry &e : apps) {
+        // Rewriting a line feed in the ID would change the launch target.
+        if (e.id.contains(QLatin1Char('\n'))) continue;
         // A name with a line break would split the record; the listing is line-oriented.
         QString name = e.name;
+        name.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
+        name.replace(QLatin1Char('\r'), QLatin1Char(' '));
         name.replace(QLatin1Char('\n'), QLatin1Char(' '));
         out += (QStringLiteral(" - ") + name + QStringLiteral("  ") + e.id + QLatin1Char('\n'))
                    .toUtf8();

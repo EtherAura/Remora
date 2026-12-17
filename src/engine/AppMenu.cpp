@@ -15,6 +15,7 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
 #include <algorithm>
 
@@ -75,26 +76,83 @@ void setArmPinned(RemoraConfig &cfg, const QString &pkg, bool pinned) {
     if (pinned) pins << pkg;
 }
 
+bool armAbiConfirmed(Spawner &sp, const RemoraConfig &cfg, Backend backend, const QString &pkg) {
+    static const QRegularExpression kPkg(QStringLiteral("\\A[A-Za-z0-9_.]+\\z"));
+    if (!kPkg.match(pkg).hasMatch()) return false;
+
+    // Read the ABI only from the requested entry in Packages, excluding the separate dump of
+    // hidden system packages. Preserve the value verbatim for the comparison on the host.
+    // Let the host deadline expire before dumpsys can finish with a partial timeout dump.
+    const QString script = QStringLiteral(R"sh(d=$(dumpsys -t 30 package %1 2>/dev/null) || exit $?
+section= entry=
+while IFS= read -r line; do
+    case "$line" in
+        'Packages:') section=packages; entry= ;;
+        '  Package [%1] ('*'):') entry=target ;;
+        '  Package ['*) entry= ;;
+        '    primaryCpuAbi='*)
+            if [ "$section/$entry" = packages/target ]; then
+                printf '%s\t%s\n' '%1' "${line#*=}" || exit $?
+            fi ;;
+        ''|' '*) ;;
+        *) section=; entry= ;;
+    esac
+done <<REMORA_DUMP
+$d
+REMORA_DUMP
+)sh").arg(pkg);
+    const ResolvedConfig rc = resolve(cfg, backend);
+    const QStringList argv =
+        backend == Backend::Bare
+            ? QStringList{"docker", "exec", rc.containerName, "sh", "-c", script}
+            : Spawner::sshArgv(rc.sshHost.value_or(QString()),
+                               QStringLiteral("docker exec %1 sh -c %2")
+                                   .arg(rc.containerName, shSingleQuote(script)));
+    const ProcResult r = sp.runTimed(argv, 15000);
+    return r.rc == 0 && r.out == pkg + QStringLiteral("\tarm64-v8a\n");
+}
+
 QStringList armPinsNeedingRepair(Spawner &sp, const RemoraConfig &cfg, Backend backend) {
     const QStringList &pins = cfg.integration.armApps;
     if (pins.isEmpty()) return {};
     const ResolvedConfig rc = resolve(cfg, backend);
-    // Ask the device in ONE exec: for each pin, print the package iff it is installed and its
-    // primaryCpuAbi is no longer arm64. A package that is not installed at all is NOT a repair
-    // candidate — reinstalling something the user removed would be worse than the crash.
-    QString script;
+    // Only the installed package entry can establish drift. Hidden system packages may also
+    // appear in the dump, with an ABI different from the installed update.
+    const QString probe = QStringLiteral(R"sh(probe() {
+    d=$(dumpsys package "$1" 2>/dev/null) || return 0
+    section= entry= abi= seen=
+    while IFS= read -r line; do
+        case "$line" in
+            'Packages:') section=packages; entry= ;;
+            "  Package [$1] ("*'):') entry=target ;;
+            '  Package ['*) entry= ;;
+            '    primaryCpuAbi='*)
+                if [ "$section/$entry" = packages/target ]; then
+                    if [ -n "$seen" ]; then return 0; fi
+                    seen=1
+                    abi=${line#*=}
+                fi ;;
+            ''|' '*) ;;
+            *) section=; entry= ;;
+        esac
+    done <<REMORA_DUMP
+$d
+REMORA_DUMP
+    case "$abi" in
+        x86_64|x86|armeabi-v7a|armeabi|riscv64) printf '%s\n' "$1" ;;
+    esac
+}
+)sh");
+    QString queries;
     for (const QString &pkg : pins) {
         // Pins come from package names the device itself reported; guard anyway, since a
         // hand-edited remorarc reaches this shell.
-        static const QRegularExpression kPkg(QStringLiteral("^[A-Za-z0-9_.]+$"));
+        static const QRegularExpression kPkg(QStringLiteral("\\A[A-Za-z0-9_.]+\\z"));
         if (!kPkg.match(pkg).hasMatch()) continue;
-        script += QStringLiteral("d=$(dumpsys package %1 2>/dev/null); "
-                                 "case \"$d\" in *primaryCpuAbi*) "
-                                 "echo \"$d\" | grep -q 'primaryCpuAbi=arm64-v8a' || echo %1;; "
-                                 "esac; ")
-                      .arg(pkg);
+        queries += QStringLiteral("probe '%1' || exit $?\n").arg(pkg);
     }
-    if (script.isEmpty()) return {};
+    if (queries.isEmpty()) return {};
+    const QString script = probe + queries;
     const QString c = rc.containerName;
     const ProcResult r =
         backend == Backend::Bare
@@ -145,14 +203,21 @@ static MenuManifest readManifest(const QString &slug) {
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
     MenuManifest m{o.value(QStringLiteral("profile")).toString(),
                    o.value(QStringLiteral("folder")).toString(), {}};
+    const QString suffix = QStringLiteral(".lnk");
     for (const QJsonValue &v : o.value(QStringLiteral("files")).toArray()) {
         const QJsonObject e = v.toObject();
         const MenuFile mf{e.value(QStringLiteral("file")).toString(),
                           e.value(QStringLiteral("pkg")).toString(),
                           e.value(QStringLiteral("name")).toString()};
-        // A file name is all a removal goes by, so one that is not a plain name in the folder
-        // (a hand-edited "..\\x") is not Remora's to delete.
-        if (!mf.file.isEmpty() && windowsFileName(mf.file) == mf.file) m.files << mf;
+        // Removal uses this filename directly. Apply the writer's rules to the stem,
+        // since the suffix is appended after the 100-unit limit.
+        if (!mf.file.endsWith(suffix)) continue;
+        const QString stem = mf.file.chopped(suffix.size());
+        // Truncation can expose a final dot. Reproduce that truncation for those stems.
+        const QString candidate = stem.endsWith(QLatin1Char('.'))
+                                      ? stem.leftJustified(100) + QLatin1Char('x')
+                                      : stem;
+        if (windowsFileName(candidate) == stem) m.files << mf;
     }
     return m;
 }
@@ -237,54 +302,65 @@ static QString windowsEntryProgram() {
 static int renderStartMenuIcons(Spawner &sp, const QString &target, const QStringList &pkgs,
                                 const QString &stateDir, LogSink &sink, const QString &step) {
     const QString dev = QStringLiteral("/data/local/tmp/remora-icons");
-    sp.run({QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("shell"),
-            QStringLiteral("mkdir -p %1; rm -f %1/*.png").arg(dev)},
-           {}, {});
+    const auto keepCachedIcons = [&] {
+        sink.line(step, QStringLiteral("stdout"),
+                  QStringLiteral("  (icon render produced nothing — keeping the icons already on "
+                                 "disk. Either the device is mid-boot, or its image predates "
+                                 "IconDump in the agent. Entries without one use Remora's.)"));
+        return 0;
+    };
+    const ProcResult stage = sp.run(
+        {QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("shell"),
+         QStringLiteral("mkdir -p %1 && rm -f %1/*.png").arg(dev)},
+        {}, {});
+    if (stage.rc != 0) return keepCachedIcons();
+
     const ProcResult r = sp.run(
         {QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("shell"),
          QStringLiteral("CLASSPATH=/system_ext/framework/remora-agent.jar app_process /system/bin "
                         "com.remora.agent.IconDump %1 %2")
              .arg(dev, pkgs.join(QLatin1Char(' ')))},
         {}, {});
-    int rendered = 0;
-    for (const QString &l : r.out.split(QLatin1Char('\n')))
-        if (l.startsWith(QStringLiteral("OK "))) ++rendered;
+    if (r.rc != 0) return keepCachedIcons();
+
+    QSet<QString> records;
+    for (const QString &line : r.out.split(QLatin1Char('\n')))
+        records.insert(line.trimmed());
+    QSet<QString> rendered;
+    for (const QString &pkg : pkgs)
+        if (records.contains(QStringLiteral("OK ") + pkg)) rendered.insert(pkg);
+    if (rendered.isEmpty()) return keepCachedIcons();
+
+    // A fresh destination isolates this pull from any files left by an earlier refresh.
+    const QTemporaryDir pullStage(stateDir + QStringLiteral("/pull-XXXXXX"));
+    if (!pullStage.isValid()) return keepCachedIcons();
+    const ProcResult pull = sp.run(
+        {QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("pull"), dev,
+         pullStage.path()},
+        {}, {});
+    if (pull.rc != 0) return keepCachedIcons();
+
     int converted = 0;
-    if (rendered > 0) {
-        // `adb pull <dir> <dest>` nests or not depending on whether dest exists, so the stage
-        // starts empty and the PNGs are found by search, whichever layout it was.
-        const QString pull = stateDir + QStringLiteral("/pull");
-        QDir(pull).removeRecursively();
-        sp.run({QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("pull"), dev,
-                pull},
-               {}, {});
-        QDirIterator it(pull, {QStringLiteral("*.png")}, QDir::Files,
-                        QDirIterator::Subdirectories);
-        while (it.hasNext()) {
-            const QFileInfo png(it.next());
-            QFile in(png.filePath());
-            if (!pkgs.contains(png.completeBaseName()) || !in.open(QIODevice::ReadOnly)) continue;
-            const QByteArray ico = icoFromPng(in.readAll());
-            if (ico.isEmpty()) continue;  // a failed render, not an icon
-            QSaveFile out(stateDir + QLatin1Char('/') + png.completeBaseName() +
-                          QStringLiteral(".ico"));
-            if (out.open(QIODevice::WriteOnly) && out.write(ico) == ico.size() && out.commit())
-                ++converted;
-        }
-        QDir(pull).removeRecursively();
+    QDirIterator it(pullStage.path(), {QStringLiteral("*.png")}, QDir::Files | QDir::NoSymLinks,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QFileInfo png(it.next());
+        QFile in(png.filePath());
+        if (!rendered.contains(png.completeBaseName()) || !in.open(QIODevice::ReadOnly)) continue;
+        const QByteArray ico = icoFromPng(in.readAll());
+        if (ico.isEmpty()) continue;  // a failed render, not an icon
+        QSaveFile out(stateDir + QLatin1Char('/') + png.completeBaseName() +
+                      QStringLiteral(".ico"));
+        if (out.open(QIODevice::WriteOnly) && out.write(ico) == ico.size() && out.commit())
+            ++converted;
     }
-    if (converted > 0) {
-        QDir icons(stateDir);
-        for (const QString &f : icons.entryList({QStringLiteral("*.ico")}, QDir::Files))
-            if (!pkgs.contains(QFileInfo(f).completeBaseName())) icons.remove(f);
-        sink.line(step, QStringLiteral("stdout"),
-                  QStringLiteral("  rendered %1 icon(s)").arg(converted));
-    } else {
-        sink.line(step, QStringLiteral("stdout"),
-                  QStringLiteral("  (icon render produced nothing — keeping the icons already on "
-                                 "disk. Either the device is mid-boot, or its image predates "
-                                 "IconDump in the agent. Entries without one use Remora's.)"));
-    }
+    if (converted == 0) return keepCachedIcons();
+
+    QDir icons(stateDir);
+    for (const QString &f : icons.entryList({QStringLiteral("*.ico")}, QDir::Files))
+        if (!pkgs.contains(QFileInfo(f).completeBaseName())) icons.remove(f);
+    sink.line(step, QStringLiteral("stdout"),
+              QStringLiteral("  rendered %1 icon(s)").arg(converted));
     return converted;
 }
 
@@ -313,14 +389,25 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     const RunContext ctx = makeContext(cfg, backend, std::nullopt, QString());
     const QString target = resolveAdbTarget(sp, ctx);
     QVector<ListedApp> apps;
+    QStringList pkgs;
     if (!target.isEmpty()) {
         sp.run({QStringLiteral("adb"), QStringLiteral("connect"), target}, {}, {});
         const auto enumerate = [&] {
-            apps = parseListApps(sp.run({QCoreApplication::applicationFilePath(),
-                                         QStringLiteral("mirror"), QStringLiteral("-s"), target,
-                                         QStringLiteral("--list-apps")},
-                                        {}, {})
-                                     .out);
+            apps.clear();
+            pkgs.clear();
+            const ProcResult list = sp.run({QCoreApplication::applicationFilePath(),
+                                            QStringLiteral("mirror"), QStringLiteral("-s"), target,
+                                            QStringLiteral("--list-apps")},
+                                           {}, {});
+            if (list.rc != 0) return;
+
+            // Only distinct packages safe for the device shell and file names count as apps.
+            static const QRegularExpression kPkg(QStringLiteral("^[A-Za-z0-9_.]+$"));
+            for (const ListedApp &app : parseListApps(list.out)) {
+                if (!kPkg.match(app.pkg).hasMatch() || pkgs.contains(app.pkg)) continue;
+                pkgs << app.pkg;
+                apps << app;
+            }
         };
         enumerate();
         // remora-app-menu.sh's guards, for the same reasons. A device that lists no apps at all
@@ -357,19 +444,10 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
         }
     }
 
-    // A package name reaches the device's shell and a file name, so only a plain one is used.
-    static const QRegularExpression kPkg(QStringLiteral("^[A-Za-z0-9_.]+$"));
-    QStringList pkgs;
-    QVector<ListedApp> usable;
-    for (const ListedApp &a : apps)
-        if (kPkg.match(a.pkg).hasMatch() && !pkgs.contains(a.pkg)) {
-            pkgs << a.pkg;
-            usable << a;
-        }
     if (!target.isEmpty()) {
         QDir().mkpath(stateDir);
         sink.line(step, QStringLiteral("stdout"),
-                  QStringLiteral("Found %1 apps. Rendering icons on device…").arg(usable.size()));
+                  QStringLiteral("Found %1 apps. Rendering icons on device…").arg(apps.size()));
         renderStartMenuIcons(sp, target, pkgs, stateDir, sink, step);
     }
 
@@ -379,11 +457,20 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     QVector<Shortcut> links;
     const auto add = [&](const QString &name, const QString &pkg, const QStringList &args,
                          const QString &description, const QString &icon, const QString &appId) {
-        QString file = windowsFileName(name);
-        if (taken.contains(file.toLower()) && !pkg.isEmpty())
-            file = windowsFileName(QStringLiteral("%1 (%2)").arg(name, pkg));
-        if (taken.contains(file.toLower())) return;
-        taken.insert(file.toLower());
+        const QString stem = windowsFileName(name);
+        constexpr qsizetype kStemLimit = 100;
+        QString file = stem;
+        for (qsizetype attempt = 1; taken.contains(file.toCaseFolded()); ++attempt) {
+            if (pkg.isEmpty()) return;
+            QString suffix = attempt == 1 ? QStringLiteral(" (%1)").arg(pkg)
+                                          : QStringLiteral(" (%1 %2)").arg(pkg).arg(attempt);
+            // Keep the suffix intact even when the package alone fills the filename budget.
+            if (suffix.size() >= kStemLimit) suffix = QStringLiteral(" (%1)").arg(attempt);
+            QString prefix = stem.left(kStemLimit - suffix.size());
+            if (prefix.back().isHighSurrogate()) prefix.chop(1);
+            file = windowsFileName(prefix + suffix);
+        }
+        taken.insert(file.toCaseFolded());
         file += QStringLiteral(".lnk");
         links << Shortcut{next.folder + QLatin1Char('/') + file, program, windowsArgs(args),
                           workDir, icon, description, appId};
@@ -396,7 +483,7 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
         {});
     add(QStringLiteral("Android (PIP)"), {}, {QStringLiteral("pip"), instance},
         QStringLiteral("%1 — toggle a small always-on-top second mirror").arg(instance), {}, {});
-    for (const ListedApp &a : usable) {
+    for (const ListedApp &a : apps) {
         const QString ico = stateDir + QLatin1Char('/') + a.pkg + QStringLiteral(".ico");
         add(a.name, a.pkg,
             {QStringLiteral("app"), instance, a.pkg, QStringLiteral("--title"), a.name},
@@ -410,8 +497,8 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     if (target.isEmpty())
         for (const MenuFile &f : old.files)
             if (!f.pkg.isEmpty() && old.folder == next.folder && !taken.contains(
-                    QFileInfo(f.file).completeBaseName().toLower())) {
-                taken.insert(QFileInfo(f.file).completeBaseName().toLower());
+                    QFileInfo(f.file).completeBaseName().toCaseFolded())) {
+                taken.insert(QFileInfo(f.file).completeBaseName().toCaseFolded());
                 next.files << f;
             }
 
@@ -420,11 +507,19 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     for (const Shortcut &l : links)
         if (const QString e = sp.writeShortcut(l); !e.isEmpty() && error.isEmpty()) error = e;
     // Remora's files from the last refresh that this one did not write again: uninstalled apps.
+    const auto pathKey = [](const QString &path) {
+#ifdef Q_OS_WIN
+        return path.toCaseFolded();
+#else
+        return path;
+#endif
+    };
     QSet<QString> kept;
-    for (const MenuFile &f : next.files) kept.insert(next.folder + QLatin1Char('/') + f.file);
+    for (const MenuFile &f : next.files)
+        kept.insert(pathKey(next.folder + QLatin1Char('/') + f.file));
     for (const MenuFile &f : old.files) {
         const QString path = old.folder + QLatin1Char('/') + f.file;
-        if (!old.folder.isEmpty() && !kept.contains(path)) QFile::remove(path);
+        if (!old.folder.isEmpty() && !kept.contains(pathKey(path))) QFile::remove(path);
     }
     if (!old.folder.isEmpty() && old.folder != next.folder) QDir().rmdir(old.folder);
     if (!writeManifest(slug, next) && error.isEmpty())
@@ -441,7 +536,7 @@ static bool startMenuSync(Spawner &sp, const RemoraConfig &cfg, Backend backend,
                          .arg(instance)
                    : QStringLiteral("Start-menu folder '%1' refreshed (%2 apps)")
                          .arg(instance)
-                         .arg(usable.size()));
+                         .arg(apps.size()));
     return true;
 }
 

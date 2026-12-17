@@ -17,7 +17,7 @@
 #                   (Ubuntu 24.04 ships 6.4). Always this one, so every machine builds alike.
 #   llvm-mingw/     the Linux-hosted llvm-mingw release Qt 6.11.3 itself was built with, so the
 #                   program and Qt share one libc++.
-#   ffmpeg/         BtbN's LGPL shared build of FFmpeg's 9.0 branch, which carries the fixes for
+#   ffmpeg/         The LGPL shared build of FFmpeg 9.1 for win64, which carries the fixes for
 #                   the D3D11VA HEVC overflow, the NVDEC use-after-free and the VA-API leak that
 #                   8.1 has none of (CVE-2026-125239/125265/125252, bd remora-z8xp),
 #                   plus nv-codec-headers for the CUDA interop's dynamic loader.
@@ -41,10 +41,34 @@
 #                   otherwise fails 0xE0000242), and Nefarius' nefconc (MIT), which creates the
 #                   root-enumerated device the driver binds to. Their licences travel with them.
 #
-# Every archive is checked against a SHA-256 recorded here before anything is unpacked. BtbN
-# prunes old autobuilds, so its URL will eventually 404: pick a current n9.0 build from
-# github.com/BtbN/FFmpeg-Builds/releases and update the URL and its checksum together.
+# Check each archive against its pinned SHA-256 before unpacking. For FFmpeg, choose a
+# month-end win64 LGPL shared build from github.com/FFmpeg-Builds/FFmpeg-Builds/releases.
+# Daily builds expire quickly. Update the URL and checksum together and test with an empty
+# REMORA_WINDOWS_SDK as described in docs/FFMPEG8_COMPATIBILITY.md.
 set -euo pipefail
+
+OPENSSL_ARCHIVE="openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+openssl_receipt() (
+    CDPATH='' cd -- "$1" || exit 1
+    local dll hashes pattern dlls=(libssl-3-x64.dll libcrypto-3-x64.dll)
+    for dll in "${dlls[@]}"; do
+        if [[ ! -f "$dll" || ! -s "$dll" || ! -r "$dll" || -L "$dll" ]]; then
+            echo "windows-sdk: missing, empty or unreadable OpenSSL DLL: $dll" >&2
+            exit 1
+        fi
+    done
+    hashes=$(sha256sum "${dlls[@]}") || exit 1
+    pattern='^[0-9a-f]{64}  libssl-3-x64\.dll'$'\n''[0-9a-f]{64}  libcrypto-3-x64\.dll$'
+    if [[ ! "$hashes" =~ $pattern ]]; then
+        echo "windows-sdk: incomplete OpenSSL DLL checksums" >&2
+        exit 1
+    fi
+    printf '%s\n%s\n' "$OPENSSL_ARCHIVE" "$hashes"
+)
+if [[ "${1:-}" == --openssl-receipt ]]; then
+    openssl_receipt "${2:?missing DLL directory}"
+    exit
+fi
 
 SDK="${REMORA_WINDOWS_SDK:-$HOME/.cache/remora-windows-sdk}"
 DL="$SDK/dl"
@@ -62,11 +86,11 @@ ARCHIVES=(
     "host-icu.7z https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/${QT_VER}icu-linux-Rhel8.6-x86_64.7z 16f1e8f409bd9f0b248e36d10deab498d0c1b33d25e0a515a076b1f6b5a1ab28"
     "opengl32sw.7z $QT_REPO/qt.qt6.6113.win64_llvm_mingw/${QT_VER}opengl32sw-64-mesa_11_2_2-signed_sha256.7z dc4bbd49a23aab35df9aa2e706e6cc97fbb6b4e018db66bd72e6f5400c5297c8"
     "llvm-mingw.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20231128/llvm-mingw-20231128-ucrt-ubuntu-20.04-x86_64.tar.xz 0f21ff3be90311092fe32e0e30878ef3ae9d9437b8d9ac25ef279e0d84e9bb8e"
-    "ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-24-12-41/ffmpeg-n9.0.2-963-g4d831360c9-win64-lgpl-shared-9.0.zip 471961ba38074215ffb4e94e3d90ead94886d59e67b24b7bf057d6b80adf9fe0"
+    "ffmpeg.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip 6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7"
     "nv-codec-headers.tar.gz https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.0/nv-codec-headers-13.0.19.0.tar.gz 13da39edb3a40ed9713ae390ca89faa2f1202c9dda869ef306a8d4383e242bee"
     "qemu-setup.exe https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe f98a8aeb5f7faea9765b6dee28316c266cd179d80354a2fed8e50176f9a2e59f"
     "platform-tools.zip https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip 45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99"
-    "openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    "$OPENSSL_ARCHIVE"
     "vdd.zip https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
     "vdd-LICENSE https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/26.12.3/LICENSE c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
     "nefcon.zip https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip 28292f4b1417484db6ad23c47ffc18ea99d3de3bdb3bbbe60c8ed11703a3780a"
@@ -79,7 +103,10 @@ done
 
 # The pins, hashed: a stamp that matches means this exact SDK is already unpacked.
 STAMP=$(printf '%s\n' "${ARCHIVES[@]}" | sha256sum | cut -c1-16)
-if [[ -f "$SDK/.stamp" && "$(cat "$SDK/.stamp")" == "$STAMP" ]]; then
+if [[ -f "$SDK/.stamp" && "$(cat "$SDK/.stamp")" == "$STAMP" &&
+      -f "$SDK/openssl/dll-receipt" && -r "$SDK/openssl/dll-receipt" &&
+      ! -L "$SDK/openssl/dll-receipt" ]] &&
+   openssl_receipt "$SDK/openssl/bin" | cmp -s -- - "$SDK/openssl/dll-receipt"; then
     echo "windows-sdk: up to date at $SDK"
     exit 0
 fi
@@ -161,6 +188,10 @@ cp "$NEW/openssl-src"/{libcrypto-3-x64.dll,libssl-3-x64.dll} "$NEW/openssl/bin/"
 cp "$NEW/openssl-src"/{libcrypto.dll.a,libssl.dll.a} "$NEW/openssl/lib/"
 cp -r "$NEW/openssl-src/include/openssl" "$NEW/openssl/include/"
 cp "$NEW/openssl-src/LICENSE.txt" "$NEW/openssl/"
+(
+    set -o noclobber
+    openssl_receipt "$NEW/openssl/bin" > "$NEW/openssl/dll-receipt"
+)
 rm -rf "$NEW/openssl-src"
 
 # The Virtual Display Driver: its INF, catalog and DLL, the catalog's signing certificate, and

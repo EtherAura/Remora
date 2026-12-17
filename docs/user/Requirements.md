@@ -103,7 +103,7 @@ built.
 |---|---|
 | A C++20 compiler | |
 | CMake 3.20 or newer | |
-| Qt 6 | the `Core`, `Widgets`, `Test`, `Network`, `Sql` (with its SQLite driver), `DBus`, `OpenGLWidgets`, `Multimedia` and `WebEngineWidgets` modules |
+| Qt 6 | the `Core`, `Widgets`, `Test`, `Network`, `Sql` (with its SQLite driver), `DBus`, `OpenGLWidgets`, `Multimedia` and `WebEngineWidgets` modules. `WebEngineWidgets` (Qt WebEngine) is only for the embedded Reddit sign-in window: see below to build without it |
 | FFmpeg development libraries | `libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample` |
 | FFmpeg's NVIDIA codec headers (`ffnvcodec`) | headers only. The mirror loads the driver at runtime, so you do not need an NVIDIA GPU to build |
 | OpenSSL 3 development files (`libcrypto`) | the phone link makes its key and certificate with it |
@@ -118,6 +118,13 @@ built.
 | host frame encoder (`host_encode`) | FFmpeg 7 or newer (`libavfilter`) and the Vulkan headers | the mirror encodes inside Android instead of on the host GPU |
 | host frame decoder (`host_decode`) | `libva` | in-Android video is not decoded on the host |
 
+Qt WebEngine is large, and Remora uses it only for the window that signs you in to Reddit. To build
+without it, configure with `-DREMORA_WEBENGINE=OFF`: CMake then does not look for
+`WebEngineWidgets` and says so (`Qt6WebEngineWidgets: not used`). The Reddit login then uses the
+manual sign-in, `remora reddit-login --user <username> --cookie -` (see
+[CLI Reference](CLI-Reference.md)). Leave `qt6-webengine` (or `dev-qt/qtwebengine`) out of the
+install lines below in that case.
+
 ### Gentoo
 
 ```sh
@@ -125,6 +132,9 @@ sudo emerge -av "dev-qt/qtbase:6[sqlite]" dev-qt/qtmultimedia:6 dev-qt/qtwebengi
     dev-build/cmake media-video/ffmpeg media-libs/nv-codec-headers dev-libs/openssl \
     dev-util/android-tools
 ```
+
+The Gentoo package has a `webengine` USE flag, on by default. With `USE=-webengine` it neither
+depends on nor builds with Qt WebEngine, and signs in to Reddit manually.
 
 ### Arch
 

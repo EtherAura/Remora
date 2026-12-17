@@ -2,6 +2,8 @@
 
 #include <QStringList>
 
+#include <algorithm>
+
 namespace remora::mirror {
 
 std::optional<qint32> androidKeycode(int qtKey) {
@@ -202,10 +204,8 @@ qint32 slotButton(int slot) {
 QPoint mapToVideo(QPoint widgetPos, QSize widgetSize, QSize videoSize) {
     if (widgetSize.isEmpty() || videoSize.isEmpty()) return {0, 0};
     const auto scale = [](int v, int from, int to) {
-        int r = int(qint64(v) * to / from);
-        if (r < 0) r = 0;
-        if (r >= to) r = to - 1;
-        return r;
+        const qint64 scaled = qint64(v) * to / from;
+        return int(std::clamp<qint64>(scaled, 0, qint64(to) - 1));
     };
     return {scale(widgetPos.x(), widgetSize.width(), videoSize.width()),
             scale(widgetPos.y(), widgetSize.height(), videoSize.height())};

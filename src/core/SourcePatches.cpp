@@ -1579,7 +1579,8 @@ QString buildPatchStateEpilogue(const QString &tree, const QString &repoFp) {
                           "for e in $RP_E $RP_C; do s=${e%%|*}; r=${e#*|}; p=${r%%|*}; "
                           "h=$(git -C %7/\"$p\" rev-parse HEAD 2>/dev/null) || h=no-git; "
                           "printf '%s' \"$h\" > %3/h-\"$s\" || exit 1; done; "
-                          "rm -f %4 %5; rm -f %6/*; echo 'patch state recorded'; }")
+                          "rm -f %4 %5 || exit 1; rm -f %6/* || exit 1; "
+                          "echo 'patch state recorded'; }")
         .arg(repoFp, f.repoState, f.stateDir, f.skipMark, f.syncList, f.markDir, tree);
 }
 

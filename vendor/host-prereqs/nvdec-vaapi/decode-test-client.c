@@ -120,13 +120,27 @@ read_reply_magic(int sock, uint32_t *magic, int *fds, unsigned *n_fds)
           read_exact(sock, p + n, sizeof(*magic) - (size_t)n);
 }
 
+/* Open an input with only the demuxers this client needs: raw h264/hevc and
+ * mov (which covers mp4). Whatever the path holds, FFmpeg's network and
+ * manifest demuxers (dash, hls, ...) stay out of reach. */
+static int
+open_input(AVFormatContext **fc, const char *path)
+{
+   AVDictionary *opts = NULL;
+   int err = av_dict_set(&opts, "format_whitelist", "h264,hevc,mov", 0);
+   if (err >= 0)
+      err = avformat_open_input(fc, path, NULL, &opts);
+   av_dict_free(&opts);
+   return err;
+}
+
 /* Software-decode the same file and hash every frame's tightly-packed Y
  * plane, so LINEAR mode is judged on pixels, not plumbing. */
 static int
 reference_hashes(const char *path, uint64_t **out, unsigned *count)
 {
    AVFormatContext *fc = NULL;
-   int err = avformat_open_input(&fc, path, NULL, NULL);
+   int err = open_input(&fc, path);
    if (err < 0) return err;
    if ((err = avformat_find_stream_info(fc, NULL)) < 0) return err;
    const int vi = av_find_best_stream(fc, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -205,7 +219,7 @@ main(int argc, char **argv)
    /* Demux to access units. h264/hevc in mp4 need the annexb filter so the
     * AUs look like what a real bitstream carries. */
    AVFormatContext *fc = NULL;
-   if (avformat_open_input(&fc, input, NULL, NULL) < 0 ||
+   if (open_input(&fc, input) < 0 ||
        avformat_find_stream_info(fc, NULL) < 0) {
       fprintf(stderr, "cannot open %s\n", input);
       return 1;

@@ -4,8 +4,6 @@
 #include <QRegularExpression>
 #include <QStringList>
 
-#include <limits>
-
 namespace remora {
 
 static const QRegularExpression kGles(QStringLiteral("GLES: [^,]+, [^,]+"));
@@ -544,26 +542,37 @@ QString ipv4Offset(const QString &ipOrCidr, int delta) {
 }
 
 std::optional<LanInterface> parseHostLan(const QString &routeOut, const QString &addrOut) {
-    // Pick the default route with the lowest metric. A missing metric reads as 0 (the kernel's
+    // Pick the default route with the lowest metric. An omitted metric reads as 0 (the kernel's
     // own default), which correctly beats an explicit one.
+    static const QRegularExpression kMetric(QStringLiteral("\\A[0-9]+\\z"));
     QString nic, gateway;
-    int bestMetric = std::numeric_limits<int>::max();
+    quint32 bestMetric = 0;
     for (const QString &raw : routeOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const QStringList f = raw.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
         if (f.isEmpty() || f.at(0) != QLatin1String("default")) continue;
         QString via, dev;
-        int metric = 0;
-        for (int i = 1; i + 1 < f.size(); ++i) {
-            if (f.at(i) == QLatin1String("via")) via = f.at(i + 1);
-            else if (f.at(i) == QLatin1String("dev")) dev = f.at(i + 1);
-            else if (f.at(i) == QLatin1String("metric")) metric = f.at(i + 1).toInt();
+        quint32 metric = 0;
+        bool metricOk = true;
+        for (int i = 1; i < f.size(); ++i) {
+            if (f.at(i) == QLatin1String("metric")) {
+                if (++i == f.size() || !kMetric.match(f.at(i)).hasMatch()) {
+                    metricOk = false;
+                    break;
+                }
+                metric = f.at(i).toUInt(&metricOk);
+                if (!metricOk) break;
+            } else if (i + 1 < f.size()) {
+                if (f.at(i) == QLatin1String("via")) via = f.at(++i);
+                else if (f.at(i) == QLatin1String("dev")) dev = f.at(++i);
+            }
         }
+        if (!metricOk) continue;
         // docker's own bridges carry no default route in practice, but a compose stack with
         // gateway containers can put one there — never parent a macvlan on a docker bridge.
         if (dev.isEmpty() || !parseIpv4(via) || dev.startsWith(QLatin1String("docker")) ||
             dev.startsWith(QLatin1String("br-")))
             continue;
-        if (metric < bestMetric) {
+        if (nic.isEmpty() || metric < bestMetric) {
             bestMetric = metric;
             nic = dev;
             gateway = via;
@@ -571,14 +580,15 @@ std::optional<LanInterface> parseHostLan(const QString &routeOut, const QString 
     }
     if (nic.isEmpty()) return std::nullopt;
 
-    // `ip -o -4 addr show`: "3: UMN    inet 192.168.0.12/24 brd … scope global …". Take the first
+    // `ip -o -4 addr show`: "3: eth0@if7    inet 192.168.0.12/24 brd … scope global …". Take the first
     // global-scope address on the chosen NIC — a secondary alias must not displace the primary.
     for (const QString &raw : addrOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const QStringList f = raw.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        const int dev = f.indexOf(nic);
+        // The interface column can include a peer or parent suffix. Later tokens can be labels.
+        if (f.size() < 2 || f.at(1).section(QLatin1Char('@'), 0, 0) != nic) continue;
         const int inet = f.indexOf(QLatin1String("inet"));
         const int scope = f.indexOf(QLatin1String("scope"));
-        if (dev < 0 || inet < 0 || inet + 1 >= f.size()) continue;
+        if (inet < 0 || inet + 1 >= f.size()) continue;
         if (scope < 0 || scope + 1 >= f.size() || f.at(scope + 1) != QLatin1String("global"))
             continue;
         const QString subnet = ipv4NetworkCidr(f.at(inet + 1));
@@ -605,9 +615,9 @@ QStringList parsePmPackages(const QString &out) {
 }
 
 QHash<QString, QString> parseArmAppOwners(const QString &out) {
-    // "pkg=owner" per line, both sides package-name-shaped, the owner optionally absent. Package
-    // names cannot contain '=', so the FIRST '=' splits unambiguously.
-    static const QRegularExpression kLine(QStringLiteral("^([A-Za-z0-9_.]+)=([A-Za-z0-9_.]*)$"));
+    // The first '=' separates the Android package name from the optionally empty owner.
+    static const QRegularExpression kLine(QStringLiteral(
+        "^([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+)=([A-Za-z0-9_.]*)$"));
     QHash<QString, QString> owners;
     for (const QString &raw : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const auto m = kLine.match(raw.trimmed());
@@ -616,6 +626,13 @@ QHash<QString, QString> parseArmAppOwners(const QString &out) {
         owners.insert(m.captured(1), owner == QLatin1String("null") ? QString() : owner);
     }
     return owners;
+}
+
+ArmUpdateOwnerKind classifyArmUpdateOwner(const QString &owner) {
+    if (armUpdateOwnerProtects(owner)) return ArmUpdateOwnerKind::Protected;
+    if (owner == QLatin1String("com.android.vending")) return ArmUpdateOwnerKind::Play;
+    if (owner.isEmpty() || owner == QLatin1String("null")) return ArmUpdateOwnerKind::Unclaimed;
+    return ArmUpdateOwnerKind::Other;
 }
 
 bool armUpdateOwnerProtects(const QString &owner) {
@@ -630,7 +647,7 @@ QStringList parsePmPaths(const QString &out) {
         const QString p = line.mid(8).trimmed();
         // Only real APK paths: pm also emits diagnostic lines on some builds, and a non-.apk entry
         // handed to install-multiple fails the whole transaction rather than being ignored.
-        if (p.endsWith(QLatin1String(".apk"))) paths << p;
+        if (p.startsWith(QLatin1Char('/')) && p.endsWith(QLatin1String(".apk"))) paths << p;
     }
     paths.removeDuplicates();
     return paths;

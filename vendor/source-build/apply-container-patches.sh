@@ -32,7 +32,8 @@ if [ -n "$ONLY" ]; then echo "=== container-compat: restricted to $ONLY ==="; fi
 # either fail correct builds or need a fudge factor. Hashing the input is exact and cannot drift.
 STATE="$TREE/.remora-patch-state.d"
 mkdir -p "$STATE" 2>/dev/null || true
-# Key by path-with-underscores; only this script reads these, so it need not match the C++ slug.
+# The patch-state prologue recognizes these names during its sweep. Keep this
+# expression in sync with buildPatchStatePrologue and tests/test_builders.cpp.
 stamp_file() { echo "$STATE/cp-$(echo "$1" | tr '/' '_')"; }
 # Relative names, so the stamp is stable if the patchset is mounted at a different path.
 stamp_now() { ( cd "$PD/$1" && sha256sum *.patch ); }
