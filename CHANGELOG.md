@@ -14,9 +14,63 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   prints its path. It holds Remora's version, the system's name and build, the result of each
   check a guest start makes, and the end of QEMU's output and of the Linux console. It never
   starts or stops the guest ([Windows](docs/user/Windows.md#the-guest)).
+- `remora guest status` now shows why the last guest start failed: for a stopped guest, the step
+  that failed, its reason and where the logs are. A running guest shows no old failure.
+- Linux builds and the Gentoo package can now leave out Qt WebEngine, which only the embedded
+  Reddit sign-in window uses: configure with `-DREMORA_WEBENGINE=OFF`, or build the Gentoo package
+  with `USE=-webengine` (the flag is on by default). Such a build signs in to Reddit manually
+  (`remora reddit-login --user <username> --cookie -`). The default build is unchanged
+  ([Requirements](docs/user/Requirements.md#to-build-remora-itself)).
 
 ### Fixed
 
+- Apps whose names collide after shortening or case-insensitive comparison keep separate Windows
+  Start-menu shortcuts, even when a fallback name is already in use.
+- Windows installer builds reject missing or mismatched OpenSSL DLLs before packaging.
+- App names containing an escaped carriage return no longer break the desktop app listing.
+- Shortening long app or instance names for the Windows Start Menu now keeps characters intact
+  and removes trailing dots and spaces.
+- The host app list now uses the first matching desktop in sessions that advertise multiple desktops.
+- Windows Start-menu shortcuts keep their cached icons when device rendering or copying fails,
+  including when a copied PNG is truncated.
+- A mirror pointer far outside the window now lands on the correct edge of the device screen.
+- Windows Start-menu shortcuts are kept when the app list fails or contains too few distinct valid apps.
+- On Windows, apps with long names now stay visible in the Apps list, and removing the app menu also removes their shortcuts.
+- Apps whose desktop filenames contain a line break are omitted from the phone's app list to keep it intact.
+- Remora now parks virtual displays beside the monitors with a known mode width, even when
+  another enabled monitor has no usable mode width.
+- Virtual displays now use the correct scale when the window fits exactly at a scale step.
+- Long names sent through Link are shortened at a complete character, avoiding garbled endings.
+- Boot animation parts with invalid repeat or pause counts are skipped, so a damaged descriptor
+  no longer causes an unintended loop.
+- Boot animation archives are rejected when their declared directory size cuts an entry short.
+- Saving unrelated profile settings now preserves an unrecognised GPU mode so preflight can still report it.
+- Blank or mistyped true/false settings in a profile now inherit the value from `[Defaults]` when available.
+- Blank or malformed integer settings in a profile now use the inherited value instead of zero.
+- Remora now pins an app to its ARM build only after the device confirms it runs as arm64.
+- Remora only queues a pinned ARM app for reinstall when a successful package check confirms
+  it is running a different known ABI.
+- The Apps page now shows when another app store owns an arm64 app's updates and names the
+  recorded owner in the tooltip.
+- The Apps page ignores malformed ARM probe entries and diagnostics, so it no longer lists or
+  offers to pin them as ARM apps.
+- When you choose a build host, the overlay build folder and exported images now default to that
+  host's home directory. Paths you set in the profile still take precedence.
+- App export and transfer ignore relative APK paths, so malformed entries no longer inflate the
+  transfer preview count or cause APK pulls to fail.
+- Leaving `macvlan_ip` blank now lets Docker assign the container an address automatically.
+- Host LAN detection now finds addresses for interfaces shown with an `@` suffix and ignores
+  address labels on other interfaces.
+- Host LAN detection now picks the correct default route when routes have very large or malformed metrics.
+- `remora check` on Windows and FreeBSD with `backend=bare` now shows only the ADB check and
+  the message that this backend requires Linux.
+- `remora doctor` now reports unsupported GPU settings such as `host_encode=true` in remote
+  profiles, with the same refusal message as `remora check` and deployment preflight.
+- Source builds now fail if they cannot clean up temporary patch markers in a reused tree.
+- Remote readiness checks no longer report SSH or Docker as working when the probe command fails,
+  even if it printed `ok`.
+- A very long set of mirror server parameters no longer breaks the mirror's connection to the
+  agent: parameters past the 64 KiB the session request can carry are left out whole.
 - Custom source refs such as `android17preview` no longer appear as Android version matches or
   get replaced when you change the Android version.
 - Remora no longer uses an unidentified display mode's size when KScreen omits the current mode ID.
@@ -25,6 +79,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - Boot animations whose `desc.txt` uses tabs now play, including their ending.
 - Skipping a source patch series for an Android version now prevents partial application when
   stale patch files are installed.
+- Source builds now rebuild the builder image if Docker cannot verify its expected version label.
+- `remora build --source` now stops and reports remote staging errors before it can build
+  with stale scripts or patches.
 - Source patch selection and checks now honor a `SKIP` file only at the root of the selected
   patch series, so a nested marker no longer hides an applicable patch or its missing-file diagnostic.
 - Windows Start menu shortcuts now work for app names such as `COM¹` and `LPT³.txt`.
@@ -55,6 +112,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   as written.
 - A remote `ssh_host` written with spaces around it, such as `ssh_host=" me@nas "`, now reaches
   `me@nas`: ssh, docker and adb (`nas:5555`) all get the trimmed name instead of a broken one.
+- A `backend=` value with spaces around it, such as `backend=" remote "` in remorarc, now deploys
+  to the remote host. It used to be taken as unrecognised and deployed to local docker instead.
+- A blank `macvlan_ip=` in a profile is now treated as unset, so docker assigns the container's
+  LAN address instead of the container getting `--ip ""` and an adb target of `:5556`. Spaces
+  around a set `macvlan_ip` are trimmed.
 
 ## [2026.12.5] - 2026-12-10
 

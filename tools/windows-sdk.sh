@@ -46,6 +46,29 @@
 # github.com/BtbN/FFmpeg-Builds/releases and update the URL and its checksum together.
 set -euo pipefail
 
+OPENSSL_ARCHIVE="openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+openssl_receipt() (
+    CDPATH='' cd -- "$1" || exit 1
+    local dll hashes pattern dlls=(libssl-3-x64.dll libcrypto-3-x64.dll)
+    for dll in "${dlls[@]}"; do
+        if [[ ! -f "$dll" || ! -s "$dll" || ! -r "$dll" || -L "$dll" ]]; then
+            echo "windows-sdk: missing, empty or unreadable OpenSSL DLL: $dll" >&2
+            exit 1
+        fi
+    done
+    hashes=$(sha256sum "${dlls[@]}") || exit 1
+    pattern='^[0-9a-f]{64}  libssl-3-x64\.dll'$'\n''[0-9a-f]{64}  libcrypto-3-x64\.dll$'
+    if [[ ! "$hashes" =~ $pattern ]]; then
+        echo "windows-sdk: incomplete OpenSSL DLL checksums" >&2
+        exit 1
+    fi
+    printf '%s\n%s\n' "$OPENSSL_ARCHIVE" "$hashes"
+)
+if [[ "${1:-}" == --openssl-receipt ]]; then
+    openssl_receipt "${2:?missing DLL directory}"
+    exit
+fi
+
 SDK="${REMORA_WINDOWS_SDK:-$HOME/.cache/remora-windows-sdk}"
 DL="$SDK/dl"
 
@@ -66,7 +89,7 @@ ARCHIVES=(
     "nv-codec-headers.tar.gz https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.0/nv-codec-headers-13.0.19.0.tar.gz 13da39edb3a40ed9713ae390ca89faa2f1202c9dda869ef306a8d4383e242bee"
     "qemu-setup.exe https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe f98a8aeb5f7faea9765b6dee28316c266cd179d80354a2fed8e50176f9a2e59f"
     "platform-tools.zip https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip 45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99"
-    "openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    "$OPENSSL_ARCHIVE"
     "vdd.zip https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
     "vdd-LICENSE https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/26.12.3/LICENSE c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
     "nefcon.zip https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip 28292f4b1417484db6ad23c47ffc18ea99d3de3bdb3bbbe60c8ed11703a3780a"
@@ -79,7 +102,10 @@ done
 
 # The pins, hashed: a stamp that matches means this exact SDK is already unpacked.
 STAMP=$(printf '%s\n' "${ARCHIVES[@]}" | sha256sum | cut -c1-16)
-if [[ -f "$SDK/.stamp" && "$(cat "$SDK/.stamp")" == "$STAMP" ]]; then
+if [[ -f "$SDK/.stamp" && "$(cat "$SDK/.stamp")" == "$STAMP" &&
+      -f "$SDK/openssl/dll-receipt" && -r "$SDK/openssl/dll-receipt" &&
+      ! -L "$SDK/openssl/dll-receipt" ]] &&
+   openssl_receipt "$SDK/openssl/bin" | cmp -s -- - "$SDK/openssl/dll-receipt"; then
     echo "windows-sdk: up to date at $SDK"
     exit 0
 fi
@@ -161,6 +187,10 @@ cp "$NEW/openssl-src"/{libcrypto-3-x64.dll,libssl-3-x64.dll} "$NEW/openssl/bin/"
 cp "$NEW/openssl-src"/{libcrypto.dll.a,libssl.dll.a} "$NEW/openssl/lib/"
 cp -r "$NEW/openssl-src/include/openssl" "$NEW/openssl/include/"
 cp "$NEW/openssl-src/LICENSE.txt" "$NEW/openssl/"
+(
+    set -o noclobber
+    openssl_receipt "$NEW/openssl/bin" > "$NEW/openssl/dll-receipt"
+)
 rm -rf "$NEW/openssl-src"
 
 # The Virtual Display Driver: its INF, catalog and DLL, the catalog's signing certificate, and

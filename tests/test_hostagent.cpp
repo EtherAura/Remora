@@ -1040,6 +1040,40 @@ private slots:
         QCOMPARE(sessionaudio::streamProcess(input, {}), expected);
     }
 
+    // pactl writes ids as numbers or strings, either side: a sink input's client as a number, a
+    // client's index as a string, and a server pid of "0" or junk that leaves the client's own word.
+    void sessionStreamsReadIdsAsNumbersOrStrings() {
+        const QByteArray clients = R"([
+            {"index": 176529, "properties": {"pipewire.sec.pid": "369298"}},
+            {"index": "77", "properties": {"pipewire.sec.pid": "7700"}},
+            {"index": 501, "properties": {"pipewire.sec.pid": "0", "application.process.id": "500"}},
+            {"index": "502", "properties": {"pipewire.sec.pid": "x", "application.process.id": "500"}}
+        ])";
+        const QHash<qint64, int> pids = sessionaudio::clientProcesses(clients);
+        QCOMPARE(pids.size(), 4);
+        QVERIFY(pids.contains(77));
+        QCOMPARE(pids.value(77), 7700);
+        QCOMPARE(pids.value(501), 500);
+        QCOMPARE(pids.value(502), 500);
+
+        const auto input = [](const char *json) { return QJsonDocument::fromJson(json).object(); };
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": 176529, "properties": {}})"), pids),
+                 369298);
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": 77, "properties": {}})"), pids),
+                 7700);
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": "77", "properties": {}})"), pids),
+                 7700);
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": "501", "properties": {}})"), pids),
+                 500);
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": 502, "properties": {}})"), pids),
+                 500);
+        // A longer id that contains a known one is a different client.
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": 1765290, "properties": {}})"), pids),
+                 0);
+        QCOMPARE(sessionaudio::streamProcess(input(R"({"client": "770", "properties": {}})"), pids),
+                 0);
+    }
+
     // Which way a session's frames come out of KWin (remora-7h0s). NVIDIA's layout as KWin offered
     // it on the desk; Intel's and AMD's for the GPUs where nothing was seen wrong.
     void capturePathAvoidsNvidiaDmaBufOnSmallOutputs() {

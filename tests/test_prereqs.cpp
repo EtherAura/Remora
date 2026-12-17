@@ -963,20 +963,35 @@ private slots:
 
     void nonLinuxBareIsOneLinuxRefusal_data() {
         QTest::addColumn<bool>("windows");
-        QTest::newRow("Windows") << true;
-        QTest::newRow("FreeBSD") << false;
+        QTest::addColumn<bool>("adbPresent");
+        QTest::newRow("Windows with adb") << true << true;
+        QTest::newRow("Windows without adb") << true << false;
+        QTest::newRow("FreeBSD with adb") << false << true;
+        QTest::newRow("FreeBSD without adb") << false << false;
     }
 
     void nonLinuxBareIsOneLinuxRefusal() {
         QFETCH(bool, windows);
+        QFETCH(bool, adbPresent);
         HostCapabilities c = withTools();
         c.localOs = windows ? LocalOs::Windows : LocalOs::FreeBSD;
-        const auto r = checkReadiness(Backend::Bare, c, false, false, false, true);
+        c.adbPresent = adbPresent;
+        c.hostLan = LanInterface{QStringLiteral("eno1"), QStringLiteral("192.168.0.0/24"),
+                                 QStringLiteral("192.168.0.1")};
+        c.hostRenderNode = QStringLiteral("/dev/dri/renderD128");
+        c.hostRenderDriver = QStringLiteral("i915");
+        const auto r = checkReadiness(Backend::Bare, c, true, true, true, true);
         QVERIFY(!isReady(r));
         QStringList keys;
         for (const auto &row : r) keys << row.key;
         QCOMPARE(keys, (QStringList{"adb", "bare_linux"}));
         QCOMPARE(r.at(1).remedy, bareNeedsLinuxMessage());
+        QStringList blockerKeys;
+        for (const auto &row : blockers(r)) blockerKeys << row.key;
+        const QStringList expectedBlockers = adbPresent ? QStringList{"bare_linux"}
+                                                        : QStringList{"adb", "bare_linux"};
+        QCOMPARE(blockerKeys, expectedBlockers);
+        c.adbPresent = true;
         c.sshReachable = true;
         c.remoteDockerOk = true;
         QVERIFY(isReady(checkReadiness(Backend::Remote, c)));
@@ -1021,6 +1036,16 @@ private slots:
         QCOMPARE(parseDockerImageStore(QStringLiteral(R"({"Driver":"overlay2","DriverStatus":null})"))
                      .kind,
                  DockerImageStoreKind::GraphDriver);
+
+        const DockerImageStore emptyStatus = parseDockerImageStore(QStringLiteral(
+            R"({"Driver":"overlay2","DriverStatus":[]})"));
+        QCOMPARE(emptyStatus.kind, DockerImageStoreKind::GraphDriver);
+        QCOMPARE(emptyStatus.driver, QStringLiteral("overlay2"));
+
+        const DockerImageStore partialKey = parseDockerImageStore(QStringLiteral(
+            R"({"Driver":"overlay2","DriverStatus":[["Pool driver-type","io.containerd.snapshotter.v1"]]})"));
+        QCOMPARE(partialKey.kind, DockerImageStoreKind::GraphDriver);
+        QCOMPARE(partialKey.driver, QStringLiteral("overlay2"));
     }
 
     // The row sits after the daemon row, is always ok at "info" severity with no remedy, and is

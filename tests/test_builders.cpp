@@ -98,6 +98,23 @@ static ResolvedConfig macvlanCfg() {
 
 class TestBuilders : public QObject {
     Q_OBJECT
+
+    static QByteArray iconPng() {
+        // A solid black 192 × 192 grayscale PNG with one bit per pixel.
+        return QByteArray::fromHex(
+            "89504e470d0a1a0a0000000d49484452000000c0000000c001000000007aa751"
+            "aa0000001c49444154789cedc13101000000c2a0f54f6d0d0fa000000000e0d7"
+            "0012c00001d2c1acbe0000000049454e44ae426082");
+    }
+
+    static QByteArray pngWithDimensions(quint32 width, quint32 height) {
+        // Change only the dimensions to exercise the ICO directory fields.
+        QByteArray png = iconPng();
+        qToBigEndian(width, png.data() + 16);
+        qToBigEndian(height, png.data() + 20);
+        return png;
+    }
+
 private slots:
     void sourceBuildHintQuotesCheckout_data() {
         QTest::addColumn<QString>("sourceTree");
@@ -785,6 +802,51 @@ private slots:
         QVERIFY(!argv.contains("--ip"));
     }
 
+    void resolvedMacvlanIp_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("configuredIp");
+        QTest::addColumn<bool>("hasStaticIp");
+
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "unset") << backend << QString() << false;
+            QTest::newRow(prefix + "empty") << backend << QStringLiteral("") << false;
+            QTest::newRow(prefix + "whitespace") << backend << QStringLiteral(" \t\n ") << false;
+            QTest::newRow(prefix + "static") << backend << QStringLiteral("192.168.0.77") << true;
+            QTest::newRow(prefix + "padded-static")
+                << backend << QStringLiteral(" 192.168.0.77 ") << true;
+        }
+    }
+
+    void resolvedMacvlanIp() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, configuredIp);
+        QFETCH(bool, hasStaticIp);
+
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        if (!configuredIp.isNull()) cfg.network.macvlanIp = configuredIp;
+
+        const ResolvedConfig resolved = resolve(cfg, backend);
+        const QStringList argv = buildDockerRunArgv(resolved);
+        const auto networkFlag = argv.indexOf(QStringLiteral("--network"));
+        QVERIFY(networkFlag >= 0);
+        QCOMPARE(argv.value(networkFlag + 1), QStringLiteral("lan"));
+
+        QCOMPARE(resolved.macvlanIp.has_value(), hasStaticIp);
+        const auto ipFlag = argv.indexOf(QStringLiteral("--ip"));
+        if (hasStaticIp) {
+            const QString expectedIp = configuredIp.trimmed();
+            QCOMPARE(*resolved.macvlanIp, expectedIp);
+            QCOMPARE(resolved.target, expectedIp + QStringLiteral(":5556"));
+            QVERIFY(ipFlag >= 0);
+            QCOMPARE(argv.value(ipFlag + 1), expectedIp);
+        } else {
+            QVERIFY(resolved.target.isEmpty());
+            QCOMPARE(ipFlag, -1);
+        }
+    }
+
     // bd remora-4ei.57 — bare host GPU mode: the resolved node must reach the container both as a
     // --device and as the boot arg, and the gralloc override must be emitted alongside it.
     void bareHostGpuPassesNodeAndGralloc() {
@@ -973,6 +1035,52 @@ private slots:
         const ResolvedConfig bare = resolve(c, Backend::Bare, caps);
         QVERIFY(bare.venus && bare.hostEncode && bare.hostDecode);
         QVERIFY(bare.bareOnlyRequested.isEmpty());
+    }
+
+    void explicitBuildHostDirectories_data() {
+        QTest::addColumn<QString>("buildDir");
+        QTest::addColumn<QString>("outputDir");
+
+        QTest::newRow("both-defaulted") << QString() << QString();
+        QTest::newRow("build-dir-pinned") << QStringLiteral("/srv/build") << QString();
+        QTest::newRow("output-dir-pinned") << QString() << QStringLiteral("/srv/images");
+        QTest::newRow("both-pinned-verbatim") << QStringLiteral("") << QStringLiteral("~/images\narchive");
+    }
+
+    void explicitBuildHostDirectories() {
+        QFETCH(QString, buildDir);
+        QFETCH(QString, outputDir);
+        RemoraConfig c;
+        c.backend.sshHost = QStringLiteral("deploy.example");
+        c.image.buildHost = QStringLiteral("deploy.example-build");
+        if (!buildDir.isNull()) c.image.buildDir = buildDir;
+        if (!outputDir.isNull()) c.image.outputDir = outputDir;
+
+        const ResolvedConfig r = resolve(c, Backend::Remote);
+        QCOMPARE(r.sshHost, c.backend.sshHost);
+        QCOMPARE(r.buildHost, c.image.buildHost);
+        QCOMPARE(r.buildDir, buildDir.isNull() ? QStringLiteral("~/.cache/remora/image-build")
+                                               : buildDir);
+        QCOMPARE(r.outputDir, outputDir.isNull() ? QStringLiteral("~/.local/share/remora/images")
+                                                 : outputDir);
+    }
+
+    void localBuildHostDirectories_data() {
+        QTest::addColumn<bool>("emptyHost");
+        QTest::newRow("unset-host") << false;
+        QTest::newRow("empty-host") << true;
+    }
+
+    void localBuildHostDirectories() {
+        QFETCH(bool, emptyHost);
+        const ScopedLocalDockerIsGuest daemon(false);
+        RemoraConfig c;
+        if (emptyHost) c.image.buildHost = QStringLiteral("");
+
+        const ResolvedConfig r = resolve(c, Backend::Bare);
+        QCOMPARE(r.buildHost, c.image.buildHost);
+        QCOMPARE(r.buildDir, QDir::homePath() + QStringLiteral("/.cache/remora/image-build"));
+        QCOMPARE(r.outputDir, QDir::homePath() + QStringLiteral("/.local/share/remora/images"));
     }
 
     // bd remora-7oih.3 — a Windows client has no local docker, so resolve() there moves an unset
@@ -2510,6 +2618,23 @@ private slots:
         QCOMPARE(parseImageRootProbe("ROOT\nexample/android:16.0.0-latest\nLAYERS\n", pin),
                  QString());
         QCOMPARE(parseImageRootProbe("ROOT\nLAYERS\nsha256:a\n", pin), QString());
+    }
+
+    void imageRootProbeFindsDeepestLayerPrefixBeforePin() {
+        const QString pin = QStringLiteral("remora-local:mine");
+        const QString root = QStringLiteral("remora24:x86_64-public");
+        const QString layers = QStringLiteral(
+            "LAYERS\n"
+            "sha256:a,sha256:b remora24:x86_64-public\n"
+            "sha256:a remora24:x86_64\n"
+            "sha256:a,sha256:b,sha256:c remora-local:mine\n");
+
+        // An unknown root tag falls back to the deepest registered layer prefix.
+        QCOMPARE(parseImageRootProbe(
+                     QStringLiteral("ROOT\nexample/android:16.0.0-latest\n") + layers, pin),
+                 root);
+        // With no root tag, the deepest prefix still wins when the pin is last.
+        QCOMPARE(parseImageRootProbe(QStringLiteral("ROOT\n") + layers, pin), root);
     }
 
     void imageRootProbeMatchesRegistryPortPins() {
@@ -4442,6 +4567,52 @@ private slots:
                  patchProjectFingerprints(on, 16, v)["frameworks/base"]);
     }
 
+    void patchFingerprintsTrackSettingsDeduper() {
+        const QString settings = QStringLiteral("packages/apps/Settings");
+        const QString deduper = QStringLiteral("source-build/dedupe-res.py");
+        const QStringList disabled{"surfaceview_secure"};
+        const QStringList enabled{"surfaceview_secure", "lineage_platform_backport"};
+
+        FakeVendor missing;
+        missing.files["source-patches/lineage-backport-packages-apps-Settings/0001-settings.patch"] =
+            "settings patch";
+        missing.files["source-patches/frameworks-base/0001-surfaceview-ignore-secure.patch"] =
+            "frameworks patch";
+        FakeVendor added = missing;
+        added.files[deduper] = "# deduper\n";
+        FakeVendor edited = added;
+        edited.files[deduper] += "# revised\n";
+
+        const struct {
+            const char *name;
+            const FakeVendor &before;
+            const FakeVendor &after;
+        } cases[] = {
+            {"add", missing, added},
+            {"edit", added, edited},
+            {"remove", edited, missing},
+        };
+        for (const auto &change : cases) {
+            const auto before = patchProjectFingerprints(enabled, 17, change.before);
+            const auto after = patchProjectFingerprints(enabled, 17, change.after);
+            for (const QString &project : sourcePatchProjects()) {
+                const QByteArray context = QByteArray(change.name) + ": " + project.toUtf8();
+                QVERIFY2(before.contains(project) && after.contains(project), context.constData());
+                if (project != settings)
+                    QVERIFY2(after.value(project) == before.value(project), context.constData());
+            }
+            QVERIFY2(after.value(settings) != before.value(settings), change.name);
+            QVERIFY2(repoStateFingerprint("url", "ref", true, 17, change.after) ==
+                         repoStateFingerprint("url", "ref", true, 17, change.before), change.name);
+
+            const auto beforeDisabled = patchProjectFingerprints(disabled, 17, change.before);
+            const auto afterDisabled = patchProjectFingerprints(disabled, 17, change.after);
+            QVERIFY2(beforeDisabled.contains(settings) && afterDisabled.contains(settings),
+                     change.name);
+            QVERIFY2(afterDisabled.value(settings) == beforeDisabled.value(settings), change.name);
+        }
+    }
+
     // The repo fingerprint owns everything a per-project sync cannot fix. The container-compat
     // patches are in it even though they are patches: they land on ~30 projects that have no source
     // patches and therefore no per-project record, so the only safe answer to a change is a global
@@ -4769,8 +4940,20 @@ private slots:
         QCOMPARE(gitq({"init", "-q"}), 0);
         commitAll("post-apply state");
         QCOMPARE(pass("R2", "A2", "B2", {ccProj}), 0);  // records the container project's HEAD
+        QString stampKey = ccProj;
+        stampKey.replace(QLatin1Char('/'), QLatin1Char('_'));
+        QFile contentStamp(f.stateDir + QStringLiteral("/cp-") + stampKey);
+        const QByteArray stampContents = QByteArray(64, 'a') + "  Android.mk\n";
+        QVERIFY(contentStamp.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(contentStamp.write(stampContents), qint64(stampContents.size()));
+        QVERIFY(contentStamp.flush());
+        contentStamp.close();
         // unchanged tree → the fast path still holds with the container project watched
         QCOMPARE(sh(buildPatchStatePrologue(tree, "R2", fps("A2", "B2"), {ccProj})), 0);
+        QVERIFY(contentStamp.exists());
+        QVERIFY(contentStamp.open(QIODevice::ReadOnly));
+        QCOMPARE(contentStamp.readAll(), stampContents);
+        contentStamp.close();
         QVERIFY(QFile::exists(f.skipMark));
         QVERIFY(lines(f.syncList).isEmpty());
         // the tree drifts behind the bookkeeping's back (here a new commit; the measured case was
@@ -4779,6 +4962,266 @@ private slots:
         QCOMPARE(sh(buildPatchStatePrologue(tree, "R2", fps("A2", "B2"), {ccProj})), 0);
         QVERIFY(QFile::exists(f.skipMark));  // still incremental: Soong keeps the other ~1200
         QCOMPARE(lines(f.syncList), QStringList{ccProj});  // ...but the drifted project re-syncs
+    }
+
+    void patchStateShellInvalidatesSharedProject_data() {
+        QTest::addColumn<bool>("moveHead");
+        QTest::newRow("container-record-stale") << false;
+        QTest::newRow("both-records-stale") << true;
+    }
+
+    void patchStateShellInvalidatesSharedProject() {
+        SKIP_ON_WINDOWS("runs the generated prologue and epilogue through sh and git");
+        QFETCH(bool, moveHead);
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString tree = tmp.path();
+        const PatchStateFiles f = patchStateFiles(tree);
+        const QString shared = QStringLiteral("frameworks/base");
+        const QString warm = QStringLiteral("frameworks/base-extra");
+        const QString sharedDir = tmp.filePath(shared);
+        const QString sharedMark = f.markDir + QStringLiteral("/frameworks-base");
+        const QString warmMark = f.markDir + QStringLiteral("/frameworks-base-extra");
+        const QString sourceFp = f.stateDir + QStringLiteral("/frameworks-base");
+        const QString sourceHead = f.stateDir + QStringLiteral("/h-frameworks-base");
+        const QString containerHead = f.stateDir + QStringLiteral("/h-cp-frameworks_base");
+        const auto read = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const auto run = [](const QString &dir, const QString &program, const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start(program, args);
+            if (!p.waitForFinished(30000)) return -1;
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        const auto commit = [&](const QString &dir, const QString &message) {
+            return run(dir, QStringLiteral("git"),
+                       {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message});
+        };
+        for (const QString &project : {shared, warm}) {
+            const QString dir = tmp.filePath(project);
+            QVERIFY(QDir().mkpath(dir));
+            QCOMPARE(run(dir, QStringLiteral("git"), {"init", "-q"}), 0);
+            QCOMPARE(commit(dir, QStringLiteral("Applied patches")), 0);
+        }
+        QVERIFY(QDir().mkpath(tmp.filePath(QStringLiteral(".repo"))));
+        {
+            QFile projects(tmp.filePath(QStringLiteral(".repo/project.list")));
+            QVERIFY(projects.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+            const QByteArray list = shared.toUtf8() + '\n' + warm.toUtf8() + '\n';
+            QCOMPARE(projects.write(list), qint64(list.size()));
+            QVERIFY(projects.flush());
+        }
+
+        const QString repoFp = QStringLiteral("R1");
+        const QMap<QString, QString> fingerprints{{shared, "A"}, {warm, "B"}};
+        const QString prologue = buildPatchStatePrologue(tree, repoFp, fingerprints, {shared});
+        const auto sh = [&](const QString &script) {
+            return run(tree, QStringLiteral("sh"), {"-c", script});
+        };
+        QCOMPARE(sh(prologue + QStringLiteral(" && ") + buildPatchStateEpilogue(tree, repoFp)), 0);
+        QCOMPARE(read(sourceFp), QByteArray("A"));
+        const QByteArray recordedHead = read(sourceHead);
+        QVERIFY(!recordedHead.trimmed().isEmpty());
+        QVERIFY(recordedHead.trimmed() != "no-git");
+        QCOMPARE(read(containerHead), recordedHead);
+        // Prove both source marks can be created before introducing any drift.
+        QCOMPARE(sh(prologue), 0);
+        QVERIFY(QFile::exists(f.skipMark));
+        QVERIFY(QFile::exists(sharedMark));
+        QVERIFY(QFile::exists(warmMark));
+        QVERIFY(QFile::exists(f.syncList));
+        QCOMPARE(QFileInfo(f.syncList).size(), qint64(0));
+
+        if (moveHead) {
+            // Both records now point at the parent of the shared project's HEAD.
+            QCOMPARE(commit(sharedDir, QStringLiteral("Move shared HEAD")), 0);
+        } else {
+            QFile stale(containerHead);
+            QVERIFY(stale.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray wrongHead(recordedHead.size(), '0');
+            QVERIFY(wrongHead != recordedHead);
+            QCOMPARE(stale.write(wrongHead), qint64(wrongHead.size()));
+            QVERIFY(stale.flush());
+        }
+        QCOMPARE(read(sourceFp), QByteArray("A"));
+        QCOMPARE(read(sourceHead), recordedHead);
+
+        QCOMPARE(sh(prologue), 0);
+        QVERIFY(QFile::exists(f.skipMark));
+        QVERIFY(!QFile::exists(sharedMark));
+        QVERIFY(!QFile::exists(sourceFp));
+        QVERIFY(!QFile::exists(sourceHead));
+        QVERIFY(!QFile::exists(containerHead));
+        QVERIFY(QFile::exists(warmMark));
+        QCOMPARE(read(f.syncList), shared.toUtf8() + '\n');
+    }
+
+    void repoSyncVerifierShell_data() {
+        QTest::addColumn<bool>("targeted");
+        QTest::addColumn<QByteArray>("scenario");
+        for (const bool targeted : {false, true}) {
+            for (const QByteArray &scenario : {QByteArray("match"), QByteArray("mismatch"),
+                                              QByteArray("partial-head"), QByteArray("partial-manifest"),
+                                              QByteArray("unset-manifest"), QByteArray("empty-manifest"),
+                                              QByteArray("multiline-head")}) {
+                const QByteArray row = (targeted ? "targeted-" : "all-") + scenario;
+                QTest::newRow(row.constData()) << targeted << scenario;
+            }
+        }
+    }
+
+    void repoSyncVerifierShell() {
+        SKIP_ON_WINDOWS("runs the generated verifier through /bin/sh");
+        QFETCH(bool, targeted);
+        QFETCH(QByteArray, scenario);
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString bin = tmp.filePath(QStringLiteral("bin"));
+        QVERIFY(QDir().mkdir(bin));
+        const auto writeStub = [&bin](const QString &name, const QByteArray &script) {
+            QFile file(QDir(bin).filePath(name));
+            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return false;
+            if (file.write(script) != script.size() || !file.flush()) return false;
+            return file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                       | QFileDevice::ExeOwner);
+        };
+        QVERIFY(writeStub(QStringLiteral("repo"), R"SH(#!/bin/sh
+[ "$1" = forall ] || exit 2
+shift
+projects=
+while [ "$#" -gt 0 ] && [ "$1" != -e ]; do
+    case "$1" in
+        system/core|frameworks/base) projects="${projects:+$projects }$1" ;;
+        *) exit 2 ;;
+    esac
+    shift
+done
+[ "$#" -eq 4 ] && [ "$1" = -e ] && [ "$2" = -j8 ] && [ "$3" = -c ] || exit 2
+[ "$projects" = "$VERIFY_PROJECTS" ] || exit 2
+for project in ${projects:-system/core frameworks/base}; do
+    export REPO_PATH="$project" REPO_LREV=manifest-pin
+    if [ "$project" = frameworks/base ]; then
+        case "$VERIFY_SCENARIO" in
+            unset-manifest) unset REPO_LREV ;;
+            empty-manifest) REPO_LREV= ;;
+        esac
+    fi
+    /bin/sh -e -c "$4" || exit "$?"
+done
+)SH"));
+        QVERIFY(writeStub(QStringLiteral("git"), R"SH(#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = rev-parse ] || exit 2
+case "$2" in
+    HEAD)
+        if [ "$REPO_PATH" = frameworks/base ]; then
+            case "$VERIFY_SCENARIO" in
+                mismatch) printf '%s\n' abc1234; exit 0 ;;
+                multiline-head) printf '%s\n' abc123 extra; exit 0 ;;
+                partial-head) printf '%s' abc123; exit 1 ;;
+            esac
+        fi
+        ;;
+    manifest-pin)
+        if [ "$REPO_PATH" = frameworks/base ] && [ "$VERIFY_SCENARIO" = partial-manifest ]; then
+            printf '%s' abc123
+            exit 1
+        fi
+        ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' abc123
+)SH"));
+
+        const QString projects = targeted ? QStringLiteral("frameworks/base") : QString();
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PATH"), bin + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+        env.insert(QStringLiteral("VERIFY_SCENARIO"), QString::fromLatin1(scenario));
+        env.insert(QStringLiteral("VERIFY_PROJECTS"), projects);
+        QProcess shell;
+        shell.setWorkingDirectory(tmp.path());
+        shell.setProcessEnvironment(env);
+        shell.setProcessChannelMode(QProcess::MergedChannels);
+        shell.start(QStringLiteral("/bin/sh"),
+                    {QStringLiteral("-c"), repoSyncVerifyCommand(projects)
+                                               + QStringLiteral(" && echo CONTINUED")});
+        QVERIFY2(shell.waitForFinished(30000), qPrintable(shell.errorString()));
+        QCOMPARE(shell.exitStatus(), QProcess::NormalExit);
+        const QByteArray output = shell.readAll();
+        if (scenario == "match") {
+            QVERIFY2(shell.exitCode() == 0, output.constData());
+            QVERIFY(output.split('\n').contains("CONTINUED"));
+        } else {
+            QVERIFY2(shell.exitCode() != 0, output.constData());
+            QVERIFY2(output.contains("sync verify: frameworks/base "), output.constData());
+            QVERIFY2(!output.contains("CONTINUED"), output.constData());
+        }
+    }
+
+    void patchStateEpilogueCleanup_data() {
+        QTest::addColumn<QString>("obstruction");
+        QTest::addColumn<bool>("createMarkers");
+        QTest::newRow("ordinary-cleanup") << QString() << true;
+        QTest::newRow("missing-markers") << QString() << false;
+        QTest::newRow("symlink-marker") << QStringLiteral("symlink-marker") << true;
+        QTest::newRow("sync-list-directory") << QStringLiteral("sync-list") << true;
+        QTest::newRow("project-mark-directory") << QStringLiteral("project-mark") << true;
+    }
+
+    void patchStateEpilogueCleanup() {
+        SKIP_ON_WINDOWS("runs the generated epilogue through sh");
+        QFETCH(QString, obstruction);
+        QFETCH(bool, createMarkers);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString tree = tmp.path();
+        const PatchStateFiles f = patchStateFiles(tree);
+        QVERIFY(QDir().mkdir(f.markDir));
+        const QString mark = f.markDir + QStringLiteral("/project");
+        QString blockedPath;
+        if (obstruction == QStringLiteral("sync-list")) blockedPath = f.syncList;
+        if (obstruction == QStringLiteral("project-mark")) blockedPath = mark;
+        const QString linkTarget = tree + QStringLiteral("/link-target");
+        const bool linkMarker = obstruction == QStringLiteral("symlink-marker");
+        if (linkMarker) QVERIFY(QDir().mkdir(linkTarget));
+        if (createMarkers) {
+            for (const QString &path : {f.skipMark, f.syncList, mark}) {
+                if (path == blockedPath) {
+                    QVERIFY(QDir().mkdir(path));
+                } else if (linkMarker && path == mark) {
+                    QVERIFY(QFile::link(linkTarget, path));
+                } else {
+                    QFile marker(path);
+                    QVERIFY(marker.open(QIODevice::WriteOnly));
+                }
+            }
+        }
+
+        QProcess shell;
+        shell.start(QStringLiteral("sh"), {QStringLiteral("-c"),
+                    QStringLiteral("RP_E=; RP_C=; ") + buildPatchStateEpilogue(tree, "FP")
+                    + QStringLiteral(" && echo CONTINUED")});
+        QVERIFY(shell.waitForFinished(30000));
+        QCOMPARE(shell.exitStatus(), QProcess::NormalExit);
+        const QByteArray output = shell.readAllStandardOutput();
+        if (blockedPath.isEmpty()) {
+            QCOMPARE(shell.exitCode(), 0);
+            QCOMPARE(output, QByteArray("patch state recorded\nCONTINUED\n"));
+            QVERIFY(!QFile::exists(f.skipMark));
+            QVERIFY(!QFile::exists(f.syncList));
+            QVERIFY(!QFile::exists(mark));
+            if (linkMarker) QVERIFY(QFileInfo(linkTarget).isDir());
+        } else {
+            QVERIFY(shell.exitCode() != 0);
+            QVERIFY(!output.contains("patch state recorded"));
+            QVERIFY(!output.contains("CONTINUED"));
+            QVERIFY(QFileInfo(blockedPath).isDir());
+        }
     }
 
     // The targeted sync and the container-compat pass must both be inert on the paths where they do
@@ -5587,6 +6030,34 @@ private slots:
         }
     }
 
+    void windowsFileNamesStayValidAfterTruncation_data() {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QString>("expected");
+        const QString x98(98, QLatin1Char('x'));
+        const QString x99 = x98 + QLatin1Char('x');
+        const QString face = QStringLiteral("\U0001F600");
+        const QString devicePrefix = QStringLiteral("NUL.") + QString(94, QLatin1Char('x'));
+        QTest::newRow("dot") << x99 + QStringLiteral(".suffix") << x99;
+        QTest::newRow("space") << x99 + QStringLiteral(" suffix") << x99;
+        QTest::newRow("dot-before-space") << x98 + QStringLiteral(". suffix") << x98;
+        QTest::newRow("split-pair") << x99 + face << x99;
+        QTest::newRow("whole-pair") << x98 + face + QStringLiteral("suffix") << x98 + face;
+        QTest::newRow("overlength") << QString(300, QLatin1Char('x')) << x99 + QLatin1Char('x');
+        QTest::newRow("device-split-pair") << devicePrefix + face
+                                          << QStringLiteral("NUL_.") + QString(94, QLatin1Char('x'));
+        QTest::newRow("dots-only-prefix") << QString(100, QLatin1Char('.')) + QLatin1Char('x')
+                                         << QStringLiteral("_");
+    }
+
+    void windowsFileNamesStayValidAfterTruncation() {
+        QFETCH(QString, name);
+        QFETCH(QString, expected);
+        const QString result = windowsFileName(name);
+        QCOMPARE(result, expected);
+        QVERIFY(result.size() <= 100);
+        QVERIFY(!result.isEmpty() && result.isValidUtf16());
+    }
+
     void windowsFileNamesEscapeSuperscriptDevices() {
         for (const QString &prefix : {QStringLiteral("COM"), QStringLiteral("LPT")}) {
             for (const QChar digit : {QChar(0x00B9), QChar(0x00B2), QChar(0x00B3)}) {
@@ -5613,25 +6084,79 @@ private slots:
 
     // The agent renders 192-pixel PNGs; Windows reads a PNG inside an .ico as it is.
     void icoWrapsThePngItWasGiven() {
-        const auto png = [](quint32 w, quint32 h) {
-            QByteArray b("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", 16);
-            for (quint32 v : {w, h})
-                for (int shift : {24, 16, 8, 0}) b += char((v >> shift) & 0xff);
-            return b + QByteArray("rest-of-the-png");
-        };
-        const QByteArray p = png(192, 192);
+        const QByteArray p = iconPng();
         const QByteArray ico = icoFromPng(p);
         QCOMPARE(ico.size(), 6 + 16 + p.size());
         QCOMPARE(ico.left(6), QByteArray("\0\0\1\0\1\0", 6));  // an icon, one image
         QCOMPARE(quint8(ico[6]), quint8(192));                   // width
         QCOMPARE(quint8(ico[7]), quint8(192));                   // height
+        QCOMPARE(ico.mid(8, 6), QByteArray("\0\0\1\0\x20\0", 6));  // palette, reserved, planes, depth
         QCOMPARE(qFromLittleEndian<quint32>(ico.constData() + 14), quint32(p.size()));
         QCOMPARE(qFromLittleEndian<quint32>(ico.constData() + 18), quint32(22));  // where it starts
         QCOMPARE(ico.mid(22), p);
-        QCOMPARE(quint8(icoFromPng(png(256, 256))[6]), quint8(0));  // 0 means 256
-        QVERIFY(icoFromPng(png(300, 300)).isEmpty());
+        const QByteArray squareIco = icoFromPng(pngWithDimensions(256, 256));
+        QCOMPARE(squareIco.size(), ico.size());
+        QCOMPARE(quint8(squareIco[6]), quint8(0));  // 0 means 256
+        QCOMPARE(quint8(squareIco[7]), quint8(0));
+        QVERIFY(icoFromPng(pngWithDimensions(300, 300)).isEmpty());
+        QVERIFY(icoFromPng(pngWithDimensions(192, 257)).isEmpty());
+        QVERIFY(icoFromPng(pngWithDimensions(257, 192)).isEmpty());
         QVERIFY(icoFromPng(QByteArray("GIF89a not a png at all")).isEmpty());
         QVERIFY(icoFromPng(QByteArray()).isEmpty());  // a failed render is an empty file
+
+        const QByteArray tallPng = pngWithDimensions(192, 256);
+        const QByteArray tallIco = icoFromPng(tallPng);
+        QCOMPARE(tallIco.size(), 22 + tallPng.size());
+        QCOMPARE(quint8(tallIco[6]), quint8(192));
+        QCOMPARE(quint8(tallIco[7]), quint8(0));  // 0 means 256
+        QCOMPARE(tallIco.mid(22), tallPng);
+    }
+
+    void icoChecksPngHeaderBounds_data() {
+        QTest::addColumn<QByteArray>("input");
+
+        const QByteArray valid = iconPng();
+        QByteArray wrongTag = valid;
+        wrongTag.replace(12, 4, "IDAT");
+        QTest::newRow("truncated-height") << valid.left(23);
+        QTest::newRow("wrong-first-chunk-tag") << wrongTag;
+        QTest::newRow("zero-width") << pngWithDimensions(0, 192);
+        QTest::newRow("zero-height") << pngWithDimensions(192, 0);
+    }
+
+    void icoChecksPngHeaderBounds() {
+        QFETCH(QByteArray, input);
+        QVERIFY(icoFromPng(input).isEmpty());
+    }
+
+    void icoRejectsInvalidPngChunks_data() {
+        QTest::addColumn<QByteArray>("png");
+        const QByteArray complete = iconPng();
+        const qsizetype idat = 8 + 12 + 13;
+        const qsizetype iend = complete.size() - 12;
+
+        QTest::newRow("incomplete-IHDR") << complete.left(24);
+        QTest::newRow("truncated-IHDR-CRC") << complete.left(idat - 1);
+        QByteArray shortIhdr = complete;
+        shortIhdr[11] = 12;
+        shortIhdr.remove(28, 1);
+        QTest::newRow("incorrect-IHDR-length") << shortIhdr;
+        QByteArray hugeIdat = complete;
+        hugeIdat.replace(idat, 4, QByteArray(4, '\xff'));
+        QTest::newRow("chunk-length-exceeds-remaining") << hugeIdat;
+        QTest::newRow("missing-IDAT") << (complete.left(idat) + complete.mid(iend));
+        QTest::newRow("missing-IEND") << complete.left(iend);
+        QTest::newRow("truncated-IEND") << complete.chopped(1);
+        QByteArray nonemptyIend = complete;
+        nonemptyIend[iend + 3] = 1;
+        nonemptyIend.insert(iend + 8, '\0');
+        QTest::newRow("nonempty-IEND") << nonemptyIend;
+        QTest::newRow("bytes-after-IEND") << (complete + '\n');
+    }
+
+    void icoRejectsInvalidPngChunks() {
+        QFETCH(QByteArray, png);
+        QVERIFY(icoFromPng(png).isEmpty());
     }
 };
 

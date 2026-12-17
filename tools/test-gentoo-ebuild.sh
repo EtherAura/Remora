@@ -6,8 +6,9 @@
 # Offline: no network, no Portage, no tarball. It renders the real template for <version> (and for a
 # made-up later one) into a scratch directory and checks the result: the file name
 # remora-<version>.ebuild, bash syntax, no placeholder left, EAPI 8, the release's tarball asset as
-# SRC_URI and its archive prefix as S, KEYWORDS ~amd64, and a Gentoo equivalent for every package
-# the PKGBUILD names. The ebuild is sourced in a subshell with Portage's variables set and its
+# SRC_URI and its archive prefix as S, KEYWORDS ~amd64, a Gentoo equivalent for every package
+# the PKGBUILD names, and the webengine USE flag (Qt WebEngine conditional on it, and passed to
+# CMake by both configure phases). The ebuild is sourced in a subshell with Portage's variables set and its
 # eclass calls stubbed, so what is checked is what Portage would read, not the text that spells it.
 #
 # Rendering is a copy to the right name, once the version is a CalVer one and the template carries
@@ -65,6 +66,9 @@ ebuild_eval() {
         }
         xdg_pkg_postinst() { :; }
         optfeature() { shift; printf "%s\n" "$@"; }
+        # The enabled USE flags come from EBUILD_USE (space-separated); usex is the EAPI 8 one.
+        use() { case " ${EBUILD_USE-} " in *" $1 "*) return 0 ;; esac; return 1; }
+        usex() { if use "$1"; then printf "%s" "${2-yes}"; else printf "%s" "${3-no}"; fi; }
         # shellcheck disable=SC1090
         source "$1"
         eval "$3"
@@ -77,11 +81,23 @@ export PYTHON_DEPS_MARK=python-any-r1:PYTHON_DEPS
 # words <text>: one whitespace-separated word per line.
 words() { printf '%s\n' "$1" | tr -s '[:space:]' '\n' | sed '/^$/d'; }
 has_word() { words "$1" | grep -qxF -- "$2"; }
-# test_group <deps>: the words inside its test? ( ... ) group, nested groups included.
-test_group() {
-    words "$1" | awk '!t && $0 == "test?" { t = 1; next }
+# use_group <flag> <deps>: the words inside its <flag>? ( ... ) group, nested groups included.
+use_group() {
+    words "$2" | awk -v f="$1?" '!t && $0 == f { t = 1; next }
         t == 1 { if ($0 == "(") { t = 2; d = 1; next } t = 0 }
         t == 2 { if ($0 == "(") d++; else if ($0 == ")" && !--d) exit; print }'
+}
+# test_group <deps>: the words inside its test? ( ... ) group, nested groups included.
+test_group() { use_group test "$1"; }
+# cmake_args <ebuild> <version> <phase> <use flags>: the mycmakeargs <phase> hands the cmake
+# eclass with those flags enabled, one per line. The eclass calls are stubs that print them.
+cmake_args() {
+    EBUILD_USE="$4" ebuild_eval "$1" "$2" '
+        PYTHON=python-any-r1:PYTHON
+        cmake_src_configure() { printf "%s\n" "${mycmakeargs[@]}"; }
+        cmake_src_compile() { :; }
+        cmake_src_test() { :; }
+        '"$3"
 }
 # unconditional <deps>: the words outside every ( ... ) group, so no USE flag or || decides them.
 unconditional() {
@@ -113,7 +129,7 @@ gentoo_for() {
         gcc-libs|glibc)      echo "system" ;;
         qt6-base)            echo "DEPEND,RDEPEND dev-qt/qtbase:6[dbus,gui,network,opengl,sql,sqlite,widgets]" ;;
         qt6-multimedia)      echo "DEPEND,RDEPEND dev-qt/qtmultimedia:6" ;;
-        qt6-webengine)       echo "DEPEND,RDEPEND dev-qt/qtwebengine:6[widgets]" ;;
+        qt6-webengine)       echo "webengine dev-qt/qtwebengine:6[widgets]" ;;
         ffmpeg)              echo "DEPEND,RDEPEND media-video/ffmpeg:=" ;;
         libva)               echo "DEPEND,RDEPEND media-libs/libva:=" ;;
         android-tools)       echo "RDEPEND dev-util/android-tools" ;;
@@ -187,7 +203,24 @@ check_ebuild() {  # check_ebuild <version>
     INHERITED=$(ebuild_eval "$ebuild" "$version" 'printf "%s" "$INHERITED"')
     OPTFEATURES=$(ebuild_eval "$ebuild" "$version" 'pkg_postinst')
     expect "$version: tests are restricted unless USE=test" \
-        "$(ebuild_eval "$ebuild" "$version" 'printf "%s|%s" "$IUSE" "$RESTRICT"')" "test|!test? ( test )"
+        "$(ebuild_eval "$ebuild" "$version" 'printf "%s|%s" "$IUSE" "$RESTRICT"')" \
+        "test +webengine|!test? ( test )"
+
+    # WebEngine is only the embedded Reddit sign-in, so it is a USE flag, on by default (the +
+    # above), and both configure phases tell CMake which way it went, once.
+    local phase flags want got
+    for phase in src_configure src_test; do
+        for flags in "webengine" "" "test webengine" "test"; do
+            case " $flags " in *" webengine "*) want=yes ;; *) want=no ;; esac
+            if ! got=$(cmake_args "$ebuild" "$version" "$phase" "$flags"); then
+                fail "$version: $phase with USE='$flags' did not run"
+                continue
+            fi
+            expect "$version: $phase with USE='$flags' passes REMORA_WEBENGINE once, $want" \
+                "$(printf '%s\n' "$got" | grep -E '^-DREMORA_WEBENGINE(:[A-Z]+)?=' || true)" \
+                "-DREMORA_WEBENGINE=$want"
+        done
+    done
     if has_word "$BDEPEND" virtual/pkgconfig; then
         pass "$version: pkg-config (pkg_check_modules) is a build dependency"
     else
@@ -232,6 +265,15 @@ check_ebuild() {  # check_ebuild <version>
                     else
                         fail "$version: $kind $name: BDEPEND's test? group lacks $atom"
                     fi ;;
+                webengine)
+                    for var in DEPEND RDEPEND; do
+                        if use_group webengine "${deps[$var]}" | grep -qxF -- "$atom" \
+                            && ! unconditional "${deps[$var]}" | grep -qxF -- "$atom"; then
+                            pass "$version: $kind $name: $var webengine? ( $atom )"
+                        else
+                            fail "$version: $kind $name: $var has no webengine? ( $atom ), or has it unconditionally"
+                        fi
+                    done ;;
                 eclass)
                     if has_word "$INHERITED" "$atom"; then
                         pass "$version: $kind $name: from the $atom eclass"

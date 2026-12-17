@@ -35,11 +35,13 @@ QVector<PrereqResult> checkReadiness(Backend target, const HostCapabilities &cap
 // are treated like 16, so a profile that never says which release it is still asks for the module.
 bool releaseNeedsAshmem(int androidVersion);
 
-// Read the image store out of a `docker info --format '{{json .}}'` reply. The containerd store
-// is the reply whose DriverStatus holds exactly one driver-type pair whose value is the whole
-// string io.containerd.snapshotter.v1, nothing before or after it; a reply with no DriverStatus
-// (absent or null) is a classic graph driver. Driver must be a non-empty run of printable ASCII
-// with no white space. Anything else, including any other driver-type value, is Unknown.
+// Read the image store out of a `docker info --format '{{json .}}'` reply. Driver must be a
+// non-empty run of printable ASCII with no whitespace. A classic graph driver has DriverStatus
+// absent, null, or an array of two-string pairs with no key exactly equal to "driver-type".
+// This includes an empty array and keys such as "Pool driver-type". The containerd store has
+// a well-formed array with exactly one "driver-type" pair whose value is exactly
+// "io.containerd.snapshotter.v1". Anything else is Unknown, including a bad Driver, malformed
+// status or entries, repeated or conflicting "driver-type" pairs, and any other "driver-type" value.
 DockerImageStore parseDockerImageStore(const QString &dockerInfoJson);
 
 // One report row as `remora check` and doctor's readiness section print it, without the newline:

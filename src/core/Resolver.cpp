@@ -18,6 +18,13 @@ static T pick(const std::optional<T> &v, T def) {
     return v.has_value() ? *v : def;
 }
 
+static void defaultBuildDirectories(ResolvedConfig &r, const ImageConfig &image,
+                                    const QString &home) {
+    if (!image.buildDir) r.buildDir = home + QStringLiteral("/.cache/remora/image-build");
+    // Exported image archives are application data, so keep them under .local/share.
+    if (!image.outputDir) r.outputDir = home + QStringLiteral("/.local/share/remora/images");
+}
+
 // The default durable half of a volatile data dir (bd remora-z84a): one directory per LIVE dir
 // under ~/.remora-data-sync. Keyed on the data dir because that is the one path two instances can
 // never share (Exclusion refuses it), while the resolver never sees the profile name and two
@@ -261,7 +268,13 @@ static void applyNetwork(ResolvedConfig &r, const NetworkConfig &n,
         return;
     }
     r.dockerNetwork = pick(n.dockerNetwork, QStringLiteral("lan"));
-    r.macvlanIp = n.macvlanIp;
+    // A hand-written `macvlan_ip=` is stored as a present empty string: blank means unset (docker's
+    // IPAM picks the address), and padding never reaches --ip or the adb target.
+    r.macvlanIp = std::nullopt;
+    if (n.macvlanIp.has_value()) {
+        const QString ip = n.macvlanIp->trimmed();
+        if (!ip.isEmpty()) r.macvlanIp = ip;
+    }
     const std::optional<LanInterface> lan = caps.has_value() ? caps->hostLan : std::nullopt;
     const auto fromLan = [&](const std::optional<QString> &set, QString LanInterface::*field)
         -> std::optional<QString> {
@@ -438,15 +451,13 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // explicit play_spoof=false still wins.
     r.playSpoof = adv.playSpoof.value_or(im.addons.contains(QStringLiteral("play_spoof")));
 
-    // Custom-image pipeline. Paths are on the build host when build_host is set — keep them
-    // $HOME-relative-friendly defaults that exist on any machine.
+    // The remote shell expands ~ on the build host.
     r.buildHost = im.buildHost;
-    r.buildDir = pick(im.buildDir, QDir::homePath() + "/.cache/remora/image-build");
-    // Under ~/.local/share, not the visible ~/remora-images it was after the identity pass (bd
-    // remora-28ix.4): image archives are generated artifacts, and generated artifacts do not get a
-    // top-level folder in $HOME. Still safe to move unlike the instance fallbacks below — these are
-    // cold archives, nothing binds them, and a profile that pinned output_dir keeps its own path.
-    r.outputDir = pick(im.outputDir, QDir::homePath() + "/.local/share/remora/images");
+    if (im.buildDir) r.buildDir = *im.buildDir;
+    if (im.outputDir) r.outputDir = *im.outputDir;
+    defaultBuildDirectories(r, im, r.buildHost && !r.buildHost->isEmpty()
+                                       ? QStringLiteral("~")
+                                       : QDir::homePath());
 
     // Image tag: explicit override wins; else the requested features (or a non-A16 version)
     // select a tag via gating; else the per-backend A16 default.
@@ -731,12 +742,7 @@ void buildOnTheDockerHost(ResolvedConfig &r, const RemoraConfig &c) {
     if (r.buildHost.has_value() && !r.buildHost->isEmpty()) return;
     if (r.backend != Backend::Remote || !r.sshHost.has_value() || r.sshHost->isEmpty()) return;
     r.buildHost = r.sshHost;
-    // The local-home defaults above name THIS machine's home, which on the docker host is at best
-    // somebody else's and on Windows is a C:/ path. A literal ~ is expanded by the remote shell,
-    // the same form the remote data_dir defaults take. A path the profile set is kept as written.
-    if (!c.image.buildDir.has_value()) r.buildDir = QStringLiteral("~/.cache/remora/image-build");
-    if (!c.image.outputDir.has_value())
-        r.outputDir = QStringLiteral("~/.local/share/remora/images");
+    defaultBuildDirectories(r, c.image, QStringLiteral("~"));
 }
 
 QString bareOnlyFeaturesRefusal(const QStringList &requested) {

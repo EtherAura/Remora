@@ -298,9 +298,13 @@ QStringList parsePmPaths(const QString &out);
 
 // The Apps page's arm probe: one "pkg=updateOwner" line per arm64 third-party app, owner empty
 // when no update-ownership claim is recorded (dumpsys prints the literal "null" on some builds;
-// that is "no claim" too). The probe's stdout arrives with stderr merged in, so the line shape IS
-// the filter — anything that cannot be such a line is dropped rather than trusted.
+// that is "no claim" too). The probe's stdout arrives with stderr merged in. The app ID must have
+// at least two dot-separated segments, each starting with an ASCII letter and continuing with
+// zero or more ASCII letters, digits or underscores.
 QHash<QString, QString> parseArmAppOwners(const QString &out);
+
+enum class ArmUpdateOwnerKind { Protected, Play, Unclaimed, Other };
+ArmUpdateOwnerKind classifyArmUpdateOwner(const QString &owner);
 
 // True when this update owner PREVENTS Play from silently overwriting an arm64 install: only the
 // shell's own claim does — it is what remora-arm-fetch.sh takes at an initial install. Anything

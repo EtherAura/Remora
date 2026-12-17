@@ -12,7 +12,11 @@ enum class Backend { Bare, Remote };
 enum class GpuMode { Host, Guest };
 
 QString backendToString(Backend b);
-Backend backendFromString(const QString &s);  // defaults to Bare on unknown/unset
+// Exactly "remote" (after trimming) is Remote; anything else, blank or another capitalisation
+// included, is the local backend, effectiveBackend(Bare), which is Remote when the local docker is
+// Remora's own guest. An absent backend= key never reaches this (inferBackend reads ssh_host
+// instead), so a present blank or unrecognised value is an explicit local that overrides ssh_host.
+Backend backendFromString(const QString &s);
 
 // True for the one retired spelling. A profile that still says backend=vm must not be reinterpreted
 // as remote behind the user's back — vm resolved gpu_mode=host, no overlayfs, macvlan and container

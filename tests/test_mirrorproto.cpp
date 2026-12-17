@@ -1,6 +1,7 @@
 #include <QtTest>
 
 #include <climits>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -10,6 +11,7 @@
 #include "core/SplashFormats.h"
 #include "mirror/AudioPlayer.h"
 #include "mirror/Decoder.h"
+#include "TestPlatform.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -555,6 +557,33 @@ private slots:
         QCOMPARE(mirrorForwardPorts(QString(), QStringLiteral("x")), (QList<quint16>{}));
     }
 
+    // The agent's socket name lives in two languages: the Java agent listens on SOCKET_NAME, the
+    // client forwards to (and recognises forwards of) kAgentSocketName. They must be one name.
+    void agentSocketNameMatchesAgentSource() {
+        const QString path = sourcePath(QStringLiteral("agent/src/com/remora/agent/Main.java"));
+        QFile f(path);
+        QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(path + QStringLiteral(" cannot be read")));
+        const QString src = QString::fromUtf8(f.readAll());
+        static const QRegularExpression decl(QStringLiteral(
+            "\\bstatic\\s+final\\s+String\\s+SOCKET_NAME\\s*=\\s*\"([^\"\\\\\\n]*)\"\\s*;"));
+        QStringList names;
+        for (auto it = decl.globalMatch(src); it.hasNext();) names << it.next().captured(1);
+        QVERIFY2(names.size() == 1,
+                 qPrintable(QStringLiteral("expected one SOCKET_NAME declaration in %1, found %2")
+                                .arg(path)
+                                .arg(names.size())));
+        QCOMPARE(names.first(), QString::fromLatin1(kAgentSocketName));
+
+        // The forward-list parser is built from the same constant: the exact name is a session's,
+        // a longer name that contains it is not.
+        const QString name = QString::fromLatin1(kAgentSocketName);
+        const QString list = QStringLiteral("s tcp:27190 localabstract:") + name
+                             + QStringLiteral("\ns tcp:27191 localabstract:") + name
+                             + QStringLiteral("_2\ns tcp:27192 localabstract:x") + name
+                             + QLatin1Char('\n');
+        QCOMPARE(mirrorForwardPorts(list, QStringLiteral("s")), (QList<quint16>{27190}));
+    }
+
     void agentHelloGolden() {
         QCOMPARE(agentHello(), hex("524d5241" "0003" "0000"));  // "RMRA", v3, flags 0
 
@@ -579,6 +608,55 @@ private slots:
         const QString newer = agentVersionRefusal({4, 0});
         QVERIFY(newer.startsWith(QLatin1String(kAgentVersionRefusalPrefix)));
         QVERIFY(newer.contains(QStringLiteral("update Remora")));
+    }
+
+    void agentSessionRequestCutsAtU16() {
+        const auto lenOf = [](const QByteArray &r) {
+            return (int(uchar(r.at(2))) << 8) | int(uchar(r.at(3)));
+        };
+        // 100 lines of 1000 bytes each (999 + newline): 100000 bytes, past what a u16 can say.
+        QStringList params;
+        for (int i = 0; i < 100; ++i)
+            params << QStringLiteral("k%1=").arg(i, 3, 10, QLatin1Char('0'))
+                          + QString(994, QLatin1Char('x'));
+        const QByteArray req = agentSessionRequest(SessionKind::Mirror, params);
+        const int len = lenOf(req);
+        QCOMPARE(len, req.size() - 4);
+        QVERIFY(len <= 0xFFFF);
+        QCOMPARE(len, 65 * 1000);  // whole lines only: a 66th would cross the limit
+        QVERIFY(req.endsWith('\n'));
+        int consumed = -1;
+        QString error;
+        const auto r = parseConnectionRequest(req, &consumed, &error);
+        QVERIFY(r);
+        QCOMPARE(consumed, req.size());
+        QCOMPARE(r->options.size(), 65);
+        // What is kept is the leading run of params, in order and unaltered.
+        QCOMPARE(req.mid(4), (params.mid(0, 65).join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8());
+
+        // A line that does not fit stops the block: a short line after it is not appended either,
+        // so the agent sees a prefix of what was asked, never a gap in the middle.
+        QStringList gap = params.mid(0, 65);
+        gap << QStringLiteral("big=") + QString(2000, QLatin1Char('y')) << QStringLiteral("a=b");
+        QCOMPARE(agentSessionRequest(SessionKind::Mirror, gap), req);
+
+        // Exactly 0xFFFF bytes fits; one more byte does not, and the block is then empty.
+        const QString fits = QStringLiteral("k=") + QString(0xFFFF - 3, QLatin1Char('z'));
+        const QByteArray full = agentSessionRequest(SessionKind::Mirror, {fits});
+        QCOMPARE(lenOf(full), 0xFFFF);
+        QCOMPARE(full.size(), 4 + 0xFFFF);
+        const QByteArray over =
+            agentSessionRequest(SessionKind::Mirror, {fits + QLatin1Char('z')});
+        QCOMPARE(over, hex("00" "01" "0000"));
+
+        // The limit counts UTF-8 bytes, not characters: 'é' is two bytes.
+        const QString wide = QStringLiteral("k=") + QString(40000, QChar(0x00e9));
+        const QByteArray w = agentSessionRequest(SessionKind::Mirror,
+                                                 {QStringLiteral("a=b"), wide});
+        QCOMPARE(w, hex("00" "01" "0004" "613d620a"));
+        consumed = -1;
+        QVERIFY(parseConnectionRequest(w, &consumed, &error));
+        QCOMPARE(consumed, w.size());
     }
 
     void agentSessionRequestGolden() {
@@ -683,7 +761,22 @@ private slots:
         QCOMPARE(androidKeycode(Qt::Key_Return).value(), 66);
         QCOMPARE(androidKeycode(Qt::Key_Backspace).value(), 67);
         QCOMPARE(androidKeycode(Qt::Key_Escape).value(), 111);
+        QCOMPARE(androidKeycode(Qt::Key_Tab).value(), 61);
+        QCOMPARE(androidKeycode(Qt::Key_Backtab).value(), 61);
+        QCOMPARE(androidKeycode(Qt::Key_Enter).value(), 66);
+        QCOMPARE(androidKeycode(Qt::Key_Insert).value(), 124);
+        QCOMPARE(androidKeycode(Qt::Key_Delete).value(), 112);
+        QCOMPARE(androidKeycode(Qt::Key_Home).value(), 122);
+        QCOMPARE(androidKeycode(Qt::Key_End).value(), 123);
+        QCOMPARE(androidKeycode(Qt::Key_Left).value(), 21);
+        QCOMPARE(androidKeycode(Qt::Key_Up).value(), 19);
+        QCOMPARE(androidKeycode(Qt::Key_Right).value(), 22);
+        QCOMPARE(androidKeycode(Qt::Key_Down).value(), 20);
+        QCOMPARE(androidKeycode(Qt::Key_PageUp).value(), 92);
+        QCOMPARE(androidKeycode(Qt::Key_PageDown).value(), 93);
+        QCOMPARE(androidKeycode(Qt::Key_Space).value(), 62);
         QVERIFY(!androidKeycode(Qt::Key_CapsLock).has_value());
+        QVERIFY(!androidKeycode(Qt::Key_F13).has_value());
     }
 
     // mouse_bind is a POSITIONAL string: a wrong length or an unknown character silently rebinds
@@ -835,6 +928,14 @@ private slots:
         QCOMPARE(androidMetaState(Qt::ShiftModifier), 0x41);
         QCOMPARE(androidMetaState(Qt::ControlModifier), 0x3000);
         QCOMPARE(androidMetaState(Qt::ShiftModifier | Qt::AltModifier), 0x41 | 0x12);
+        QCOMPARE(androidMetaState(Qt::MetaModifier), 0x30000);
+        QCOMPARE(androidMetaState(Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier |
+                                  Qt::MetaModifier),
+                 0x33053);
+        QCOMPARE(androidMetaState(Qt::KeypadModifier), 0);
+        QCOMPARE(androidMetaState(Qt::GroupSwitchModifier), 0);
+        QCOMPARE(androidMetaState(Qt::ShiftModifier | Qt::KeypadModifier), 0x41);
+        QCOMPARE(androidMetaState(Qt::ControlModifier | Qt::GroupSwitchModifier), 0x3000);
     }
 
     void coordinateMapping() {
@@ -844,6 +945,12 @@ private slots:
         QCOMPARE(mapToVideo({800, 600}, {800, 600}, {1920, 1080}), QPoint(1919, 1079));
         QCOMPARE(mapToVideo({-5, -5}, {800, 600}, {1920, 1080}), QPoint(0, 0));
         QCOMPARE(mapToVideo({10, 10}, {0, 0}, {1920, 1080}), QPoint(0, 0));  // degenerate widget
+
+        constexpr int max = std::numeric_limits<int>::max();
+        constexpr int min = std::numeric_limits<int>::min();
+        QCOMPARE(mapToVideo({max, min}, {2, 2}, {1920, 1080}), QPoint(1919, 0));
+        QCOMPARE(mapToVideo({min, max}, {2, 2}, {1920, 1080}), QPoint(0, 1079));
+        QCOMPARE(mapToVideo({min + 1, min + 1}, {2, 2}, {1920, 1080}), QPoint(0, 0));
     }
 
 
@@ -936,12 +1043,52 @@ private slots:
         QVERIFY(indexZip(badLocal).entries.isEmpty());
     }
 
+    void zipIndexBoundsEntriesByDirectorySize_data() {
+        QTest::addColumn<bool>("twoEntries");
+        QTest::addColumn<int>("lastEntryBytes");
+
+        QTest::newRow("first-header") << false << 45;
+        QTest::newRow("first-name") << false << 47;
+        QTest::newRow("second-header") << true << 45;
+        QTest::newRow("second-name") << true << 47;
+    }
+
+    void zipIndexBoundsEntriesByDirectorySize() {
+        QFETCH(bool, twoEntries);
+        QFETCH(int, lastEntryBytes);
+
+        QList<ZipFile> files = {{"desc.txt", "1080 360 60\n"}};
+        if (twoEntries) files.append(ZipFile{"a.png", "png"});
+        QByteArray zip = buildZip(files);
+        constexpr int headerSize = 46;
+        const int precedingBytes = twoEntries ? headerSize + int(files.first().name.size()) : 0;
+        QByteArray declaredSize;
+        put(declaredSize, precedingBytes + lastEntryBytes, 4);
+        zip.replace(zip.size() - 22 + 12, 4, declaredSize);
+
+        const ZipIndex idx = indexZip(zip);
+        QVERIFY(!idx.error.isEmpty());
+        QVERIFY(idx.entries.isEmpty());
+    }
+
     void zipEntryNamesStayInside() {
         for (const char *ok : {"desc.txt", "part0/", "part0/00001.png", "a..b/c"})
             QVERIFY2(zipEntryNameIsSafe(QString::fromLatin1(ok)), ok);
         for (const char *bad : {"", "/etc/passwd", "../x", "part0/../../x", "..", "a\\b",
                                 "C:/x", "a.png:stream"})
             QVERIFY2(!zipEntryNameIsSafe(QString::fromLatin1(bad)), bad);
+    }
+
+    void bootAnimSearchPathOrder() {
+        // The first path present wins.
+        const QStringList expected{
+            QStringLiteral("/product/media/bootanimation.zip"),
+            QStringLiteral("/oem/media/bootanimation.zip"),
+            QStringLiteral("/system/media/bootanimation.zip"),
+            QStringLiteral("/system/product/media/bootanimation.zip"),
+            QStringLiteral("/data/local/bootanimation.zip"),
+        };
+        QCOMPARE(bootAnimSearchPaths(), expected);
     }
 
     void bootAnimDescParsing() {
@@ -960,6 +1107,45 @@ private slots:
         QCOMPARE(d.parts[1].pause, 15);
         QCOMPARE(d.parts[1].dir, QStringLiteral("part1"));
         QVERIFY(!parseBootAnimDesc(QStringLiteral("garbage")).valid());
+    }
+
+    void bootAnimDescInvalidPart_data() {
+        QTest::addColumn<QString>("part");
+        QTest::newRow("nonnumeric-count") << QStringLiteral("p invalid 0 damaged\n");
+        QTest::newRow("overflowing-count") << QStringLiteral("p 2147483648 0 damaged\n");
+        QTest::newRow("negative-count") << QStringLiteral("p -1 0 damaged\n");
+        QTest::newRow("nonnumeric-pause") << QStringLiteral("p 1 invalid damaged\n");
+        QTest::newRow("overflowing-pause") << QStringLiteral("p 1 2147483648 damaged\n");
+        QTest::newRow("negative-pause") << QStringLiteral("p 1 -1 damaged\n");
+        QTest::newRow("short-part") << QStringLiteral("p 1 0\n");
+        QTest::newRow("missing-count") << QStringLiteral("p  0 damaged\n");
+        QTest::newRow("missing-pause") << QStringLiteral("p 1  damaged\n");
+        QTest::newRow("count-suffix") << QStringLiteral("p 1extra 0 damaged\n");
+        QTest::newRow("pause-suffix") << QStringLiteral("p 1 0extra damaged\n");
+        QTest::newRow("split-count") << QStringLiteral("p 1\n2 0 damaged\n");
+        QTest::newRow("split-pause") << QStringLiteral("p 1 0\n2 damaged\n");
+    }
+
+    void bootAnimDescInvalidPart() {
+        QFETCH(QString, part);
+        const QString header = QStringLiteral("1080 360 60\n");
+        const auto invalid = parseBootAnimDesc(header + part);
+        QVERIFY(!invalid.valid());
+        QVERIFY(invalid.parts.isEmpty());
+
+        const auto mixed = parseBootAnimDesc(header + QStringLiteral("p 0 0 loop\n") + part
+                                            + QStringLiteral("f 2 3 ending #ffffff 10 20\n"));
+        QVERIFY(mixed.valid());
+        QCOMPARE(mixed.parts.size(), 2);
+        QCOMPARE(mixed.parts[0].dir, QStringLiteral("loop"));
+        QCOMPARE(mixed.parts[0].count, 0);
+        QCOMPARE(mixed.parts[0].pause, 0);
+        QCOMPARE(bootAnimPartStep(mixed.parts[0], 1, false, false), PartStep::Repeat);
+        QCOMPARE(bootAnimPartStep(mixed.parts[0], 1, false, true), PartStep::Advance);
+        QCOMPARE(mixed.parts[1].type, QChar('f'));
+        QCOMPARE(mixed.parts[1].dir, QStringLiteral("ending"));
+        QCOMPARE(mixed.parts[1].count, 2);
+        QCOMPARE(mixed.parts[1].pause, 3);
     }
 
     void bootAnimDescTabSeparators() {

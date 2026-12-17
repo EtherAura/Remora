@@ -21,6 +21,15 @@ static QStringList splitList(const QString &s) {
     return s.split(QLatin1Char(' '), Qt::SkipEmptyParts);
 }
 
+static std::optional<bool> parseBool(const QVariant &value) {
+    const QString text = value.toString().trimmed();
+    if (text == QLatin1String("1") || text.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0)
+        return true;
+    if (text == QLatin1String("0") || text.compare(QLatin1String("false"), Qt::CaseInsensitive) == 0)
+        return false;
+    return std::nullopt;
+}
+
 // Input device names contain spaces ("Keychron K8 Pro Keyboard"), so the space-separated form the
 // token lists above use cannot carry them: every multi-word name split back into one bogus entry
 // per word, and the picker then showed those fragments as stale "not connected" rows. A newline is
@@ -87,6 +96,17 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
     const auto readGroup = [&](const QString &group) {
         s.beginGroup(group);
         const auto has = [&](const char *k) { return s.contains(k); };
+        const auto readInt = [&](const char *key, std::optional<int> &field) {
+            // Parse INI text at int width so values outside that range are rejected.
+            bool ok = false;
+            const int value = s.value(key).toString().toInt(&ok);
+            if (ok)
+                field = value;
+        };
+        const auto readBool = [&](const char *key, std::optional<bool> &field) {
+            if (const auto value = parseBool(s.value(key)))
+                field = *value;
+        };
         if (has("backend")) {
             const QString raw = s.value("backend").toString();
             c.backend.backend = backendFromString(raw);
@@ -99,17 +119,17 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("data_dir")) c.backend.dataDir = s.value("data_dir").toString();
         if (has("data_base_dir")) c.backend.dataBaseDir = s.value("data_base_dir").toString();
         if (has("data_sync_dir")) c.backend.dataSyncDir = s.value("data_sync_dir").toString();
-        if (has("host_adb_port")) c.backend.hostAdbPort = s.value("host_adb_port").toInt();
+        readInt("host_adb_port", c.backend.hostAdbPort);
         if (has("adb_bind")) c.backend.adbBindAddress = s.value("adb_bind").toString().trimmed();
         if (has("guest_accel")) c.backend.guestAccel = s.value("guest_accel").toString().trimmed();
-        if (has("guest_memory_mb")) c.backend.guestMemoryMb = s.value("guest_memory_mb").toInt();
-        if (has("guest_cpus")) c.backend.guestCpus = s.value("guest_cpus").toInt();
-        if (has("width")) c.display.width = s.value("width").toInt();
-        if (has("height")) c.display.height = s.value("height").toInt();
-        if (has("dpi")) c.display.dpi = s.value("dpi").toInt();
-        if (has("fps")) c.display.fps = s.value("fps").toInt();
-        if (has("max_fps")) c.display.maxFps = s.value("max_fps").toInt();
-        if (has("use_memfd")) c.display.useMemfd = s.value("use_memfd").toBool();
+        readInt("guest_memory_mb", c.backend.guestMemoryMb);
+        readInt("guest_cpus", c.backend.guestCpus);
+        readInt("width", c.display.width);
+        readInt("height", c.display.height);
+        readInt("dpi", c.display.dpi);
+        readInt("fps", c.display.fps);
+        readInt("max_fps", c.display.maxFps);
+        readBool("use_memfd", c.display.useMemfd);
         if (has("timezone")) c.display.timezone = s.value("timezone").toString();
         // animator_scale / window_animation_scale / transition_animation_scale are RETIRED keys:
         // Remora no longer pins the animation durations, so Developer options owns them. An old
@@ -133,24 +153,24 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("va_driver")) c.gpu.vaDriver = s.value("va_driver").toString();
         if (has("camera_devices"))
             c.input.cameraDevices = splitList(s.value("camera_devices").toString());
-        if (has("cpufreq_topology")) c.input.cpufreqTopology = s.value("cpufreq_topology").toBool();
-        if (has("venus")) c.gpu.venus = s.value("venus").toBool();
+        readBool("cpufreq_topology", c.input.cpufreqTopology);
+        readBool("venus", c.gpu.venus);
         if (has("venus_socket_dir")) c.gpu.venusSocketDir = s.value("venus_socket_dir").toString();
         if (has("venus_lib_dir")) c.gpu.venusLibDir = s.value("venus_lib_dir").toString();
         if (has("venus_server")) c.gpu.venusServerPath = s.value("venus_server").toString();
         if (has("image_tag")) c.image.imageTag = s.value("image_tag").toString();
         if (has("features")) c.image.features = splitList(s.value("features").toString());
-        if (has("android_version")) c.image.androidVersion = s.value("android_version").toInt();
+        readInt("android_version", c.image.androidVersion);
         if (has("build_host")) c.image.buildHost = s.value("build_host").toString();
         if (has("source_host")) c.image.sourceHost = s.value("source_host").toString();
         if (has("build_dir")) c.image.buildDir = s.value("build_dir").toString();
         if (has("source_tree")) c.image.sourceTree = s.value("source_tree").toString();
         if (has("source_kind")) c.image.sourceKind = s.value("source_kind").toString();
-        if (has("source_pinned")) c.image.sourcePinned = s.value("source_pinned").toBool();
-        if (has("build_nice")) c.image.buildNice = s.value("build_nice").toInt();
-        if (has("build_jobs")) c.image.buildJobs = s.value("build_jobs").toInt();
-        if (has("build_mem_gib")) c.image.buildMemGiB = s.value("build_mem_gib").toInt();
-        if (has("soong_mem_gib")) c.image.soongMemGiB = s.value("soong_mem_gib").toInt();
+        readBool("source_pinned", c.image.sourcePinned);
+        readInt("build_nice", c.image.buildNice);
+        readInt("build_jobs", c.image.buildJobs);
+        readInt("build_mem_gib", c.image.buildMemGiB);
+        readInt("soong_mem_gib", c.image.soongMemGiB);
         if (has("source_repo")) c.image.sourceRepo = s.value("source_repo").toString();
         if (has("source_ref")) c.image.sourceRef = s.value("source_ref").toString();
         if (has("built_commit")) c.image.builtCommit = s.value("built_commit").toString();
@@ -162,7 +182,7 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
             c.image.sourcePatches =
                 canonicalPatchKeys(splitList(s.value("source_patches").toString()));
         if (has("arch_variant")) c.image.archVariant = s.value("arch_variant").toString();
-        if (has("google_play")) c.image.googlePlay = s.value("google_play").toBool();
+        readBool("google_play", c.image.googlePlay);
         if (has("play_terms")) c.image.playTerms = s.value("play_terms").toString();
         if (has("addons")) c.image.addons = splitList(s.value("addons").toString());
         if (has("output_dir")) c.image.outputDir = s.value("output_dir").toString();
@@ -174,13 +194,12 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("macvlan_gateway"))
             c.network.macvlanGateway = s.value("macvlan_gateway").toString();
         if (has("macvlan_range")) c.network.macvlanRange = s.value("macvlan_range").toString();
-        if (has("macvlan_host_route"))
-            c.network.macvlanHostRoute = s.value("macvlan_host_route").toBool();
+        readBool("macvlan_host_route", c.network.macvlanHostRoute);
         if (has("macvlan_shim_ip")) c.network.macvlanShimIp = s.value("macvlan_shim_ip").toString();
         if (has("dns")) c.network.dns = splitList(s.value("dns").toString());
         if (has("proxy_type")) c.network.proxyType = s.value("proxy_type").toString();
         if (has("proxy_host")) c.network.proxyHost = s.value("proxy_host").toString();
-        if (has("proxy_port")) c.network.proxyPort = s.value("proxy_port").toInt();
+        readInt("proxy_port", c.network.proxyPort);
         // THE PRE-CUTOVER LEGACY-KEY READ-FALLBACKS ARE GONE (bd remora-28ix.4 step 4).
         // They loaded a legacy key when the new one was absent, and save() rewrote the profile to
         // the new spelling — so any profile written since the rename already carries the new names
@@ -191,56 +210,53 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("mouse_bind")) c.input.mouseBind = s.value("mouse_bind").toString();
         if (has("shortcut_mod")) c.input.shortcutMod = commaJoined(s.value("shortcut_mod"));
         if (has("key_bind")) c.input.keyBind = commaJoined(s.value("key_bind"));
-        if (has("pip_width")) c.mirror.pipWidth = s.value("pip_width").toInt();
-        if (has("pip_height")) c.mirror.pipHeight = s.value("pip_height").toInt();
+        readInt("pip_width", c.mirror.pipWidth);
+        readInt("pip_height", c.mirror.pipHeight);
         if (has("kbd_identity")) c.input.kbdIdentity = s.value("kbd_identity").toString();
         if (has("shared_inputs")) c.input.sharedInputs = splitNames(s.value("shared_inputs").toString());
         if (has("video_bit_rate")) c.mirror.videoBitRate = s.value("video_bit_rate").toString();
-        if (has("audio")) c.mirror.audio = s.value("audio").toBool();
+        readBool("audio", c.mirror.audio);
         if (has("video_codec")) c.mirror.videoCodec = s.value("video_codec").toString();
-        if (has("hw_decode")) c.mirror.hwDecode = s.value("hw_decode").toBool();
-        if (has("host_encode")) c.mirror.hostEncode = s.value("host_encode").toBool();
-        if (has("host_decode")) c.mirror.hostDecode = s.value("host_decode").toBool();
+        readBool("hw_decode", c.mirror.hwDecode);
+        readBool("host_encode", c.mirror.hostEncode);
+        readBool("host_decode", c.mirror.hostDecode);
         // mirror_server_path is RETIRED (bd remora-28ix.5): the v1 jar path is deleted; the
         // device half is the agent the image bakes. Old values are read by nobody and rewritten
         // by nobody.
-        if (has("host_encode_max_size"))
-            c.mirror.hostEncodeMaxSize = s.value("host_encode_max_size").toInt();
-        if (has("max_size")) c.mirror.maxSize = s.value("max_size").toInt();
+        readInt("host_encode_max_size", c.mirror.hostEncodeMaxSize);
+        readInt("max_size", c.mirror.maxSize);
         // audio_codec / audio_buffer are RETIRED keys — the mirror plays opus and nothing ever
         // emitted either. audio_gain is a RETIRED key — the quiet capture it compensated for is
         // fixed.
-        if (has("fullscreen_separate_display")) c.mirror.fullscreenSeparateDisplay = s.value("fullscreen_separate_display").toBool();
+        readBool("fullscreen_separate_display", c.mirror.fullscreenSeparateDisplay);
         if (has("fullscreen_display")) c.mirror.fullscreenDisplay = s.value("fullscreen_display").toString();
         if (has("fullscreen_app")) c.mirror.fullscreenApp = s.value("fullscreen_app").toString();
-        if (has("desktop_new_window")) c.mirror.desktopNewWindow = s.value("desktop_new_window").toBool();
-        if (has("desktop_menu")) c.integration.desktopMenu = s.value("desktop_menu").toBool();
+        readBool("desktop_new_window", c.mirror.desktopNewWindow);
+        readBool("desktop_menu", c.integration.desktopMenu);
         if (has("app_modes")) c.integration.appModes = splitList(s.value("app_modes").toString());
-        if (has("auto_update_apps")) c.integration.autoUpdateApps = s.value("auto_update_apps").toBool();
-        if (has("auto_update_hours")) c.integration.autoUpdateHours = s.value("auto_update_hours").toInt();
+        readBool("auto_update_apps", c.integration.autoUpdateApps);
+        readInt("auto_update_hours", c.integration.autoUpdateHours);
         if (has("arm_apps")) c.integration.armApps = splitList(s.value("arm_apps").toString());
-        if (has("arm_guard")) c.integration.armGuard = s.value("arm_guard").toBool();
+        readBool("arm_guard", c.integration.armGuard);
         if (has("shared_folders"))
             c.integration.sharedFolders = splitList(s.value("shared_folders").toString());
         if (has("companion_apps"))
             c.integration.companionApps = splitList(s.value("companion_apps").toString());
         if (has("freeform_display")) c.mirror.freeformDisplay = s.value("freeform_display").toString();
-        if (has("window_width")) c.mirror.windowWidth = s.value("window_width").toInt();
-        if (has("window_height")) c.mirror.windowHeight = s.value("window_height").toInt();
-        if (has("window_x")) c.mirror.windowX = s.value("window_x").toInt();
-        if (has("window_y")) c.mirror.windowY = s.value("window_y").toInt();
+        readInt("window_width", c.mirror.windowWidth);
+        readInt("window_height", c.mirror.windowHeight);
+        readInt("window_x", c.mirror.windowX);
+        readInt("window_y", c.mirror.windowY);
         // window_borderless is a RETIRED key — the desktop owns the mirror's frame now.
-        if (has("window_fullscreen"))
-            c.mirror.windowFullscreen = s.value("window_fullscreen").toBool();
+        readBool("window_fullscreen", c.mirror.windowFullscreen);
         if (has("mirror_extra")) c.mirror.extra = splitList(s.value("mirror_extra").toString());
-        if (has("use_overlayfs")) c.advanced.useOverlayfs = s.value("use_overlayfs").toBool();
+        readBool("use_overlayfs", c.advanced.useOverlayfs);
         // multi_audio_focus is a RETIRED key — independent audio is unconditional now.
-        if (has("use_codec2")) c.advanced.useCodec2 = s.value("use_codec2").toBool();
-        if (has("auto_sleep_minutes"))
-            c.advanced.autoSleepMinutes = s.value("auto_sleep_minutes").toInt();
+        readBool("use_codec2", c.advanced.useCodec2);
+        readInt("auto_sleep_minutes", c.advanced.autoSleepMinutes);
         if (has("ro_overrides")) c.advanced.roOverrides = splitList(s.value("ro_overrides").toString());
         if (has("root_hiding")) c.advanced.rootHiding = s.value("root_hiding").toString();
-        if (has("play_spoof")) c.advanced.playSpoof = s.value("play_spoof").toBool();
+        readBool("play_spoof", c.advanced.playSpoof);
         if (has("denylist_packages"))
             c.advanced.denylistPackages = splitList(s.value("denylist_packages").toString());
         s.endGroup();
@@ -313,7 +329,10 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wInt("max_fps", c.display.maxFps);
     wBool("use_memfd", c.display.useMemfd);
     wStr("timezone", c.display.timezone);
-    if (c.gpu.mode) s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
+    // An unrecognised instance mode can coexist with a valid inherited mode. An explicit
+    // correction clears the diagnostic so the selected valid mode is saved instead.
+    if (c.gpu.unrecognisedMode) s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
+    else if (c.gpu.mode) s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
     else s.remove("gpu_mode");
     wStr("gpu_node", c.gpu.gpuNode);
     wStr("gpu_driver", c.gpu.gpuDriver);

@@ -409,6 +409,37 @@ GuestChip guestRunnerChip(bool running, const QString &failedStep, const QString
             tip};
 }
 
+QString guestStatusText(const GuestVm::Status &st, const QString &imageDir, const QString &stateDir) {
+    const QString dir = QDir::toNativeSeparators(stateDir);
+    QString text =
+        QStringLiteral("guest:   ") +
+        (st.running ? QStringLiteral("running (%1, pid %2, ssh on 127.0.0.1:%3)")
+                          .arg(st.accel)
+                          .arg(st.pid)
+                          .arg(st.sshPort)
+                    : QStringLiteral("stopped")) +
+        QStringLiteral("\nimage:   ") +
+        (st.shipped ? st.image
+                    : QStringLiteral("not installed (expected in %1)")
+                          .arg(QDir::toNativeSeparators(imageDir))) +
+        QStringLiteral("\nstate:   ") + dir +
+        (st.provisioned ? QString() : QStringLiteral(" (nothing provisioned yet)")) +
+        QLatin1Char('\n');
+    // A guest that runs now is not explained by an old failure. The record is one line each, but
+    // it is read from a file: a stray line break must not break the layout.
+    const QString step = st.failedStep.simplified();
+    if (st.running || step.isEmpty()) return text;
+    const QString reason = st.failureReason.simplified();
+    const QString sep(QDir::separator());
+    text += QStringLiteral("last start failed: ") + step +
+            (reason.isEmpty() ? QString() : QStringLiteral(": ") + reason) + QLatin1Char('\n');
+    text += QStringLiteral("         Linux console log: %1%2console.log\n"
+                           "         `remora guest diagnose` writes a report for a bug to "
+                           "%1%2diagnose.txt\n")
+                .arg(dir, sep);
+    return text;
+}
+
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
     if (sp_.localOs() == LocalOs::Windows) {
         if (sp_.findExecutable(QStringLiteral("ssh")).isEmpty())

@@ -33,8 +33,11 @@ BootAnimDesc parseBootAnimDesc(const QString &descTxt) {
         if (tok.size() >= 4 && tok[0].size() == 1 && tok[0][0].isLetter()) {
             BootAnimPart p;
             p.type = tok[0][0];
-            p.count = tok[1].toInt();
-            p.pause = tok[2].toInt();
+            bool countOk = false;
+            bool pauseOk = false;
+            p.count = tok[1].toInt(&countOk);
+            p.pause = tok[2].toInt(&pauseOk);
+            if (!countOk || !pauseOk || p.count < 0 || p.pause < 0) continue;
             p.dir = tok[3];
             d.parts << p;
         }
@@ -109,17 +112,18 @@ ZipIndex indexZip(QByteArrayView zip) {
     const quint32 cdOffset = le(zip, eocd + 16, 4);
     if (count == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF)
         return fail(QStringLiteral("ZIP64 archive"));
-    if (qint64(cdOffset) + cdSize > eocd) return fail(QStringLiteral("central directory out of range"));
+    const qint64 cdEnd = qint64(cdOffset) + cdSize;
+    if (cdEnd > eocd) return fail(QStringLiteral("central directory out of range"));
     qint64 at = cdOffset;
     for (quint32 i = 0; i < count; ++i) {
-        if (at + 46 > eocd || le(zip, at, 4) != 0x02014b50)
+        if (at + 46 > cdEnd || le(zip, at, 4) != 0x02014b50)
             return fail(QStringLiteral("central directory entry %1 is damaged").arg(i));
         const quint32 flags = le(zip, at + 8, 2);
         const quint32 csize = le(zip, at + 20, 4);
         const quint32 nameLen = le(zip, at + 28, 2);
         const qint64 next = at + 46 + nameLen + le(zip, at + 30, 2) + le(zip, at + 32, 2);
         const quint32 local = le(zip, at + 42, 4);
-        if (next > eocd) return fail(QStringLiteral("central directory entry %1 is damaged").arg(i));
+        if (next > cdEnd) return fail(QStringLiteral("central directory entry %1 is damaged").arg(i));
         if (csize == 0xFFFFFFFF || local == 0xFFFFFFFF) return fail(QStringLiteral("ZIP64 archive"));
         const QByteArrayView rawName = zip.sliced(at + 46, nameLen);
         ZipEntry e;

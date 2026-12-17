@@ -93,9 +93,11 @@ QVector<PrereqResult> checkReadiness(Backend target, const HostCapabilities &cap
     // where the deployed image is known.
 
     if (target == Backend::Bare && caps.localOs != LocalOs::Unix) {
-        // The local Docker and ashmem remedies only apply on a Linux client.
+        // The probe did not scan a local Docker host on this client.
         add("bare_linux", "Linux kernel for backend=bare", false, bareNeedsLinuxMessage());
-    } else if (target == Backend::Bare) {
+        return out;
+    }
+    if (target == Backend::Bare) {
         add("docker_group", "user in the 'docker' group", caps.inDockerGroup,
             "sudo usermod -aG docker $USER, then re-login");
         // Membership is not a daemon. With docker stopped, or DOCKER_HOST naming a socket that is

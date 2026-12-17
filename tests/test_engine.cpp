@@ -6,7 +6,9 @@
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QtTest>
@@ -73,6 +75,7 @@ public:
     int officialFetches = 0;
     bool guestImageStale = false;  // ssh-side tag points at different content than the local tag
     bool startOk = false, runOk = true, netfixOk = true, sshOk = true, dockerOk = true;
+    std::optional<ProcResult> sshProbeResult, remoteDockerProbeResult;
     bool scpOk = true;  // remote host-prereqs staging (bd remora-4ei.88): a failed push must stop
     QString localPs, guestPs;
     QString dockerDown;  // non-empty: local `docker ps` fails with this on stderr (daemon down)
@@ -666,7 +669,9 @@ private:
     }
     ProcResult ssh(const QString &remote) {
         auto R = [](int rc, QString out = {}, QString err = {}) { return ProcResult{rc, out, err}; };
-        if (remote == "echo ok") return sshOk ? R(0, "ok\n") : R(1);
+        if (remote == "echo ok") return sshProbeResult.value_or(sshOk ? R(0, "ok\n") : R(1));
+        if (remote == "docker info >/dev/null 2>&1 && echo ok" && remoteDockerProbeResult)
+            return *remoteDockerProbeResult;
         if (remote.contains("State.Status"))
             return R(0, containerExit.isEmpty() ? "running 0\n" : containerExit + "\n");
         if (!containerExit.isEmpty() && remote.contains("docker exec"))
@@ -737,6 +742,16 @@ static bool holds(const QString &folder, const QString &name) {
 class StartMenuFake : public Spawner {
 public:
     QString listApps = QStringLiteral(" * App A  com.a\n - App B  com.b\n");
+    QByteArray appAPng = QByteArray::fromHex(
+        "89504e470d0a1a0a0000000d49484452000000c0000000c001000000007aa751"
+        "aa0000001c49444154789cedc13101000000c2a0f54f6d0d0fa000000000e0d7"
+        "0012c00001d2c1acbe0000000049454e44ae426082");
+    qint64 appABytesWritten = -1;
+    int listRc = 0;
+    int stageRc = 0;
+    int renderRc = 0;
+    int pullRc = 0;
+    QString renderOut = QStringLiteral("OK com.a\nOK com.b\n");
     QStringList calls;
     QVector<Shortcut> links;
     int waits = 0;
@@ -745,17 +760,20 @@ public:
                    const LineSink &) override {
         calls << argv.join(QLatin1Char(' '));
         if (argv.contains(QStringLiteral("--list-apps")))
-            return {0, emptyListsFirst-- > 0 ? QString() : listApps, {}};
+            return {listRc, emptyListsFirst-- > 0 ? QString() : listApps, {}};
+        if (argv.value(0) == QStringLiteral("adb") &&
+            argv.value(4).startsWith(QStringLiteral("mkdir -p /data/local/tmp/remora-icons")))
+            return {stageRc, {}, {}};
         if (argv.value(0) == QStringLiteral("adb") && argv.value(4).contains("IconDump"))
-            return {0, QStringLiteral("OK com.a\nOK com.b\n"), {}};
+            return {renderRc, renderOut, {}};
         if (argv.value(0) == QStringLiteral("adb") && argv.value(3) == QStringLiteral("pull")) {
             const QString dir = argv.value(5) + QStringLiteral("/remora-icons");
             QDir().mkpath(dir);
             QFile a(dir + QStringLiteral("/com.a.png"));
-            if (a.open(QIODevice::WriteOnly))
-                a.write(QByteArray("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\xc0\0\0\0\xc0png", 27));
+            appABytesWritten = a.open(QIODevice::WriteOnly) ? a.write(appAPng) : -1;
             QFile b(dir + QStringLiteral("/com.b.png"));
             if (b.open(QIODevice::WriteOnly)) b.close();
+            return {pullRc, {}, {}};
         }
         return {0, {}, {}};
     }
@@ -969,7 +987,10 @@ struct MesaTailSetup {
     bool prereqsBuilt = false;   // libdrm.so + libva's generated header already in out/
     bool doBuildScript = true;   // source-build/do-build.sh exists (absent = the cp fails)
     bool publicRelease = false;
+    bool withMesaSource = true;
     int stageRc = 0, builderRc = 0, moduleRc = 0;
+    int inspectRc = 0;
+    QByteArray inspectOut;
     bool moduleMakesNothing = false;  // module build exits 0 but installs nothing
 };
 static void writeExec(const QString &path, const QByteArray &body) {
@@ -1013,6 +1034,12 @@ static MesaTailRun runMesaTail(const QString &dir, const MesaTailSetup &s) {
     rcFile("stage-rc", s.stageRc);
     rcFile("build-rc", s.builderRc);
     rcFile("module-rc", s.moduleRc);
+    rcFile("inspect-rc", s.inspectRc);
+    {
+        QFile f(fake + QStringLiteral("/inspect-out"));
+        if (!f.open(QIODevice::WriteOnly) || f.write(s.inspectOut) != s.inspectOut.size())
+            return r;
+    }
     // The real stage-features.sh refuses Mesa staging without its payload; so does the fake.
     writeExec(sb + QStringLiteral("/stage-features.sh"),
               "#!/bin/sh\necho \"STAGE mesa=${WITH_MESA_SOURCE:-false}\" >> \"$FAKE_DIR/../log\"\n"
@@ -1020,10 +1047,13 @@ static MesaTailRun runMesaTail(const QString &dir, const MesaTailSetup &s) {
               "exit 1; fi\nexit \"$(cat \"$FAKE_DIR/stage-rc\")\"\n");
     writeExec(sb + QStringLiteral("/assemble-image.sh"),
               "#!/bin/sh\necho ASSEMBLE >> \"$FAKE_DIR/../log\"\n");
+    writeExec(bin + QStringLiteral("/git"),
+              "#!/bin/sh\necho PATCH-STATE >> \"$FAKE_DIR/../log\"\necho fixture-head\n");
     writeExec(bin + QStringLiteral("/docker"),
               QStringLiteral(
                   "#!/bin/sh\nL=\"$FAKE_DIR/../log\"\ncase \"$1\" in\n"
-                  "image) exit 0 ;;\n"
+                  "image) echo BUILDER-INSPECT >> \"$L\"; cat \"$FAKE_DIR/inspect-out\"; "
+                  "exit \"$(cat \"$FAKE_DIR/inspect-rc\")\" ;;\n"
                   "build) echo BUILDER-BUILD >> \"$L\"; exit \"$(cat \"$FAKE_DIR/build-rc\")\" ;;\n"
                   "run) case \"$*\" in\n"
                   "  *--module*) echo \"MODULE-BUILD $*\" >> \"$L\"; "
@@ -1038,7 +1068,8 @@ static MesaTailRun runMesaTail(const QString &dir, const MesaTailSetup &s) {
     plan.sourceBuildDir = sb;
     plan.builtTag = QStringLiteral("remora24:x86_64-src");
     plan.androidVersion = 17;
-    plan.withAgent = plan.withMesaSource = true;
+    plan.withAgent = true;
+    plan.withMesaSource = s.withMesaSource;
     plan.publicRelease = s.publicRelease;
     auto noVendor = [](const QString &) { return QList<QPair<QString, QByteArray>>(); };
     const QStringList steps = sourceBuildSteps(plan, noVendor);
@@ -1052,6 +1083,9 @@ static MesaTailRun runMesaTail(const QString &dir, const MesaTailSetup &s) {
     env.insert(QStringLiteral("PATH"), bin + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
     env.insert(QStringLiteral("FAKE_DIR"), fake);
     env.insert(QStringLiteral("HOME"), dir);
+    env.remove(QStringLiteral("RP_E"));
+    env.insert(QStringLiteral("RP_C"), QStringLiteral("fixture|project|fingerprint"));
+    env.remove(QStringLiteral("WITH_MESA_SOURCE"));
     p.setProcessEnvironment(env);
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), sourceBuildCommand(steps.mid(first))});
@@ -1235,6 +1269,46 @@ static RemoraConfig withDataDir(const QString &dataDir,
 class TestEngine : public QObject {
     Q_OBJECT
 private slots:
+    void remoteReadinessProbeRequiresSuccessAndMarker_data() {
+        QTest::addColumn<bool>("testSsh");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("out");
+        QTest::addColumn<bool>("passes");
+
+        for (const bool testSsh : {true, false}) {
+            const QByteArray stage = testSsh ? "ssh-" : "docker-";
+            QTest::newRow(stage + "nonzero") << testSsh << 1 << QStringLiteral("ok\n") << false;
+            QTest::newRow(stage + "timeout") << testSsh << 124 << QStringLiteral("ok\n") << false;
+            QTest::newRow(stage + "empty") << testSsh << 0 << QString() << false;
+            QTest::newRow(stage + "partial") << testSsh << 0 << QStringLiteral("o") << false;
+            QTest::newRow(stage + "longer") << testSsh << 0 << QStringLiteral("okay\n") << false;
+            QTest::newRow(stage + "multiline") << testSsh << 0 << QStringLiteral("ok\nextra\n")
+                                                << false;
+            QTest::newRow(stage + "success") << testSsh << 0 << QStringLiteral("ok\n") << true;
+        }
+    }
+
+    void remoteReadinessProbeRequiresSuccessAndMarker() {
+        QFETCH(bool, testSsh);
+        QFETCH(int, rc);
+        QFETCH(QString, out);
+        QFETCH(bool, passes);
+
+        FakeSpawner sp;
+        (testSsh ? sp.sshProbeResult : sp.remoteDockerProbeResult) = ProcResult{rc, out, {}};
+        const auto caps = probeCapabilities(Backend::Remote, kStoreHost, sp, ImageStoreQuery::Ask);
+        const bool sshPasses = !testSsh || passes;
+        const auto rows = checkReadiness(Backend::Remote, caps);
+        for (const QString &key : {QStringLiteral("ssh_remote"), QStringLiteral("remote_docker")}) {
+            const auto row = std::find_if(rows.cbegin(), rows.cend(),
+                                          [&](const PrereqResult &r) { return r.key == key; });
+            QVERIFY(row != rows.cend());
+            QCOMPARE(row->ok, key == QLatin1String("ssh_remote") ? sshPasses : passes);
+        }
+        QCOMPARE(hasCall(sp, "docker info >/dev/null 2>&1 && echo ok"), sshPasses);
+        QCOMPARE(hasCall(sp, "docker info --format"), passes);
+    }
+
     // The readiness display asks the TARGET daemon, once, with a deadline, and only once that
     // daemon answered: locally for bare, over ssh for remote.
     void imageStoreProbeAsksTargetDaemon() {
@@ -1400,6 +1474,53 @@ private slots:
         QVERIFY2(r.out.contains(QStringLiteral("REMORA_MESA_OUT=%1/sb/features/mesa_source/lib64")
                                     .arg(dir.path())),
                  qPrintable(r.out));
+    }
+
+    void sourceBuilderSelection_data() {
+        QTest::addColumn<QByteArray>("inspectOut");
+        QTest::addColumn<int>("inspectRc");
+        QTest::addColumn<int>("builderRc");
+        QTest::addColumn<bool>("rebuild");
+        QTest::newRow("exact") << QByteArray("2\n") << 0 << 0 << false;
+        QTest::newRow("exact-unterminated") << QByteArray("2") << 0 << 0 << false;
+        QTest::newRow("failed-inspect") << QByteArray("2\n") << 1 << 0 << true;
+        QTest::newRow("empty") << QByteArray() << 0 << 0 << true;
+        QTest::newRow("longer") << QByteArray("20\n") << 0 << 0 << true;
+        QTest::newRow("embedded-newline") << QByteArray("2\nextra\n") << 0 << 0 << true;
+        QTest::newRow("extra-line-ending") << QByteArray("2\n\n") << 0 << 0 << true;
+        QTest::newRow("failed-rebuild") << QByteArray("2\n") << 1 << 2 << true;
+    }
+
+    void sourceBuilderSelection() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QByteArray, inspectOut);
+        QFETCH(int, inspectRc);
+        QFETCH(int, builderRc);
+        QFETCH(bool, rebuild);
+        for (bool mesa : {false, true}) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            MesaTailSetup s;
+            s.withMesaSource = mesa;
+            s.inspectOut = inspectOut;
+            s.inspectRc = inspectRc;
+            s.builderRc = builderRc;
+            const MesaTailRun r = runMesaTail(dir.path(), s);
+            const QByteArray detail = (r.out + r.log).toUtf8();
+            const QStringList log = r.log.split(QLatin1Char('\n'));
+            QCOMPARE(log.count(QStringLiteral("BUILDER-INSPECT")), 1);
+            QCOMPARE(log.count(QStringLiteral("BUILDER-BUILD")), rebuild ? 1 : 0);
+            const bool fullBuild = !mesa && builderRc == 0;
+            const bool moduleBuild = mesa && builderRc == 0;
+            QVERIFY2(r.rc >= 0 && (r.rc == 0) == fullBuild, detail.constData());
+            QCOMPARE(r.log.contains(QLatin1String("MODULE-BUILD")), moduleBuild);
+            QCOMPARE(log.contains(QStringLiteral("FULL-BUILD")), fullBuild);
+            QCOMPARE(log.contains(QStringLiteral("ASSEMBLE")), fullBuild);
+            QCOMPARE(log.contains(QStringLiteral("PATCH-STATE")), fullBuild);
+            QCOMPARE(r.out.contains(QLatin1String("patch state recorded")), fullBuild);
+            if (mesa)
+                QCOMPARE(r.out.contains(QLatin1String("the builder image failed")), builderRc != 0);
+        }
     }
 
     // THE REGRESSION THE FIRST CANDIDATE HAD: a failed staging or a failed cp must stop the
@@ -3355,6 +3476,40 @@ private slots:
         QCOMPARE(rc.target, QStringLiteral("192.0.2.77:5556"));
     }
 
+    // A hand-written `macvlan_ip=` is a present empty string: it must resolve as unset (empty
+    // target, so the engine reads the IPAM address; no --ip), never ':5556' and '--ip ""'. A padded
+    // value is trimmed before it reaches the target or the argv.
+    void blankOrPaddedMacvlanIpIsUnsetOrTrimmed() {
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const auto cfgWith = [b](const QString &ip) {
+                RemoraConfig cfg;
+                cfg.network.networkMode = QStringLiteral("macvlan");
+                cfg.network.macvlanIp = ip;
+                if (b == Backend::Remote) cfg.backend.sshHost = QStringLiteral("me@dockerhost");
+                return cfg;
+            };
+            for (const QString &blank : {QString(), QStringLiteral(""), QStringLiteral("   "),
+                                         QStringLiteral(" \t\n ")}) {
+                const ResolvedConfig rc = resolve(cfgWith(blank), b);
+                QCOMPARE(rc.networkMode, QStringLiteral("macvlan"));
+                QVERIFY2(!rc.macvlanIp.has_value(), qPrintable(blank));
+                QVERIFY2(rc.target.isEmpty(), qPrintable(rc.target));
+                const QStringList argv = buildDockerRunArgv(rc);
+                QVERIFY2(!argv.contains(QStringLiteral("--ip")), qPrintable(argv.join(u' ')));
+            }
+            for (const QString &padded : {QStringLiteral(" 192.0.2.77 "),
+                                          QStringLiteral("\t192.0.2.77\n")}) {
+                const ResolvedConfig rc = resolve(cfgWith(padded), b);
+                QCOMPARE(rc.macvlanIp.value_or(QString()), QStringLiteral("192.0.2.77"));
+                QCOMPARE(rc.target, QStringLiteral("192.0.2.77:5556"));
+                const QStringList argv = buildDockerRunArgv(rc);
+                const qsizetype at = argv.indexOf(QStringLiteral("--ip"));
+                QVERIFY2(at >= 0 && at + 1 < argv.size(), qPrintable(argv.join(u' ')));
+                QCOMPARE(argv.at(at + 1), QStringLiteral("192.0.2.77"));
+            }
+        }
+    }
+
     // …and the defaults are untouched: bare stays bridged unless a profile asks otherwise.
     void bareDefaultsToBridgeStill() {
         SKIP_ON_WINDOWS(kBareHost);
@@ -3967,6 +4122,35 @@ private slots:
         QVERIFY(rep.contains(QLatin1String("unreachable")));
         QVERIFY(!hasCall(sp, "logcat"));
         QVERIFY(rep.contains(QLatin1String("## versions")));  // the rest still bundled
+    }
+
+    void doctorReportRemoteHostEncode_data() {
+        QTest::addColumn<bool>("explicitValue");
+        QTest::addColumn<bool>("enabled");
+        QTest::newRow("enabled") << true << true;
+        QTest::newRow("unset") << false << false;
+        QTest::newRow("disabled") << true << false;
+    }
+
+    void doctorReportRemoteHostEncode() {
+        QFETCH(bool, explicitValue);
+        QFETCH(bool, enabled);
+        FakeSpawner sp;
+        RemoraConfig cfg = withGuest();
+        cfg.gpu.mode = GpuMode::Host;
+        if (explicitValue) cfg.mirror.hostEncode = enabled;
+        const QString report = doctorReport(sp, cfg, Backend::Remote, QStringLiteral("default"));
+        const QString readiness = report.section(QStringLiteral("\n## readiness\n"), 1, 1)
+                                      .section(QStringLiteral("\n## versions\n"), 0, 0);
+        const auto rows = readiness.split(QLatin1Char('\n'));
+        QVERIFY(rows.contains(QStringLiteral("[  ok   ] remote host reachable over ssh")));
+        if (enabled) {
+            const QString refusal = bareOnlyFeaturesRefusal({QStringLiteral("host_encode=true")});
+            QVERIFY(rows.contains(QStringLiteral("[MISSING] no bare-only GPU settings "
+                                                 "(host_encode=true)  → ") + refusal));
+        } else {
+            QVERIFY(!readiness.contains(QStringLiteral("no bare-only GPU settings")));
+        }
     }
 
     // The auto-sleep idle signal: every local client on the target — mirror, splash, PIP, app and
@@ -6164,6 +6348,96 @@ private slots:
                  QStringLiteral("daily-driver-vm"));
     }
 
+    void windowsStartMenuIconCache_data() {
+        QTest::addColumn<int>("stageRc");
+        QTest::addColumn<int>("renderRc");
+        QTest::addColumn<int>("pullRc");
+        QTest::addColumn<QString>("renderOut");
+        QTest::addColumn<bool>("expectPull");
+        QTest::addColumn<bool>("expectConversion");
+        const QString exact = QStringLiteral("  OK com.a\r\n");
+        QTest::newRow("stage-failed") << 1 << 0 << 0 << exact << false << false;
+        QTest::newRow("render-failed-with-ok") << 0 << 1 << 0 << exact << false << false;
+        QTest::newRow("pull-failed-with-valid-png") << 0 << 0 << 1 << exact << true << false;
+        QTest::newRow("longer-package") << 0 << 0 << 0 << QStringLiteral("OK com.a.long")
+                                       << false << false;
+        QTest::newRow("shorter-package") << 0 << 0 << 0 << QStringLiteral("OK com")
+                                        << false << false;
+        QTest::newRow("empty-output") << 0 << 0 << 0 << QString() << false << false;
+        QTest::newRow("split-record") << 0 << 0 << 0 << QStringLiteral("OK\ncom.a")
+                                     << false << false;
+        QTest::newRow("trailing-field") << 0 << 0 << 0 << QStringLiteral("OK com.a extra")
+                                       << false << false;
+        QTest::newRow("different-requested-package")
+            << 0 << 0 << 0 << QStringLiteral("OK com.a.long\nOK com.b") << true << false;
+        QTest::newRow("exact-package") << 0 << 0 << 0 << exact << true << true;
+    }
+
+    void windowsStartMenuIconCache() {
+        QFETCH(int, stageRc);
+        QFETCH(int, renderRc);
+        QFETCH(int, pullRc);
+        QFETCH(QString, renderOut);
+        QFETCH(bool, expectPull);
+        QFETCH(bool, expectConversion);
+
+        const QString profile = QStringLiteral("Icon Cache");
+        const QString state = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+                              QStringLiteral("/remora/menu/icon-cache");
+        const QString folder = startMenuRoot() + QLatin1Char('/') + profile;
+        QVERIFY(state.contains(QStringLiteral("qttest")) && folder.contains(QStringLiteral("qttest")));
+        QVERIFY(QDir(state).removeRecursively());
+        QVERIFY(QDir(folder).removeRecursively());
+        QVERIFY(QDir().mkpath(state));
+        const QString listed = state + QStringLiteral("/com.a.ico");
+        const QString obsolete = state + QStringLiteral("/com.old.ico");
+        const QByteArray seed("cached icon");
+        for (const QString &path : {listed, obsolete}) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(seed), qint64(seed.size()));
+        }
+
+        StartMenuFake sp;
+        sp.stageRc = stageRc;
+        sp.renderRc = renderRc;
+        sp.pullRc = pullRc;
+        sp.renderOut = renderOut;
+        struct IconSink : RecordingSink {
+            QStringList lines;
+            void line(const QString &, const QString &, const QString &message) override {
+                lines << message;
+            }
+        } sink;
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, sink));
+        QCOMPARE(!sp.calls.filter(QStringLiteral("com.remora.agent.IconDump")).isEmpty(),
+                 stageRc == 0);
+        QCOMPARE(!sp.calls.filter(QStringLiteral(" pull /data/local/tmp/remora-icons ")).isEmpty(),
+                 expectPull);
+        QCOMPARE(sp.appABytesWritten, expectPull ? qint64(sp.appAPng.size()) : qint64(-1));
+        QCOMPARE(!sink.lines.filter(QStringLiteral("keeping the icons already on disk")).isEmpty(),
+                 !expectConversion);
+        QCOMPARE(sink.lines.filter(QStringLiteral(" icon(s)")).size(), expectConversion ? 1 : 0);
+        QCOMPARE(QFileInfo::exists(obsolete), !expectConversion);
+        {
+            QFile file(listed);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QByteArray cached = file.readAll();
+            if (expectConversion) {
+                QVERIFY(sink.lines.contains(QStringLiteral("  rendered 1 icon(s)")));
+                QVERIFY(cached.startsWith(QByteArray("\0\0\1\0\1\0", 6)));
+                QCOMPARE(cached.mid(22), sp.appAPng);
+            } else {
+                QCOMPARE(cached, seed);
+                QFile old(obsolete);
+                QVERIFY(old.open(QIODevice::ReadOnly));
+                QCOMPARE(old.readAll(), seed);
+            }
+        }
+        QVERIFY(QDir(state).removeRecursively());
+        QVERIFY(QDir(folder).removeRecursively());
+    }
+
     // bd remora-7oih — on Windows the menu folder is a Start-menu folder of shortcuts, written
     // through Spawner::writeShortcut, with the agent's icon renders converted to .ico. It is the
     // Linux folder entry for entry, and it touches only the files its manifest says it wrote.
@@ -6202,11 +6476,15 @@ private slots:
         QCOMPARE(a.appId, QStringLiteral("remora-my-phone-com.a"));
         QCOMPARE(a.description, QStringLiteral("App A — My Phone (com.a)"));
         QCOMPARE(a.iconPath, state + QStringLiteral("/my-phone/com.a.ico"));
+        const QString cachedIconPath = a.iconPath;
+        QByteArray cachedIcon;
         {
             // Closed again before the removal below: Windows does not delete an open file.
             QFile ico(a.iconPath);
             QVERIFY(ico.open(QIODevice::ReadOnly));
-            QVERIFY(ico.readAll().startsWith(QByteArray("\0\0\1\0\1\0", 6)));
+            cachedIcon = ico.readAll();
+            QVERIFY(cachedIcon.startsWith(QByteArray("\0\0\1\0\1\0", 6)));
+            QCOMPARE(cachedIcon.mid(22), sp.appAPng);
         }
         QCOMPARE(appMenuIconForAppId(a.appId), a.iconPath);  // what the app's window shows
         // The render failed for com.b (an empty file): no icon, so the entry has Remora's.
@@ -6217,6 +6495,22 @@ private slots:
         QCOMPARE(listed.size(), 2);
         QCOMPARE(listed[0].pkg, QStringLiteral("com.a"));
         QCOMPARE(listed[1].name, QStringLiteral("App B"));
+
+        const QByteArray completePng = sp.appAPng;
+        sp.appAPng.truncate(24);
+        sp.appABytesWritten = -1;
+        const auto previousLinkCount = sp.links.size();
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, QStringLiteral("My Phone"), sink));
+        QCOMPARE(sp.appABytesWritten, qint64(sp.appAPng.size()));
+        QCOMPARE(sp.links.size(), previousLinkCount + 5);
+        QCOMPARE(sp.links[previousLinkCount + 3].iconPath, cachedIconPath);
+        {
+            QFile ico(cachedIconPath);
+            QVERIFY(ico.open(QIODevice::ReadOnly));
+            QCOMPARE(ico.readAll(), cachedIcon);
+        }
+        QCOMPARE(appMenuIconForAppId(QStringLiteral("remora-my-phone-com.a")), cachedIconPath);
+        sp.appAPng = completePng;
 
         // com.b uninstalled: its entry and icon go, everything else stays.
         sp.listApps = QStringLiteral(" * App A  com.a\n");
@@ -6242,6 +6536,171 @@ private slots:
         RecordingSink lsink;
         appMenuRemove(lin, QStringLiteral("p"), lsink);
         QVERIFY(spawnsProgram(lin, "bash"));
+    }
+
+    void windowsShortcutNameCollisions_data() {
+        QTest::addColumn<QStringList>("labels");
+        QTest::addColumn<QStringList>("packages");
+        QTest::addColumn<QStringList>("stems");
+
+        const QString prefix(100, QLatin1Char('A'));
+        const QStringList pair{QStringLiteral("com.a"), QStringLiteral("com.b")};
+        QTest::newRow("shared-prefix")
+            << QStringList{prefix + QStringLiteral(" first"), prefix + QStringLiteral(" second")}
+            << pair << QStringList{prefix, prefix.left(92) + QStringLiteral(" (com.b)")};
+        QTest::newRow("case-only")
+            << QStringList{QStringLiteral("App"), QStringLiteral("aPP")} << pair
+            << QStringList{QStringLiteral("App"), QStringLiteral("aPP (com.b)")};
+        QTest::newRow("device-entry")
+            << QStringList{QStringLiteral("android (mirror)")} << QStringList{pair.first()}
+            << QStringList{QStringLiteral("android (mirror) (com.a)")};
+        QTest::newRow("literal-fallback")
+            << QStringList{QStringLiteral("App"), QStringLiteral("APP (COM.B)"),
+                           QStringLiteral("App (com.b 2)"), QStringLiteral("App")}
+            << QStringList{QStringLiteral("com.a"), QStringLiteral("com.literal"),
+                           QStringLiteral("com.literal2"), QStringLiteral("com.b")}
+            << QStringList{QStringLiteral("App"), QStringLiteral("APP (COM.B)"),
+                           QStringLiteral("App (com.b 2)"), QStringLiteral("App (com.b 3)")};
+        const QString emojiLabel = prefix.left(91) + QStringLiteral("\U0001F600") + prefix;
+        QTest::newRow("surrogate-at-fallback-boundary")
+            << QStringList{emojiLabel, emojiLabel} << pair
+            << QStringList{emojiLabel.left(100), prefix.left(91) + QStringLiteral(" (com.b)")};
+        QTest::newRow("oversize-package-and-sanitized-label")
+            << QStringList{QStringLiteral("App:"), QStringLiteral("App_ (1)"),
+                           QStringLiteral("App?")}
+            << QStringList{QStringLiteral("com.a"), QStringLiteral("com.literal"),
+                           QStringLiteral("com.") + prefix}
+            << QStringList{QStringLiteral("App_"), QStringLiteral("App_ (1)"),
+                           QStringLiteral("App_ (2)")};
+    }
+
+    void windowsShortcutNameCollisions() {
+        QFETCH(QStringList, labels);
+        QFETCH(QStringList, packages);
+        QFETCH(QStringList, stems);
+        const QString profile = QStringLiteral("Shortcut Collisions");
+        const QString root = startMenuRoot();
+        QVERIFY(root.contains(QStringLiteral("qttest")));
+        const QString folder = root + QLatin1Char('/') + profile;
+        StartMenuFake sp;
+        RecordingSink sink;
+        QVERIFY(appMenuRemove(sp, profile, sink));
+        sp.listApps.clear();
+        for (qsizetype i = 0; i < labels.size(); ++i)
+            sp.listApps += QStringLiteral(" - %1  %2\n").arg(labels[i], packages[i]);
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, sink));
+        QCOMPARE(sp.links.size(), packages.size() + 3);
+        QSet<QString> paths;
+        for (const Shortcut &link : sp.links) paths.insert(link.path.toCaseFolded());
+        QCOMPARE(paths.size(), sp.links.size());
+        for (qsizetype i = 0; i < packages.size(); ++i) {
+            const Shortcut &link = sp.links[i + 3];
+            const QString file = stems[i] + QStringLiteral(".lnk");
+            QCOMPARE(QFileInfo(link.path).fileName(), file);
+            QCOMPARE(link.appId, QStringLiteral("remora-shortcut-collisions-") + packages[i]);
+            QVERIFY(QFileInfo(link.path).completeBaseName().size() <= 100);
+            QVERIFY(link.path.isValidUtf16());
+            QVERIFY(holds(folder, file));
+        }
+
+        // A refresh without a device keeps the distinct app shortcuts in the manifest.
+        QVERIFY(appMenuSync(sp, withMacvlan(), Backend::Remote, profile, sink));
+        const auto apps = appMenuEntries(appMenuSlug(profile));
+        QCOMPARE(apps.size(), packages.size());
+        QSet<QString> listedPackages;
+        for (const auto &app : apps) listedPackages.insert(app.pkg);
+        QCOMPARE(listedPackages, QSet<QString>(packages.begin(), packages.end()));
+        for (const QString &stem : stems) QVERIFY(holds(folder, stem + QStringLiteral(".lnk")));
+        QVERIFY(appMenuRemove(sp, profile, sink));
+        for (const QString &stem : stems) QVERIFY(!holds(folder, stem + QStringLiteral(".lnk")));
+
+        const QString blocked = folder + QLatin1Char('/') + stems.last() + QStringLiteral(".lnk");
+        QVERIFY(QDir().mkpath(blocked));
+        RecordingSink failed;
+        QVERIFY(!appMenuSync(sp, withGuest(), Backend::Remote, profile, failed));
+        QCOMPARE(failed.of(QStringLiteral("app-menu")), StepState::Failed);
+        for (const auto &state : failed.states) QVERIFY(state.second != StepState::Ok);
+        QVERIFY(QDir().rmdir(blocked));
+        QVERIFY(appMenuRemove(sp, profile, sink));
+    }
+
+    void windowsLongShortcutNamesRoundTrip() {
+        const QString profile = QStringLiteral("Long Shortcut Names");
+        const QString slug = appMenuSlug(profile);
+        const QString menuRoot = startMenuRoot();
+        const QString state = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+                              QStringLiteral("/remora/menu/") + slug;
+        QVERIFY(menuRoot.contains(QStringLiteral("qttest")));
+        QVERIFY(state.contains(QStringLiteral("qttest")));
+        const QString folder = menuRoot + QLatin1Char('/') + profile;
+        QVERIFY(QDir(folder).removeRecursively());
+        QVERIFY(QDir(state).removeRecursively());
+        QVERIFY(QDir().mkpath(folder));
+
+        const QString stem(100, QLatin1Char('A'));
+        const QString label = stem + QStringLiteral(" beyond the filename limit");
+        const QString dottedStem = QString(99, QLatin1Char('B')) + QLatin1Char('.');
+        const QString dottedLabel = dottedStem + QStringLiteral("more");
+        const QString shortcut = stem + QStringLiteral(".lnk");
+        // Shortening the label exposes a dot. The writer drops it before appending .lnk.
+        const QString dottedShortcut = dottedStem.chopped(1) + QStringLiteral(".lnk");
+        const QString other = QStringLiteral("Other.lnk");
+        {
+            QFile file(folder + QLatin1Char('/') + other);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        }
+
+        StartMenuFake sp;
+        sp.listApps = QStringLiteral(" * %1  com.a\n - %2  com.b\n").arg(label, dottedLabel);
+        RecordingSink sink;
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, sink));
+        QVERIFY(holds(folder, shortcut));
+        QVERIFY(holds(folder, dottedShortcut));
+        QVERIFY(!holds(folder, dottedStem + QStringLiteral(".lnk")));
+
+        const QString manifest = state + QStringLiteral("/entries.json");
+        QJsonObject contents;
+        {
+            QFile file(manifest);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            contents = QJsonDocument::fromJson(file.readAll()).object();
+        }
+        const QString filesKey = QStringLiteral("files");
+        QJsonArray files = contents.value(filesKey).toArray();
+        QCOMPARE(files.size(), 5);
+        const QStringList malformed{QStringLiteral("../Other.lnk"),
+                                    QStringLiteral("..\\Other.lnk"),
+                                    QStringLiteral("sub/../Other.lnk"),
+                                    QString(),
+                                    QStringLiteral(".lnk"),
+                                    QStringLiteral("Other.LNK"),
+                                    QStringLiteral("Other.txt"),
+                                    QStringLiteral("NUL.lnk"),
+                                    QStringLiteral("line\nbreak.lnk"),
+                                    stem + QStringLiteral("A.lnk")};
+        for (const QString &name : malformed) {
+            files.append(QJsonObject{{QStringLiteral("file"), name},
+                                     {QStringLiteral("pkg"), QStringLiteral("com.invalid")},
+                                     {QStringLiteral("name"), QStringLiteral("Invalid")}});
+        }
+        contents.insert(filesKey, files);
+        {
+            QFile file(manifest);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            const QByteArray json = QJsonDocument(contents).toJson();
+            QCOMPARE(file.write(json), qint64(json.size()));
+        }
+
+        const QVector<AppMenuEntry> listed = appMenuEntries(slug);
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed[0].name, label);
+        QCOMPARE(listed[1].name, dottedLabel);
+        QVERIFY(appMenuRemove(sp, profile, sink));
+        QVERIFY(!holds(folder, shortcut));
+        QVERIFY(!holds(folder, dottedShortcut));
+        QVERIFY(holds(folder, other));
+        QVERIFY(appMenuEntries(slug).isEmpty());
+        QVERIFY(QDir(folder).removeRecursively());
     }
 
     // The real writer, through the shell's own IShellLink: what it wrote is read back the same
@@ -6425,6 +6884,95 @@ private slots:
         QVERIFY(none.links.isEmpty());
     }
 
+    void windowsStartMenuKeepsMenuOnUnreliableList_data() {
+        QTest::addColumn<int>("listRc");
+        QTest::addColumn<QString>("output");
+        const QString one = QStringLiteral(" - App 0  com.app0\n");
+        const QString partial = one + QStringLiteral(" - App 1  com.app1\n - App 2  com.app2\n");
+        QTest::newRow("nonzero-with-output") << 1 << partial;
+        // The Spawner encodes a timeout as exit status 124.
+        QTest::newRow("timeout-with-output") << 124 << partial;
+        QTest::newRow("malformed-and-duplicate")
+            << 0 << (one + QStringLiteral(" - Alias  com.app0\n - Bad  com.bad-name\n"));
+        QTest::newRow("duplicates") << 0 << (one + one + one);
+        QTest::newRow("malformed")
+            << 0 << (one + QStringLiteral(" - Bad  com.bad/name\n - Worse  com.bad;name\n"));
+    }
+
+    void windowsStartMenuKeepsMenuOnUnreliableList() {
+        QFETCH(int, listRc);
+        QFETCH(QString, output);
+        const QString menuRoot = startMenuRoot();
+        QVERIFY(menuRoot.contains(QStringLiteral("qttest")));
+        const QString profile = QStringLiteral("ListGuard");
+        const QDir folder(menuRoot + QLatin1Char('/') + profile);
+        const QString manifestPath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                                     + QStringLiteral("/remora/menu/listguard/entries.json");
+        StartMenuFake sp;
+        sp.listApps.clear();
+        for (int i = 0; i < 6; ++i) sp.listApps += QStringLiteral(" - App %1  com.app%1\n").arg(i);
+        RecordingSink seeded;
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, seeded));
+        QCOMPARE(seeded.of(QStringLiteral("app-menu")), StepState::Ok);
+        const auto files = QDir::Files | QDir::System | QDir::Hidden;
+        const QStringList originalFiles = folder.entryList(files);
+        QCOMPARE(originalFiles.size(), 9);
+        QFile manifest(manifestPath);
+        QVERIFY(manifest.open(QIODevice::ReadOnly));
+        const QByteArray originalManifest = manifest.readAll();
+        QVERIFY(!originalManifest.isEmpty());
+        manifest.close();
+
+        sp.listApps = output;
+        sp.listRc = listRc;
+        sp.links.clear();
+        sp.calls.clear();
+        RecordingSink settling;
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, settling));
+        QCOMPARE(settling.of(QStringLiteral("app-menu")), StepState::Skipped);
+        for (const auto &state : settling.states) QVERIFY(state.second != StepState::Ok);
+        QCOMPARE(sp.waits, 8);
+        QCOMPARE(sp.calls.filter(QStringLiteral("--list-apps")).size(), 9);
+        QVERIFY(sp.links.isEmpty());
+        QCOMPARE(folder.entryList(files), originalFiles);
+        QVERIFY(manifest.open(QIODevice::ReadOnly));
+        QCOMPARE(manifest.readAll(), originalManifest);
+        manifest.close();
+        RecordingSink removed;
+        QVERIFY(appMenuRemove(sp, profile, removed));
+    }
+
+    void windowsStartMenuFailsOnUnusableFirstListAndRecovers() {
+        const QString menuRoot = startMenuRoot();
+        QVERIFY(menuRoot.contains(QStringLiteral("qttest")));
+        const QString profile = QStringLiteral("ListRecovery");
+        const QString folder = menuRoot + QLatin1Char('/') + profile;
+        StartMenuFake sp;
+        const QString valid = sp.listApps;
+        sp.listApps = QStringLiteral(" - Bad  com.bad-name\n - MissingPackage\n -  com.nolabel\n"
+                                     " - Split  com.bad-\nname\n");
+        RecordingSink failed;
+        QVERIFY(!appMenuSync(sp, withGuest(), Backend::Remote, profile, failed));
+        QCOMPARE(failed.of(QStringLiteral("app-menu")), StepState::Failed);
+        for (const auto &state : failed.states) QVERIFY(state.second != StepState::Ok);
+        QCOMPARE(sp.waits, 8);
+        QCOMPARE(sp.calls.filter(QStringLiteral("--list-apps")).size(), 9);
+        QVERIFY(sp.links.isEmpty());
+        QVERIFY(!QDir(folder).exists());
+        QVERIFY(appMenuEntries(QStringLiteral("listrecovery")).isEmpty());
+
+        sp.listApps = valid;
+        RecordingSink recovered;
+        QVERIFY(appMenuSync(sp, withGuest(), Backend::Remote, profile, recovered));
+        QCOMPARE(recovered.of(QStringLiteral("app-menu")), StepState::Ok);
+        QCOMPARE(sp.waits, 8);
+        QCOMPARE(appMenuEntries(QStringLiteral("listrecovery")).size(), 2);
+        QVERIFY(holds(folder, QStringLiteral("App A.lnk")));
+        QVERIFY(holds(folder, QStringLiteral("App B.lnk")));
+        RecordingSink removed;
+        QVERIFY(appMenuRemove(sp, profile, removed));
+    }
+
     // bd remora-a766 — the props rc carries the container's sysrq mask, so every deploy has to
     // mount it, on either backend: no gate, unlike the agent's files, which wait for a built dex.
     void everyDeployMountsTheSysrqGuard() {
@@ -6580,6 +7128,259 @@ private slots:
         QVERIFY(!cfg.integration.armGuard.value_or(true));  // pins kept as a record, repairs off
     }
 
+    void armAbiVerification_data() {
+        QTest::addColumn<QString>("reply");
+        QTest::addColumn<int>("exitCode");
+        QTest::addColumn<bool>("confirmed");
+
+        const QString arm = QStringLiteral("org.example.app\tarm64-v8a\n");
+        QTest::newRow("arm64") << arm << 0 << true;
+        QTest::newRow("x86-64") << QStringLiteral("org.example.app\tx86_64\n") << 0 << false;
+        QTest::newRow("missing-package") << QStringLiteral("Unable to find package: org.example.app\n")
+                                         << 0 << false;
+        QTest::newRow("empty-reply") << QString() << 0 << false;
+        QTest::newRow("empty-abi") << QStringLiteral("org.example.app\t\n") << 0 << false;
+        QTest::newRow("malformed-reply") << QStringLiteral("org.example.app arm64-v8a\n") << 0 << false;
+        QTest::newRow("other-package") << QStringLiteral("org.example.app.extra\tarm64-v8a\n")
+                                       << 0 << false;
+        QTest::newRow("abi-suffix") << QStringLiteral("org.example.app\tarm64-v8abc\n") << 0 << false;
+        QTest::newRow("abi-newline") << QStringLiteral("org.example.app\tarm64-\nv8a\n") << 0 << false;
+        QTest::newRow("abi-trailing-space") << QStringLiteral("org.example.app\tarm64-v8a \n")
+                                            << 0 << false;
+        QTest::newRow("partial-reply") << arm.chopped(1) << 0 << false;
+        QTest::newRow("duplicate-reply") << arm + arm << 0 << false;
+        QTest::newRow("failed-probe") << arm << 1 << false;
+        QTest::newRow("timed-out-probe") << arm << 124 << false;
+    }
+
+    void armAbiVerification() {
+        QFETCH(QString, reply);
+        QFETCH(int, exitCode);
+        QFETCH(bool, confirmed);
+
+        struct ArmProbeSpawner : FakeSpawner {
+            QList<QStringList> probeCalls;
+            QList<int> deadlines;
+            ProcResult result;
+            ProcResult runTimed(const QStringList &argv, int timeoutMs,
+                                const LineSink &onLine) override {
+                deadlines << timeoutMs;
+                return FakeSpawner::runTimed(argv, timeoutMs, onLine);
+            }
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const LineSink &) override {
+                probeCalls << argv;
+                return result;
+            }
+        } sp;
+        sp.result = {exitCode, reply, {}};
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("test-container");
+        cfg.backend.sshHost = QStringLiteral("guest.invalid");
+        const QString pkg = QStringLiteral("org.example.app");
+
+        QCOMPARE(armAbiConfirmed(sp, cfg, Backend::Bare, pkg), confirmed);
+        QCOMPARE(sp.probeCalls.size(), 1);
+        const QStringList bare = sp.probeCalls.takeFirst();
+        QCOMPARE(bare.size(), 6);
+        QCOMPARE(bare.mid(0, 5), (QStringList{"docker", "exec", "test-container", "sh", "-c"}));
+        QVERIFY(bare.last().contains(QStringLiteral("dumpsys -t 30 package org.example.app ")));
+
+        QCOMPARE(armAbiConfirmed(sp, cfg, Backend::Remote, pkg), confirmed);
+        QCOMPARE(sp.probeCalls.size(), 1);
+        QString quotedScript = bare.last();
+        quotedScript.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        QCOMPARE(sp.probeCalls.takeFirst(),
+                 Spawner::sshArgv(*cfg.backend.sshHost,
+                                  QStringLiteral("docker exec test-container sh -c '%1'")
+                                      .arg(quotedScript)));
+
+        for (const QString &invalid : {QString(), QStringLiteral("--help"),
+                                       QStringLiteral("org.example.app\n"),
+                                       QStringLiteral("org.example.app; id")}) {
+            QVERIFY(!armAbiConfirmed(sp, cfg, Backend::Bare, invalid));
+            QVERIFY(!armAbiConfirmed(sp, cfg, Backend::Remote, invalid));
+        }
+        QVERIFY(sp.probeCalls.isEmpty());
+        QCOMPARE(sp.deadlines.size(), 2);
+        QVERIFY(sp.deadlines[0] > 0);
+        QVERIFY(sp.deadlines[1] > 0);
+    }
+
+    void armPinRepairProbe_data() {
+        QTest::addColumn<QByteArray>("reply");
+        QTest::addColumn<int>("exitCode");
+        QTest::addColumn<QStringList>("extraPins");
+        QTest::addColumn<QStringList>("expected");
+
+        const QByteArray package = "Packages:\n  Package [org.example.app] (abc):\n";
+        const QByteArray field = "    primaryCpuAbi=";
+        const QByteArray x86 = package + field + "x86_64\n";
+        const QStringList app{"org.example.app"};
+        const QStringList none;
+        QTest::newRow("empty-output") << QByteArray() << 0 << none << none;
+        QTest::newRow("not-installed") << QByteArray("Unable to find package: org.example.app\n")
+                                      << 0 << none << none;
+        QTest::newRow("missing-field") << package << 0 << none << none;
+        QTest::newRow("empty-field") << package + field + '\n' << 0 << none << none;
+        QTest::newRow("field-prefix") << package + "    fooPrimaryCpuAbi=x86_64\n" << 0 << none << none;
+        QTest::newRow("field-suffix") << package + "    primaryCpuAbiX=x86_64\n" << 0 << none << none;
+        QTest::newRow("malformed-value") << x86.chopped(1) + " extra\n" << 0 << none << none;
+        QTest::newRow("split-value") << package + field + "x86_\n    64\n" << 0 << none << none;
+        QTest::newRow("partial-failure") << x86 << 1 << none << none;
+        QTest::newRow("timeout") << x86 << 124 << none << none;
+        QTest::newRow("arm64") << package + field + "arm64-v8a\n" << 0 << none << none;
+        QTest::newRow("x86-64") << x86 << 0 << none << app;
+        QTest::newRow("arm64-prefix") << package + field + "arm64-v8a-foo\n" << 0 << none << none;
+        QTest::newRow("x86-64-prefix") << x86.chopped(1) + "-foo\n" << 0 << none << none;
+        QTest::newRow("null-abi") << package + field + "null\n" << 0 << none << none;
+        QTest::newRow("ambiguous-abi") << x86 + field + "arm64-v8a\n" << 0 << none << none;
+        QTest::newRow("other-package")
+            << QByteArray("Packages:\n  Package [org.example.app.extra] (abc):\n") + field + "x86_64\n"
+            << 0 << none << none;
+        QTest::newRow("hidden-package")
+            << QByteArray("Hidden system packages:\n  Package [org.example.app] (abc):\n")
+                   + field + "x86_64\n"
+            << 0 << none << none;
+        QTest::newRow("failure-then-drift")
+            << x86 << 1 << QStringList{"org.example.drift"} << QStringList{"org.example.drift"};
+        QTest::newRow("drift-then-failure") << x86 << 0 << QStringList{"org.example.failed"} << app;
+        QTest::newRow("invalid-pins") << x86 << 0
+            << QStringList{"", "org.example.drift\n", "--help", "org.example.app; id"} << app;
+    }
+
+    void armPinRepairProbe() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QByteArray, reply);
+        QFETCH(int, exitCode);
+        QFETCH(QStringList, extraPins);
+        QFETCH(QStringList, expected);
+
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir tmp(QDir(cache).filePath("arm-pin-probe-XXXXXX"));
+        QVERIFY(tmp.isValid());
+        const QByteArray stub = R"sh(#!/bin/sh
+[ "$1" = package ] && [ "$#" -eq 2 ] || exit 2
+case "$2" in
+    org.example.app) printf '%s' "$ABI_REPLY"; exit "$ABI_EXIT" ;;
+    org.example.drift|org.example.failed)
+        printf 'Packages:\n  Package [%s] (abc):\n    primaryCpuAbi=x86_64\n' "$2"
+        [ "$2" = org.example.drift ] ;;
+    *) exit 2 ;;
+esac
+)sh";
+        QFile dumpsys(tmp.filePath("dumpsys"));
+        QVERIFY(dumpsys.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(dumpsys.write(stub), stub.size());
+        QVERIFY(dumpsys.flush());
+        QVERIFY(dumpsys.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        dumpsys.close();
+
+        struct RepairSpawner : FakeSpawner {
+            QProcess shell;
+            QList<QStringList> calls;
+            bool finished = false;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const LineSink &) override {
+                calls << argv;
+                if (argv.size() != 6) return {1, {}, {}};
+                shell.start(QStringLiteral("/bin/sh"), argv.mid(4));
+                finished = shell.waitForFinished(5000);
+                const int rc = finished && shell.exitStatus() == QProcess::NormalExit
+                                   ? shell.exitCode() : -1;
+                return {rc, QString::fromUtf8(shell.readAllStandardOutput()),
+                        QString::fromUtf8(shell.readAllStandardError())};
+            }
+        } sp;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("PATH", tmp.path() + ":/bin:/usr/bin");
+        env.insert("ABI_REPLY", QString::fromUtf8(reply));
+        env.insert("ABI_EXIT", QString::number(exitCode));
+        sp.shell.setProcessEnvironment(env);
+
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("test-container");
+        cfg.integration.armApps = QStringList{"org.example.app"} + extraPins;
+        QCOMPARE(armPinsNeedingRepair(sp, cfg, Backend::Bare), expected);
+        QCOMPARE(sp.calls.size(), 1);
+        QCOMPARE(sp.calls.first().mid(0, 5), (QStringList{"docker", "exec", "test-container", "sh", "-c"}));
+        QVERIFY2(sp.finished, qPrintable(sp.shell.errorString()));
+        QCOMPARE(sp.shell.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(sp.shell.exitCode(), 0);
+        if (!extraPins.isEmpty() && extraPins.first().isEmpty())
+            QVERIFY(!sp.calls.first().last().contains(QStringLiteral("org.example.drift")));
+    }
+
+    void armPinRepairTransport_data() {
+        QTest::addColumn<QStringList>("pins");
+        QTest::addColumn<int>("exitCode");
+        QTest::addColumn<QString>("output");
+        QTest::addColumn<bool>("remote");
+        QTest::addColumn<int>("probeCount");
+        QTest::addColumn<QStringList>("expected");
+
+        const QString pin = QStringLiteral("org.example.app");
+        const QStringList pinned{pin};
+        const QStringList none;
+        const QString reply = QStringLiteral("  org.example.app \r\n");
+        QTest::newRow("no-pins") << none << 0 << reply << false << 0 << none;
+        QTest::newRow("invalid-pins-only")
+            << QStringList{"", "--help", "org.example.app\n", "org.example app"}
+            << 0 << reply << false << 0 << none;
+        QTest::newRow("empty-output") << pinned << 0 << QString() << false << 1 << none;
+        QTest::newRow("unrelated-package")
+            << pinned << 0 << QStringLiteral("org.example.other\n") << false << 1 << none;
+        QTest::newRow("longer-package")
+            << pinned << 0 << QStringLiteral("org.example.app.extra\n") << false << 1 << none;
+        QTest::newRow("split-package")
+            << pinned << 0 << QStringLiteral("org.example.\napp\n") << false << 1 << none;
+        QTest::newRow("nonzero-with-pin") << pinned << 1 << reply << false << 1 << none;
+        // The process layer represents a timeout as exit code 124.
+        QTest::newRow("timeout-with-pin") << pinned << 124 << reply << false << 1 << none;
+        QTest::newRow("exact-pin-local") << pinned << 0 << reply << false << 1 << pinned;
+        QTest::newRow("exact-pin-remote") << pinned << 0 << reply << true << 1 << pinned;
+    }
+
+    void armPinRepairTransport() {
+        QFETCH(QStringList, pins);
+        QFETCH(int, exitCode);
+        QFETCH(QString, output);
+        QFETCH(bool, remote);
+        QFETCH(int, probeCount);
+        QFETCH(QStringList, expected);
+
+        struct TransportSpawner : FakeSpawner {
+            ProcResult reply;
+            QList<QStringList> calls;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const LineSink &) override {
+                calls << argv;
+                return reply;
+            }
+        } sp;
+        sp.reply = {exitCode, output, {}};
+
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("test-container");
+        cfg.integration.armApps = pins;
+        if (remote) cfg.backend.sshHost = QStringLiteral("192.0.2.1");
+        QCOMPARE(armPinsNeedingRepair(sp, cfg, remote ? Backend::Remote : Backend::Bare), expected);
+        QCOMPARE(sp.calls.size(), probeCount);
+        if (probeCount == 0) return;
+
+        const QStringList &argv = sp.calls.first();
+        const QStringList prefix = remote
+            ? QStringList{"ssh", "-o", "ConnectTimeout=5", *cfg.backend.sshHost, "/bin/sh", "-c"}
+            : QStringList{"docker", "exec", "test-container", "sh", "-c"};
+        QCOMPARE(argv.size(), prefix.size() + 1);
+        QCOMPARE(argv.mid(0, prefix.size()), prefix);
+        if (remote)
+            QVERIFY(argv.last().startsWith(QStringLiteral("'docker exec test-container sh -c ")));
+    }
+
     // bd remora-4ei.29: startDetached detaches the process but not the cgroup, so a mirror launched
     // from a desktop-launcher GUI stayed inside that app unit and died with it. The wrap is what
     // lifts it out.
@@ -6603,6 +7404,139 @@ private slots:
         QCOMPARE(Spawner::scopedArgv(argv, false, QStringLiteral("u")), argv);
         QCOMPARE(Spawner::scopedArgv(argv, true, QString()), argv);
         QCOMPARE(Spawner::scopedArgv({}, true, QStringLiteral("u")), QStringList());
+    }
+
+    void sourceAssetStaging_data() {
+        QTest::addColumn<QString>("host");
+        QTest::addColumn<int>("callCount");
+        QTest::addColumn<int>("mkdirRc");
+        QTest::addColumn<int>("copyRc");
+        QTest::addColumn<QString>("out");
+        QTest::addColumn<QString>("stderrTail");
+        QTest::addColumn<QString>("expectedError");
+
+        const QString host = QStringLiteral("build.invalid");
+        QTest::newRow("local") << QString() << 0 << 0 << 0 << QString() << QString() << QString();
+        QTest::newRow("remote-success") << host << 2 << 0 << 0 << QString() << QString()
+                                       << QString();
+        QTest::newRow("mkdir-empty-output")
+            << host << 1 << 255 << 0 << QString() << QString()
+            << QStringLiteral("SSH mkdir failed (exit code 255)");
+        QTest::newRow("mkdir-stderr")
+            << host << 1 << 1 << 0 << QStringLiteral("connecting\n")
+            << QStringLiteral("mkdir: File exists\n")
+            << QStringLiteral("SSH mkdir failed (exit code 1): mkdir: File exists");
+        QTest::newRow("copy-partial-output")
+            << host << 2 << 0 << 1 << QStringLiteral("Copied scripts\nCopying patches\n")
+            << QStringLiteral(" \n")
+            << QStringLiteral("SCP source assets failed (exit code 1): "
+                              "Copied scripts\nCopying patches");
+        QTest::newRow("copy-timeout-result")
+            << host << 2 << 0 << 124 << QString() << QStringLiteral("Timed out\n")
+            << QStringLiteral("SCP source assets failed (exit code 124): Timed out");
+    }
+
+    void vendorReaderKeepsStableRelativePaths() {
+        QTemporaryDir checkout;
+        QTemporaryDir installed;
+        QVERIFY(checkout.isValid());
+        QVERIFY(installed.isValid());
+
+        const int androidVersion = 16;
+        const QString patchSet = containerPatchSet(androidVersion);
+        QVERIFY(!patchSet.isEmpty());
+        const QString patchDir = QStringLiteral("source-build/container-patches/") + patchSet;
+        const QString script = QStringLiteral("source-build/apply-container-patches.sh");
+        const QString manifestDir = QStringLiteral("source-build/local_manifests");
+        using Entries = QList<QPair<QString, QByteArray>>;
+        const Entries patches{
+            {patchDir + QStringLiteral("/frameworks/base/empty.patch"), QByteArray()},
+            {patchDir + QStringLiteral("/frameworks/base/with space.patch"), "first\nsecond\n"},
+            {patchDir + QStringLiteral("/system/core/change.patch"), "change\n"},
+        };
+        const Entries scriptEntry{{script, "#!/bin/sh\nexit 0\n"}};
+        const Entries manifests{{manifestDir + QStringLiteral("/local.xml"), "<manifest/>\n"}};
+        Entries files = patches + scriptEntry + manifests;
+
+        const auto write = [](const QTemporaryDir &root,
+                              const QPair<QString, QByteArray> &entry) {
+            QFile file(root.filePath(entry.first));
+            return QDir().mkpath(QFileInfo(file).absolutePath())
+                   && file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                   && file.write(entry.second) == entry.second.size() && file.flush();
+        };
+        for (const QTemporaryDir *root : {&checkout, &installed}) {
+            for (const auto &entry : files)
+                QVERIFY2(write(*root, entry), qPrintable(entry.first));
+            std::reverse(files.begin(), files.end());
+
+            QCOMPARE(readVendorTreeAt(root->path(), patchDir), patches);
+            QCOMPARE(readVendorTreeAt(root->path(), script), scriptEntry);
+            QCOMPARE(readVendorTreeAt(root->path(), manifestDir), manifests);
+            QVERIFY(readVendorTreeAt(root->path(), script + QStringLiteral(".missing")).isEmpty());
+            QVERIFY(readVendorTreeAt(root->path(), script + QStringLiteral("/child")).isEmpty());
+        }
+
+        const auto fingerprint = [androidVersion](const QTemporaryDir &root) {
+            return repoStateFingerprint(QStringLiteral("https://example.invalid/manifest"),
+                                        QStringLiteral("main"), false, androidVersion,
+                                        [&root](const QString &relPath) {
+                                            return readVendorTreeAt(root.path(), relPath);
+                                        });
+        };
+        const QString original = fingerprint(checkout);
+        QCOMPARE(fingerprint(installed), original);
+
+        QVERIFY(write(installed, {patches.at(1).first, "edited\n"}));
+        QVERIFY(fingerprint(installed) != original);
+        QCOMPARE(fingerprint(checkout), original);
+    }
+
+    void sourceAssetStaging() {
+        QFETCH(QString, host);
+        QFETCH(int, callCount);
+        QFETCH(int, mkdirRc);
+        QFETCH(int, copyRc);
+        QFETCH(QString, out);
+        QFETCH(QString, stderrTail);
+        QFETCH(QString, expectedError);
+
+        struct StagingSpawner : FakeSpawner {
+            QList<QStringList> stagingCalls;
+            ProcResult mkdirResult, copyResult;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const LineSink &) override {
+                stagingCalls.append(argv);
+                return argv.value(0) == QStringLiteral("ssh") ? mkdirResult : copyResult;
+            }
+        } sp;
+        sp.mkdirResult = mkdirRc == 0 ? ProcResult{} : ProcResult{mkdirRc, out, stderrTail};
+        sp.copyResult = copyRc == 0 ? ProcResult{} : ProcResult{copyRc, out, stderrTail};
+
+        QString error = QStringLiteral("previous error");
+        const auto patchRoot = stageSourceAssets(sp, host, error);
+        QCOMPARE(error, expectedError);
+        QCOMPARE(patchRoot.has_value(), expectedError.isEmpty());
+        QCOMPARE(sp.stagingCalls.size(), callCount);
+        QCOMPARE(sp.spawnCount, 0);
+
+        const QString remoteRoot = QStringLiteral("~/.cache/remora/source-assets");
+        if (patchRoot) {
+            QCOMPARE(*patchRoot, (host.isEmpty() ? vendorDir() : remoteRoot)
+                                     + QStringLiteral("/source-patches"));
+        }
+        if (callCount >= 1) {
+            QCOMPARE(sp.stagingCalls.at(0),
+                     Spawner::sshArgv(host, QStringLiteral("mkdir -p ") + remoteRoot));
+        }
+        if (callCount == 2) {
+            QCOMPARE(sp.stagingCalls.at(1),
+                     Spawner::scpArgv({vendorDir() + QStringLiteral("/source-build"),
+                                       vendorDir() + QStringLiteral("/source-patches"),
+                                       host + QLatin1Char(':') + remoteRoot + QLatin1Char('/')},
+                                      {QStringLiteral("-r"), QStringLiteral("-q")}));
+        }
     }
 
     // bd remora-4ei.50. A build toggle that reaches nothing is the defect bd remora-4ei.55 spent an
@@ -7098,6 +8032,120 @@ private slots:
         QVERIFY2(err.contains("MISSING PATCH"), err.constData());
         QVERIFY2(!out.contains("is not in this tree"), out.constData());
     }
+    void pinnedRepoBringupChecksPinAfterSecondInit_data() {
+        QTest::addColumn<QByteArray>("pinKind");
+        QTest::addColumn<QString>("secondInit");
+        QTest::newRow("unchanged") << QByteArray("file") << QStringLiteral("keep");
+        QTest::newRow("replaced") << QByteArray("file") << QStringLiteral("replace");
+        QTest::newRow("second-init-fails") << QByteArray("file") << QStringLiteral("fail");
+        QTest::newRow("other-version-only") << QByteArray("missing") << QStringLiteral("keep");
+        QTest::newRow("requested-pin-is-directory")
+            << QByteArray("directory") << QStringLiteral("keep");
+    }
+
+    void pinnedRepoBringupChecksPinAfterSecondInit() {
+        QFETCH(QByteArray, pinKind);
+        QFETCH(QString, secondInit);
+        const QString bash = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        if (bash.isEmpty()) QSKIP("bash is unavailable");
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir root(tmp.path());
+        QVERIFY(root.mkdir(QStringLiteral("bin")));
+        QVERIFY(root.mkdir(QStringLiteral("source")));
+        const auto put = [](const QString &path, const QByteArray &body) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(body) == body.size() && f.flush();
+        };
+        const QString requested = QStringLiteral("source/pinned-manifest-a17.xml");
+        const QByteArray pin17 = "<manifest><default revision=\"a17\"/></manifest>\n";
+        const QByteArray pin16 = "<manifest><default revision=\"a16\"/></manifest>\n";
+        QVERIFY(put(root.filePath(QStringLiteral("source/pinned-manifest-a16.xml")), pin16));
+        if (pinKind == "file") QVERIFY(put(root.filePath(requested), pin17));
+        if (pinKind == "directory") QVERIFY(root.mkdir(requested));
+
+        // Replace the installed copy inside the second init, where a pre-init comparison
+        // would miss the change. The forall stub never executes its command arguments.
+        const QString repo = root.filePath(QStringLiteral("bin/repo"));
+        QVERIFY(put(repo, R"SH(#!/bin/sh
+log_call() {
+    printf '%s' "$1"
+    shift
+    printf '\t%s' "$@"
+    printf '\n'
+}
+log_call "$@" >> "$REPO_TEST_LOG" || exit 99
+case "$1:$2" in
+    init:-u) mkdir -p .repo/manifests ;;
+    init:-m)
+        case "$REPO_TEST_SECOND_INIT" in
+            keep) exit 0 ;;
+            replace) cp ../source/pinned-manifest-a16.xml .repo/manifests/remora-pinned.xml ;;
+            fail) exit 42 ;;
+            *) exit 99 ;;
+        esac ;;
+    sync:*|forall:*) exit 0 ;;
+    *) exit 99 ;;
+esac
+)SH"));
+        QVERIFY(QFile::setPermissions(repo, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                               QFileDevice::ExeOwner));
+
+        const QString url = QStringLiteral("https://example.invalid/manifest.git");
+        const QString ref = QStringLiteral("test-branch");
+        const QString cmd = repoBringupCmd(QStringLiteral("tree"), url, ref, true,
+                                           QStringLiteral("../source"), 17);
+        const QString logPath = root.filePath(QStringLiteral("repo.log"));
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove(QStringLiteral("BASH_ENV"));
+        env.insert(QStringLiteral("PATH"), root.filePath(QStringLiteral("bin")) +
+                       QDir::listSeparator() + env.value(QStringLiteral("PATH")));
+        env.insert(QStringLiteral("REPO_TEST_LOG"), logPath);
+        env.insert(QStringLiteral("REPO_TEST_SECOND_INIT"), secondInit);
+        QProcess sh;
+        sh.setWorkingDirectory(tmp.path());
+        sh.setProcessEnvironment(env);
+        sh.setProcessChannelMode(QProcess::MergedChannels);
+        sh.start(bash, {QStringLiteral("-c"), cmd});
+        QVERIFY2(sh.waitForFinished(15000), qPrintable(sh.errorString()));
+        QCOMPARE(sh.exitStatus(), QProcess::NormalExit);
+        const QByteArray output = sh.readAll();
+
+        QFile log(logPath);
+        QVERIFY2(log.open(QIODevice::ReadOnly), output.constData());
+        QList<QByteArray> calls = log.readAll().split('\n');
+        QCOMPARE(calls.takeLast(), QByteArray());
+        QList<QByteArray> expected{QByteArray("init\t-u\t") + url.toUtf8() + "\t-b\t" + ref.toUtf8()};
+        if (pinKind == "file") expected.append("init\t-m\tremora-pinned.xml");
+        QFile marker(root.filePath(QStringLiteral("tree/.remora-android-version")));
+        if (pinKind == "file" && secondInit == QStringLiteral("keep")) {
+            QVERIFY2(sh.exitCode() == 0, output.constData());
+            QCOMPARE(calls.mid(0, 2), expected);
+            QCOMPARE(calls.size(), 5);
+            QVERIFY(calls.at(2).startsWith("sync\t"));
+            QVERIFY(calls.at(3).startsWith("forall\t-e\t"));
+            QVERIFY(calls.at(4).startsWith("forall\t-c\t"));
+            QVERIFY(marker.open(QIODevice::ReadOnly));
+            QCOMPARE(marker.readAll(), QByteArray("17\n"));
+        } else {
+            QVERIFY2(sh.exitCode() != 0, output.constData());
+            QCOMPARE(calls, expected);
+            QVERIFY(!marker.exists());
+            if (secondInit == QStringLiteral("replace"))
+                QVERIFY2(output.contains("PINNED MANIFEST CLOBBERED"), output.constData());
+            else if (secondInit == QStringLiteral("fail"))
+                QCOMPARE(sh.exitCode(), 42);
+            else
+                QVERIFY2(output.contains("no pinned manifest for Android 17"), output.constData());
+        }
+        if (pinKind == "file") {
+            QFile installed(root.filePath(QStringLiteral("tree/.repo/manifests/remora-pinned.xml")));
+            QVERIFY(installed.open(QIODevice::ReadOnly));
+            QCOMPARE(installed.readAll(), secondInit == QStringLiteral("replace") ? pin16 : pin17);
+        }
+    }
+
     // bd remora-mdq2 item 3. The incident put the A16 pin into the A17 tree and the
     // failure surfaced minutes later as a kati missing-file error naming nothing manifest-shaped.
     // The pin tripwire catches a clobbered pin; this guard ties the TREE to a version so a
@@ -7568,6 +8616,51 @@ private slots:
         QCOMPARE(sourceBuiltTag(17, true, false, false, false, true, QStringLiteral("broadwell"),
                                 true),
                  QStringLiteral("remora24:x86_64-public-broadwell-src"));
+    }
+
+    void publicReleaseConflictsStopTheShellChain() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        const struct {
+            bool SourceBuildPlan::*flag;
+            const char *key;
+        } conflicts[] = {
+            {&SourceBuildPlan::withGapps, "gapps"},
+            {&SourceBuildPlan::withMicrog, "microg"},
+            {&SourceBuildPlan::withNdk, "arm_translate"},
+            {&SourceBuildPlan::withMagisk, "magisk_root"},
+            {&SourceBuildPlan::withPlaySpoof, "play_spoof"},
+            {&SourceBuildPlan::withShamiko, "shamiko"},
+        };
+
+        for (const auto &conflict : conflicts) {
+            SourceBuildPlan plan;
+            plan.publicRelease = true;
+            plan.*(conflict.flag) = true;
+            QCOMPARE(publicReleaseConflicts(plan), QStringList{QString::fromLatin1(conflict.key)});
+
+            int vendorReads = 0;
+            const VendorReader reader = [&vendorReads](const QString &) {
+                ++vendorReads;
+                return QList<QPair<QString, QByteArray>>{};
+            };
+            QStringList steps = sourceBuildSteps(plan, reader);
+            QCOMPARE(vendorReads, 0);
+            QCOMPARE(steps.size(), 1);
+
+            steps << QStringLiteral("echo public-release-chain-continued");
+            QProcess shell;
+            shell.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), sourceBuildCommand(steps)});
+            QVERIFY2(shell.waitForFinished(10000), qPrintable(shell.errorString()));
+            QCOMPARE(shell.exitStatus(), QProcess::NormalExit);
+            QVERIFY2(shell.exitCode() != 0, conflict.key);
+            const QByteArray stderrOutput = shell.readAllStandardError();
+            QVERIFY2(stderrOutput.contains(conflict.key), stderrOutput.constData());
+            QVERIFY2(!shell.readAllStandardOutput().contains("public-release-chain-continued"),
+                     conflict.key);
+
+            plan.publicRelease = false;
+            QCOMPARE(publicReleaseConflicts(plan), QStringList{});
+        }
     }
 
     // bd remora-ykhz R3 — the dead-toggle shape a fourth time, pinned before it can happen rather

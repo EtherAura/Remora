@@ -25,9 +25,15 @@ void putU32(QByteArray &b, quint32 v) {
     b.append(raw, 4);
 }
 void putString(QByteArray &b, const QString &s) {
-    const QByteArray utf8 = s.toUtf8().left(0xFFFF);
-    putU16(b, quint16(utf8.size()));
-    b.append(utf8);
+    const QByteArray utf8 = s.toUtf8();
+    auto size = utf8.size();
+    if (size > 0xFFFF) {
+        size = 0xFFFF;
+        // If the first omitted byte is a continuation, omit its whole code point.
+        while ((quint8(utf8.at(size)) & 0xC0) == 0x80) --size;
+    }
+    putU16(b, quint16(size));
+    b.append(utf8.constData(), size);
 }
 
 QByteArray header(RequestKind kind) {

@@ -472,13 +472,14 @@ HostCapabilities probeCapabilities(Backend target, const QString &sshHost, Spawn
 
 
     const auto probeSsh = [&](const QString &host) {
-        const bool reach = sp.run(Spawner::sshArgv(host, "echo ok")).out.trimmed() ==
-                           QLatin1String("ok");
+        const ProcResult ssh = sp.run(Spawner::sshArgv(host, "echo ok"));
+        const bool reach = ssh.rc == 0 && ssh.out.trimmed() == QLatin1String("ok");
         c.sshReachable = reach;
-        if (reach)
-            c.remoteDockerOk =
-                sp.run(Spawner::sshArgv(host, "docker info >/dev/null 2>&1 && echo ok"))
-                    .out.trimmed() == QLatin1String("ok");
+        if (reach) {
+            const ProcResult docker =
+                sp.run(Spawner::sshArgv(host, "docker info >/dev/null 2>&1 && echo ok"));
+            c.remoteDockerOk = docker.rc == 0 && docker.out.trimmed() == QLatin1String("ok");
+        }
     };
 
     if (target == Backend::Remote && !sshHost.isEmpty()) {
@@ -672,7 +673,8 @@ QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     for (const PrereqResult &r :
          checkReadiness(backend, caps, ctx.rc.gpuMode == GpuMode::Host,
                         ctx.rc.networkMode == QLatin1String("macvlan"),
-                        !ctx.rc.sharedInputs.isEmpty(), releaseNeedsAshmem(ctx.rc.androidVersion)))
+                        !ctx.rc.sharedInputs.isEmpty(), releaseNeedsAshmem(ctx.rc.androidVersion),
+                        ctx.rc.bareOnlyRequested))
         ts << formatPrereqRow(r) << "\n";
 
     ts << "\n## versions\n"

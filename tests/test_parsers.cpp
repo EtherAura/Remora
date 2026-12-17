@@ -1,11 +1,15 @@
 #include <QFile>
+#include <QtEndian>
 #include <QtTest>
+
+#include <limits>
 
 #include "TestPlatform.h"
 #include "core/Backend.h"
 #include "core/DesktopEntries.h"
 #include "core/GpuMemory.h"
 #include "core/LaunchUnit.h"
+#include "core/LinkProto.h"
 #include "core/ManagedHost.h"
 #include "core/OutputLayout.h"
 #include "core/Parsers.h"
@@ -22,6 +26,74 @@ static QString fx(const QString &name) {
 class TestParsers : public QObject {
     Q_OBJECT
 private slots:
+    void fitScale_data() {
+        QTest::addColumn<QSize>("pixels");
+        QTest::addColumn<QSize>("minimum");
+        QTest::addColumn<double>("expected");
+
+        const QSize minimum(600, 600);
+        const double infinity = std::numeric_limits<double>::infinity();
+        const int maxDimension = std::numeric_limits<int>::max();
+        QTest::newRow("width-below-boundary") << QSize(1229, 1800) << minimum << 245 / 120.0;
+        QTest::newRow("width-at-boundary") << QSize(1230, 1800) << minimum << 246 / 120.0;
+        QTest::newRow("width-above-boundary") << QSize(1231, 1800) << minimum << 246 / 120.0;
+        QTest::newRow("height-at-boundary") << QSize(1800, 1230) << minimum << 246 / 120.0;
+        QTest::newRow("half-scale-floor") << QSize(299, 1800) << minimum << 0.5;
+        QTest::newRow("empty-pixels") << QSize() << minimum << infinity;
+        QTest::newRow("empty-minimum") << QSize(1800, 1800) << QSize() << infinity;
+        QTest::newRow("zero-pixel-height") << QSize(1800, 0) << minimum << infinity;
+        QTest::newRow("zero-minimum-width") << QSize(1800, 1800) << QSize(0, 600) << infinity;
+        QTest::newRow("maximum-dimensions")
+            << QSize(maxDimension, maxDimension) << QSize(1, 1) << double(maxDimension);
+    }
+
+    void fitScale() {
+        QFETCH(QSize, pixels);
+        QFETCH(QSize, minimum);
+        QFETCH(double, expected);
+        QVERIFY(outputs::fitScale(pixels, minimum) == expected);
+    }
+
+    void linkPairFieldUtf8Boundary_data() {
+        QTest::addColumn<QString>("field");
+        QTest::addColumn<QString>("prefix");
+        QTest::addColumn<int>("byteCount");
+
+        const QString ascii(65535, QLatin1Char('a'));
+        const QString exact = ascii.left(65531) + QStringLiteral("\U0001F600");
+        QTest::newRow("exact-fit") << exact << exact << 65535;
+        QTest::newRow("exact-fit-with-overflow") << (exact + QStringLiteral("\u00E9"))
+                                                << exact << 65535;
+        QTest::newRow("straddling-two-byte") << (ascii.left(65534) + QStringLiteral("\u00E9"))
+                                             << ascii.left(65534) << 65534;
+        QTest::newRow("straddling-three-byte") << (ascii.left(65533) + QStringLiteral("\u20AC"))
+                                               << ascii.left(65533) << 65533;
+        QTest::newRow("straddling-four-byte") << (ascii.left(65532) + QStringLiteral("\U0001F600"))
+                                              << ascii.left(65532) << 65532;
+        QTest::newRow("oversized-ascii") << (ascii + QLatin1Char('b')) << ascii << 65535;
+        QTest::newRow("empty") << QString() << QString() << 0;
+    }
+
+    void linkPairFieldUtf8Boundary() {
+        QFETCH(QString, field);
+        QFETCH(QString, prefix);
+        QFETCH(int, byteCount);
+
+        const QString deviceName = QStringLiteral("Phone\n\u00E9");
+        const QByteArray frame = link::pairRequest(field, deviceName);
+        constexpr int headerSize = 7;
+        QVERIFY(frame.size() >= headerSize + 2);
+        QCOMPARE(qFromBigEndian<quint16>(frame.constData() + headerSize), quint16(byteCount));
+
+        int consumed = 0;
+        QString error;
+        const auto request = link::parseRequest(frame + "tail", &consumed, &error);
+        QVERIFY2(request.has_value(), qPrintable(error));
+        QCOMPARE(request->token, prefix);
+        QCOMPARE(request->deviceName, deviceName);
+        QCOMPARE(consumed, frame.size());
+    }
+
     void kscreenEnabledPrecedence_data() {
         QTest::addColumn<QByteArray>("json");
         QTest::addColumn<bool>("expectedEnabled");
@@ -133,6 +205,58 @@ private slots:
                  QStringList{QStringLiteral("output.Virtual-remora-1.position.-100,-100")});
     }
 
+    void repairParksUsingPositiveModeWidths_data() {
+        QTest::addColumn<QString>("modeFields");
+        QTest::addColumn<int>("outputX");
+        QTest::addColumn<bool>("monitorEnabled");
+        QTest::addColumn<int>("expectedRight");
+
+        const auto modes = QStringLiteral(R"("modes":[{"id":"10","size":{"width":1920,"height":1080}}])");
+        QTest::newRow("missing-mode-id") << modes << 5000 << true << 1920;
+        QTest::newRow("unmatched-mode-id")
+            << (QStringLiteral(R"("currentModeId":"1",)") + modes) << 5000 << true << 1920;
+        QTest::newRow("empty-mode-id")
+            << (QStringLiteral(R"("currentModeId":"",)") + modes) << 5000 << true << 1920;
+        QTest::newRow("newline-in-mode-id")
+            << (QStringLiteral(R"("currentModeId":"10\n",)") + modes) << 5000 << true << 1920;
+        QTest::newRow("zero-width")
+            << QStringLiteral(R"("currentModeId":"1","modes":[{"id":"1","size":{"width":0,"height":1080}}])")
+            << 5000 << true << 1920;
+        QTest::newRow("one-pixel-width")
+            << QStringLiteral(R"("currentModeId":"1","modes":[{"id":"1","size":{"width":1,"height":1080}}])")
+            << 1920 << true << 1921;
+        QTest::newRow("no-positive-width") << modes << 5000 << false << 0;
+    }
+
+    void repairParksUsingPositiveModeWidths() {
+        QFETCH(QString, modeFields);
+        QFETCH(int, outputX);
+        QFETCH(bool, monitorEnabled);
+        QFETCH(int, expectedRight);
+
+        const auto before = outputs::parseKScreenJson(QStringLiteral(R"({"outputs":[
+          {"name":"DP-1","enabled":%1,"pos":{"x":0,"y":0},"priority":1,
+           "currentModeId":"1","modes":[{"id":"1","size":{"width":1920,"height":1080}}]},
+          {"name":"DP-2","enabled":true,"pos":{"x":%2,"y":-100},"priority":3,%3}
+        ]})").arg(monitorEnabled ? QStringLiteral("true") : QStringLiteral("false"))
+             .arg(outputX).arg(modeFields).toUtf8());
+        QCOMPARE(before.size(), 2);
+        auto now = before;
+        now[1].pos = QPoint(0, 0);
+        now[1].priority = 2;
+        const outputs::OutputState virtualOutput{QStringLiteral("Virtual-remora-1"), true,
+                                                 QPoint(100, 0), 1.0, 2, QSize(100, 80)};
+        now << virtualOutput;
+
+        const QStringList expected{
+            QStringLiteral("output.DP-2.position.%1,-100").arg(outputX),
+            QStringLiteral("output.DP-2.priority.3"),
+            QStringLiteral("output.Virtual-remora-1.position.%1,-100").arg(expectedRight),
+            QStringLiteral("output.Virtual-remora-1.priority.4"),
+        };
+        QCOMPARE(outputs::repairArgs(before, now, {{virtualOutput.name}}), expected);
+    }
+
     void repairLeavesUnavailableSnapshotOutputAlone_data() {
         QTest::addColumn<bool>("present");
         QTest::addColumn<bool>("enabled");
@@ -163,6 +287,74 @@ private slots:
         }
 
         QCOMPARE(outputs::repairArgs({monitor, snapshot}, current, {}), QStringList{});
+    }
+
+    void desktopEntryVisibilityFollowsDesktopOrder_data() {
+        QTest::addColumn<QString>("desktops");
+        QTest::addColumn<QString>("rules");
+        QTest::addColumn<bool>("visible");
+
+        const auto rules = QStringLiteral("OnlyShowIn=KDE;\nNotShowIn=GNOME;\n");
+        QTest::newRow("kde-first") << QStringLiteral("KDE:GNOME") << rules << true;
+        QTest::newRow("gnome-first") << QStringLiteral("GNOME:KDE") << rules << false;
+        QTest::newRow("skip-unmatched-desktop") << QStringLiteral("XFCE:KDE:GNOME") << rules << true;
+        QTest::newRow("empty-desktops") << QString() << rules << false;
+        QTest::newRow("unmatched-desktop") << QStringLiteral("XFCE") << rules << false;
+        QTest::newRow("longer-kde-name") << QStringLiteral("KDE2") << rules << false;
+        QTest::newRow("longer-gnome-name") << QStringLiteral("GNOME2:KDE") << rules << true;
+        QTest::newRow("newline-in-desktop") << QStringLiteral("KDE\nGNOME") << rules << false;
+        QTest::newRow("no-rules") << QString() << QString() << true;
+        QTest::newRow("empty-only-list") << QStringLiteral("XFCE")
+                                        << QStringLiteral("OnlyShowIn=\nNotShowIn=GNOME;\n") << true;
+        QTest::newRow("deny-without-only-list") << QStringLiteral("GNOME")
+                                               << QStringLiteral("NotShowIn=GNOME;\n") << false;
+    }
+
+    void desktopEntryVisibilityFollowsDesktopOrder() {
+        QFETCH(QString, desktops);
+        QFETCH(QString, rules);
+        QFETCH(bool, visible);
+
+        const auto entryText = QStringLiteral("[Desktop Entry]\n"
+                                              "Type=Application\n"
+                                              "Exec=example\n"
+                                              "Name=Example\n") + rules;
+        const auto entry = desktop::parseDesktopEntry(
+            QStringLiteral("example"), entryText, desktops.split(QLatin1Char(':'), Qt::SkipEmptyParts),
+            QString());
+        QCOMPARE(entry.has_value(), visible);
+    }
+
+    void desktopAppListingFlattensCarriageReturns_data() {
+        QTest::addColumn<QString>("escapedName");
+        QTest::addColumn<QString>("decodedName");
+        QTest::addColumn<QByteArray>("expectedListing");
+
+        QTest::newRow("cr") << QStringLiteral("Foo\\rBar") << QStringLiteral("Foo\rBar")
+                            << QByteArray(" - Foo Bar  example.app\n");
+        QTest::newRow("crlf") << QStringLiteral("Foo\\r\\nBar") << QStringLiteral("Foo\r\nBar")
+                              << QByteArray(" - Foo Bar  example.app\n");
+        QTest::newRow("lf") << QStringLiteral("Foo\\nBar") << QStringLiteral("Foo\nBar")
+                            << QByteArray(" - Foo Bar  example.app\n");
+        QTest::newRow("adjacent-breaks")
+            << QStringLiteral("Café\\r\\r\\n\\nBar") << QStringLiteral("Café\r\r\n\nBar")
+            << QStringLiteral(" - Café   Bar  example.app\n").toUtf8();
+    }
+
+    void desktopAppListingFlattensCarriageReturns() {
+        QFETCH(QString, escapedName);
+        QFETCH(QString, decodedName);
+        QFETCH(QByteArray, expectedListing);
+
+        const auto entryText = QStringLiteral("[Desktop Entry]\n"
+                                              "Type=Application\n"
+                                              "Name=%1\n"
+                                              "Exec=example\n").arg(escapedName);
+        const auto entry = desktop::parseDesktopEntry(QStringLiteral("example.app"), entryText,
+                                                      {}, {});
+        QVERIFY(entry.has_value());
+        QCOMPARE(entry->name, decodedName);
+        QCOMPARE(desktop::listAppsBlob({*entry}), expectedListing);
     }
 
     void desktopEntryLocaleFallbackOrder() {
@@ -199,6 +391,27 @@ private slots:
         QCOMPARE(nameForLocale(locale), QStringLiteral("Serbian"));
         entryText.remove(language);
         QCOMPARE(nameForLocale(locale), defaultName);
+    }
+
+    void desktopAppListingOmitsIdsWithLineFeeds() {
+        const QString entryText = QStringLiteral("[Desktop Entry]\n"
+                                                 "Type=Application\n"
+                                                 "Exec=example\n");
+        const auto nested = desktop::parseDesktopEntry(
+            desktop::desktopFileId(QStringLiteral("kde/foo.desktop")),
+            entryText + QStringLiteral("Name=First\\nApp\n"), {}, {});
+        const auto malformed = desktop::parseDesktopEntry(
+            desktop::desktopFileId(QStringLiteral("bad\nname.desktop")),
+            entryText + QStringLiteral("Name=Malformed\n"), {}, {});
+        const auto last = desktop::parseDesktopEntry(
+            desktop::desktopFileId(QStringLiteral("bad-name.desktop")),
+            entryText + QStringLiteral("Name=Last\n"), {}, {});
+        QVERIFY(nested.has_value());
+        QVERIFY(malformed.has_value());
+        QVERIFY(last.has_value());
+        QCOMPARE(malformed->id, QStringLiteral("bad\nname"));
+        QCOMPARE(desktop::listAppsBlob({*nested, *malformed, *last}),
+                 QByteArray(" - First App  kde-foo\n - Last  bad-name\n"));
     }
 
     void qrByteModeLevelMCapacity() {
@@ -257,6 +470,11 @@ private slots:
                                         << QStringLiteral("wine-notepad");
         QTest::newRow("uppercase at end") << QByteArray("app-foo\\x2D.service")
                                           << QStringLiteral("foo-");
+        QTest::newRow("UTF-8 scope with escaped dash")
+            << QByteArray("app-launcher-caf\\xc3\\xa9\\x2deditor-1234.scope")
+            << QStringLiteral("caf\u00e9-editor");
+        QTest::newRow("single-pass service")
+            << QByteArray("app-foo\\x5cx2d@1a2b.service") << QStringLiteral("foo\\x2d");
     }
 
     void launchedAppDecodesOnlyTwoHexDigitEscapes() {
@@ -293,6 +511,31 @@ private slots:
         QFETCH(QByteArray, cgroup);
         QFETCH(QString, id);
         QCOMPARE(remora::launchunit::launchedApp(cgroup), id);
+    }
+
+    void monitorReserveSkipsDisabledAndEmptyModes() {
+        outputs::OutputState hdr;
+        hdr.enabled = true;
+        hdr.hdr = true;
+        hdr.pixelSize = QSize(4096, 2048);
+
+        // The HDR buffers occupy exactly 192 MiB before doubling.
+        const qint64 reserve = gpumem::monitorReserveMiB({hdr});
+        QCOMPARE(reserve, qint64(384));
+        QVERIFY(reserve > 256);
+
+        outputs::OutputState disabled = hdr;
+        disabled.enabled = false;
+        QCOMPARE(gpumem::monitorReserveMiB({hdr, disabled}), reserve);
+
+        outputs::OutputState emptyMode = hdr;
+        // Default QSize has dimensions (-1, -1). Multiplying them without
+        // the empty-mode guard would push the sum past the MiB boundary.
+        emptyMode.pixelSize = QSize();
+        QCOMPARE(gpumem::monitorReserveMiB({hdr, emptyMode}), reserve);
+
+        emptyMode.pixelSize = QSize(4096, 0);
+        QCOMPARE(gpumem::monitorReserveMiB({hdr, emptyMode}), reserve);
     }
 
     void gpuMemoryRejectsInvalidReadings() {
@@ -332,6 +575,24 @@ private slots:
         QVERIFY(amd.has_value());
         QCOMPARE(amd->usedMiB, qint64(512));
         QCOMPARE(amd->totalMiB, qint64(1024));
+    }
+
+    void gpuMemoryUsesFirstNvidiaRecord() {
+        using gpumem::parseNvidiaSmi;
+
+        const auto first = parseNvidiaSmi("512, 1024\n2048, 4096\n");
+        QVERIFY(first.has_value());
+        QCOMPARE(first->usedMiB, qint64(512));
+        QCOMPARE(first->totalMiB, qint64(1024));
+
+        QVERIFY(!parseNvidiaSmi("512 MiB, 1024\n256, 2048").has_value());
+        QVERIFY(!parseNvidiaSmi("oops\n256, 2048").has_value());
+        QVERIFY(!parseNvidiaSmi("512,\n256, 2048").has_value());
+
+        const auto beforeMalformed = parseNvidiaSmi("512, 1024\noops");
+        QVERIFY(beforeMalformed.has_value());
+        QCOMPARE(beforeMalformed->usedMiB, qint64(512));
+        QCOMPARE(beforeMalformed->totalMiB, qint64(1024));
     }
 
     void bootCompleted() {
@@ -995,6 +1256,14 @@ private slots:
                  QStringList({"com.example.one", "org.example.two"}));
     }
 
+    // Pin whitespace trimming and exact names for pm path, including an unterminated -f row.
+    void pmPackagesTrimsPaddingAndReadsUnterminatedLastRow() {
+        QCOMPARE(parsePmPackages(QStringLiteral(
+                     "  package:   com.example.first\n"
+                     "package:/data/app/~~aB==/com.example.second-x==/base.apk = com.example.second")),
+                 QStringList({"com.example.first", "com.example.second"}));
+    }
+
     void pmPathsReturnsBaseOnly() {
         QCOMPARE(parsePmPaths(QStringLiteral(
                      "package:/data/app/~~x/org.example.paperkite-1/base.apk\n")),
@@ -1036,6 +1305,41 @@ private slots:
         QVERIFY(parseArmAppOwners(QString()).isEmpty());
     }
 
+    void armAppOwnersHandlesCrlfAndUnterminatedFinalRecord() {
+        const auto owners = parseArmAppOwners(QStringLiteral(
+            "com.example.first=com.android.shell\r\n"
+            "\r\n"
+            "com.example.second=com.android.vending"));
+        QCOMPARE(owners.size(), 2);
+        QCOMPARE(owners.value(QStringLiteral("com.example.first")),
+                 QStringLiteral("com.android.shell"));
+        QCOMPARE(owners.value(QStringLiteral("com.example.second")),
+                 QStringLiteral("com.android.vending"));
+    }
+
+    void armAppOwnersRejectsMalformedPackageNames() {
+        const auto owners = parseArmAppOwners(QStringLiteral(
+            "status=offline\n"
+            "com..example=com.android.shell\n"
+            "=com.android.shell\n"
+            ".com.example=com.android.shell\n"
+            "com.example.=com.android.shell\n"
+            "2com.example=com.android.shell\n"
+            "com.2example=com.android.shell\n"
+            "com._example=com.android.shell\n"
+            "com.example-app=com.android.shell\n"
+            "com.example.badOwner=com.android.shell=extra\n"
+            "com.example.missingOwnerSeparator\n"
+            "com.broken\nname=com.android.shell\n"
+            "  com.example_app2=com.android.shell\r\n"
+            "org.example.Valid=\n"));
+        QCOMPARE(owners.size(), 2);
+        QCOMPARE(owners.value(QStringLiteral("com.example_app2")),
+                 QStringLiteral("com.android.shell"));
+        QVERIFY(owners.contains(QStringLiteral("org.example.Valid")));
+        QVERIFY(owners.value(QStringLiteral("org.example.Valid")).isEmpty());
+    }
+
     // dumpsys prints the literal "null" for an absent owner on some builds; that must read as
     // "no claim", not as an owner named null — the badge for it is "unclaimed", and a literal
     // string would sail past every equality test in the UI.
@@ -1056,6 +1360,47 @@ private slots:
         QVERIFY(!armUpdateOwnerProtects(QStringLiteral("org.fdroid.fdroid")));
     }
 
+    void armUpdateOwnerClassification() {
+        using Kind = ArmUpdateOwnerKind;
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("com.android.shell")), Kind::Protected);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("com.android.vending")), Kind::Play);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("")), Kind::Unclaimed);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("null")), Kind::Unclaimed);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("org.fdroid.fdroid")), Kind::Other);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("com.android.shell.extra")), Kind::Other);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("com.android.vending.extra")), Kind::Other);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("null.store")), Kind::Other);
+        QCOMPARE(classifyArmUpdateOwner(QStringLiteral("com.android.shell\n.extra")), Kind::Other);
+    }
+
+    void parsedArmUpdateOwnerClassification() {
+        using Kind = ArmUpdateOwnerKind;
+        const auto owners = parseArmAppOwners(QStringLiteral(
+            "com.example.shell=com.android.shell\n"
+            "com.example.play=com.android.vending\n"
+            "com.example.empty=\n"
+            "com.example.null=null\n"
+            "com.example.other=org.fdroid.fdroid\n"
+            "com.example.shellPrefix=com.android.shell.extra\n"
+            "com.example.missing\n"));
+        QCOMPARE(owners.size(), 6);
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.shell"))),
+                 Kind::Protected);
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.play"))),
+                 Kind::Play);
+        QVERIFY(owners.contains(QStringLiteral("com.example.empty")));
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.empty"))),
+                 Kind::Unclaimed);
+        QVERIFY(owners.contains(QStringLiteral("com.example.null")));
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.null"))),
+                 Kind::Unclaimed);
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.other"))),
+                 Kind::Other);
+        QCOMPARE(classifyArmUpdateOwner(owners.value(QStringLiteral("com.example.shellPrefix"))),
+                 Kind::Other);
+        QVERIFY(!owners.contains(QStringLiteral("com.example.missing")));
+    }
+
     // Non-APK noise must be dropped: install-multiple fails the WHOLE transaction on a bad member,
     // so one stray line would take a good app down with it rather than being ignored.
     void pmPathsDropsNonApkLines() {
@@ -1064,6 +1409,34 @@ private slots:
                                              "Failure [NOT_INSTALLED]\n")),
                  QStringList({"/data/app/com.foo-1/base.apk"}));
         QVERIFY(parsePmPaths(QString()).isEmpty());
+    }
+
+    void pmPathsRejectsRelativeApkPaths() {
+        QCOMPARE(parsePmPaths(QStringLiteral(
+                     "package:base.apk\n"
+                     "package:relative/split_config.en.apk\n"
+                     "package:/data/app/~~x==/com.example.app/base.apk\n"
+                     "package:/data/app/~~x==/com.example.app/split_config.en.apk\n")),
+                 QStringList({"/data/app/~~x==/com.example.app/base.apk",
+                              "/data/app/~~x==/com.example.app/split_config.en.apk"}));
+    }
+
+    void pmPathsRejectsMalformedApkRows() {
+        QVERIFY(parsePmPaths(QStringLiteral("package:   \n")).isEmpty());
+        QVERIFY(parsePmPaths(QStringLiteral("package:/data/app/\nbase.apk\n")).isEmpty());
+        QVERIFY(parsePmPaths(QStringLiteral("notpackage:/data/app/base.apk\n")).isEmpty());
+        QVERIFY(parsePmPaths(QStringLiteral("package:/data/app/base.apk.bak\n")).isEmpty());
+    }
+
+    // A stray non-APK member makes install-multiple fail the whole transaction.
+    void pmPathsRejectsApkSuffixLookalikeBeforeFinalSplit() {
+        QCOMPARE(parsePmPaths(QStringLiteral(
+                     "package:/data/app/~~x/com.example.app-1/base.apk\n"
+                     "package:\n"
+                     "package:/data/app/~~x/com.example.app-1/base.apk.bak\n"
+                     "package:/data/app/~~x/com.example.app-1/split_config.en.apk")),
+                 QStringList({"/data/app/~~x/com.example.app-1/base.apk",
+                              "/data/app/~~x/com.example.app-1/split_config.en.apk"}));
     }
 
     void pmPathsKeepsSplitAfterPackagePrefixedNonApk() {
@@ -1173,6 +1546,64 @@ private slots:
         QCOMPARE(lan->hostIp, QStringLiteral("192.168.0.12"));
     }
 
+    void hostLanAcceptsLargeMetrics_data() {
+        QTest::addColumn<QString>("metrics");
+        QTest::addColumn<QString>("parent");
+
+        QTest::newRow("signed-max-sole") << QStringLiteral("2147483647") << QStringLiteral("eno1");
+        QTest::newRow("unsigned-max-sole") << QStringLiteral("4294967295") << QStringLiteral("eno1");
+        QTest::newRow("lower-first") << QStringLiteral("2147483647 4294967295") << QStringLiteral("eno1");
+        QTest::newRow("lower-last") << QStringLiteral("4294967295 2147483647") << QStringLiteral("eno2");
+        QTest::newRow("equal-metrics") << QStringLiteral("4294967295 4294967295") << QStringLiteral("eno1");
+    }
+
+    void hostLanAcceptsLargeMetrics() {
+        QFETCH(QString, metrics);
+        QFETCH(QString, parent);
+        const QStringList values = metrics.split(QLatin1Char(' '));
+        QString routes = QStringLiteral("default via 10.0.0.1 dev eno1 metric %1\n").arg(values.at(0));
+        if (values.size() == 2)
+            routes += QStringLiteral("default via 10.0.0.1 dev eno2 metric %1\n").arg(values.at(1));
+        const auto lan = parseHostLan(routes,
+                                      QStringLiteral("2: eno1 inet 10.0.0.5/24 scope global eno1\n"
+                                                     "3: eno2 inet 10.0.0.9/24 scope global eno2\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->parent, parent);
+    }
+
+    void hostLanRejectsInvalidMetrics_data() {
+        QTest::addColumn<QString>("metricSuffix");
+
+        QTest::newRow("negative") << QStringLiteral("-1");
+        QTest::newRow("leading-plus") << QStringLiteral("+1");
+        QTest::newRow("nonnumeric") << QStringLiteral("unknown");
+        QTest::newRow("numeric-prefix") << QStringLiteral("1ms");
+        QTest::newRow("overflow") << QStringLiteral("4294967296");
+        QTest::newRow("missing") << QString();
+        QTest::newRow("blank") << QStringLiteral("   ");
+        QTest::newRow("split-value") << QStringLiteral("\n1");
+        QTest::newRow("invalid-then-valid-metric") << QStringLiteral("4294967296 metric 1");
+    }
+
+    void hostLanRejectsInvalidMetrics() {
+        QFETCH(QString, metricSuffix);
+        const QString invalid = QStringLiteral("default via 10.0.0.1 dev eno1 metric %1\n").arg(metricSuffix);
+        const QString valid = QStringLiteral("default via 10.0.0.1 dev eno2 metric 100\n");
+        const QString addrs = QStringLiteral("2: eno1 inet 10.0.0.5/24 scope global eno1\n"
+                                            "3: eno2 inet 10.0.0.9/24 scope global eno2\n");
+        QVERIFY(!parseHostLan(invalid, addrs).has_value());
+        const auto lan = parseHostLan(invalid + valid, addrs);
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->parent, QStringLiteral("eno2"));
+    }
+
+    void hostLanAllowsMetricAsInterfaceName() {
+        const auto lan = parseHostLan(QStringLiteral("default via 10.0.0.1 dev metric\n"),
+                                      QStringLiteral("2: metric inet 10.0.0.5/24 scope global metric\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->parent, QStringLiteral("metric"));
+    }
+
     // A missing metric is metric 0 — the kernel's own default, which correctly beats an explicit
     // one. Reading it as "unknown, skip" would ignore the primary route on a single-NIC host.
     void hostLanTreatsAbsentMetricAsZero() {
@@ -1226,6 +1657,88 @@ private slots:
                                              "scope link eno1\n"))
                      .has_value());
     }
+
+    void hostLanRejectsMalformedAddressRows_data() {
+        QTest::addColumn<QString>("addressRow");
+        const QString endsAtInet = QStringLiteral("2: eno1    inet");
+        const QString endsAtScope = QStringLiteral("2: eno1    inet 10.0.0.5/24 brd 10.0.0.255 scope");
+        const QString badPrefix =
+            QStringLiteral("2: eno1    inet 10.0.0.5/33 brd 10.0.0.255 scope global eno1");
+        const QString badOctet =
+            QStringLiteral("2: eno1    inet 10.0.0.256/24 brd 10.0.0.255 scope global eno1");
+        QTest::newRow("ends-at-inet") << endsAtInet;
+        QTest::newRow("ends-at-scope") << endsAtScope;
+        QTest::newRow("bad-prefix") << badPrefix;
+        QTest::newRow("bad-octet") << badOctet;
+        QTest::newRow("all-malformed")
+            << QStringList{endsAtInet, endsAtScope, badPrefix, badOctet}.join(QLatin1Char('\n'));
+    }
+
+    void hostLanRejectsMalformedAddressRows() {
+        QFETCH(QString, addressRow);
+        const QString route = QStringLiteral("default via 10.0.0.1 dev eno1 metric 100\n");
+        QVERIFY(!parseHostLan(route, addressRow).has_value());
+
+        const auto lan = parseHostLan(
+            route, addressRow + QStringLiteral("\n2: eno1    inet 10.0.0.5/24 brd 10.0.0.255 "
+                                               "scope global eno1\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->parent, QStringLiteral("eno1"));
+        QCOMPARE(lan->subnet, QStringLiteral("10.0.0.0/24"));
+        QCOMPARE(lan->gateway, QStringLiteral("10.0.0.1"));
+        QCOMPARE(lan->hostIp, QStringLiteral("10.0.0.5"));
+    }
+
+    void hostLanMatchesInterfaceWithPeerSuffix() {
+        const auto lan = parseHostLan(
+            QStringLiteral("default via 10.0.0.1 dev eth0\n"),
+            QStringLiteral("3: eth0@if7    inet 10.0.0.5/24 scope global\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->parent, QStringLiteral("eth0"));
+        QCOMPARE(lan->subnet, QStringLiteral("10.0.0.0/24"));
+        QCOMPARE(lan->hostIp, QStringLiteral("10.0.0.5"));
+    }
+
+    void hostLanRequiresExactInterfaceName() {
+        const auto lan = parseHostLan(
+            QStringLiteral("default via 10.0.0.1 dev eth0\n"),
+            QStringLiteral("2: eth0extra@if7    inet 10.0.1.5/24 scope global eth0extra\n"
+                           "3: eth0    inet 10.0.0.5/24 scope global eth0\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->subnet, QStringLiteral("10.0.0.0/24"));
+        QCOMPARE(lan->hostIp, QStringLiteral("10.0.0.5"));
+    }
+
+    void hostLanIgnoresOtherInterfacesAddressLabel() {
+        const QString route = QStringLiteral("default via 10.0.0.1 dev eth0\n");
+        const QString other = QStringLiteral("2: wlan0    inet 10.0.1.5/24 scope global eth0\n");
+        QVERIFY(!parseHostLan(route, other).has_value());
+
+        const auto lan = parseHostLan(
+            route, other + QStringLiteral("3: eth0@wlan0    inet 10.0.0.5/24 scope global\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->subnet, QStringLiteral("10.0.0.0/24"));
+        QCOMPARE(lan->hostIp, QStringLiteral("10.0.0.5"));
+    }
+
+    void hostLanSkipsMissingOrSplitInterfaceColumn() {
+        const QString route = QStringLiteral("default via 10.0.0.1 dev eth0\n");
+        QVERIFY(!parseHostLan(route, QStringLiteral("3:\n")).has_value());
+        QVERIFY(!parseHostLan(route,
+                              QStringLiteral("3: eth0\n@if7    inet 10.0.0.5/24 scope global\n"))
+                     .has_value());
+    }
+
+    void hostLanKeepsFirstGlobalAddressBeforeSecondary() {
+        const auto lan = parseHostLan(
+            QStringLiteral("default via 10.0.0.1 dev eno1 metric 100\n"),
+            QStringLiteral("2: eno1    inet 10.0.0.5/24 brd 10.0.0.255 scope global eno1\n"
+                           "2: eno1    inet 10.0.0.6/24 brd 10.0.0.255 scope global secondary eno1\n"));
+        QVERIFY(lan.has_value());
+        QCOMPARE(lan->subnet, QStringLiteral("10.0.0.0/24"));
+        QCOMPARE(lan->hostIp, QStringLiteral("10.0.0.5"));
+    }
+
     // bd remora-d5v. An UNSET or unrecognised backend must mean the LOCAL host. It used to fall
     // through to Vm in both directions, so a profile that had never mentioned a backend silently
     // deployed to a KVM guest over ssh and failed at preflight with "no ssh host set" — which reads
@@ -1241,6 +1754,18 @@ private slots:
         QCOMPARE(backendFromString(QStringLiteral("nonsense")), local);
         for (Backend b : {Backend::Bare, Backend::Remote})
             QCOMPARE(backendFromString(backendToString(b)), effectiveBackend(b));
+    }
+
+    // A padded backend name is the name it pads. Without the trim " remote " was unrecognised and
+    // landed on local: the wrong target, chosen without a word, that the local fallback must not
+    // become for a value the user did spell right.
+    void paddedBackendNameIsTrimmed() {
+        QCOMPARE(backendFromString(QStringLiteral("  remote  ")), effectiveBackend(Backend::Remote));
+        QCOMPARE(backendFromString(QStringLiteral(" bare ")), effectiveBackend(Backend::Bare));
+        QCOMPARE(backendFromString(QStringLiteral("\tremote\n")), effectiveBackend(Backend::Remote));
+        QCOMPARE(backendFromString(QStringLiteral(" remotes ")), effectiveBackend(Backend::Bare));
+        QCOMPARE(backendFromString(QStringLiteral("re mote")), effectiveBackend(Backend::Bare));
+        QCOMPARE(backendFromString(QStringLiteral("   ")), effectiveBackend(Backend::Bare));
     }
 
     // "vm" is now one of the unrecognised names, so it lands on Bare like the rest — which is why

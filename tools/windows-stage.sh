@@ -31,7 +31,7 @@ if [[ "${1:-}" == --tests ]]; then
 fi
 BUILD="${1:?$USAGE}"
 OUT="${2:?$USAGE}"
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 GUEST="${3:-$ROOT/build-guest}"
 SDK="${REMORA_WINDOWS_SDK:-$HOME/.cache/remora-windows-sdk}"
 OBJDUMP="$SDK/llvm-mingw/bin/llvm-objdump"
@@ -57,7 +57,7 @@ fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
-OUT=$(cd "$OUT" && pwd)
+OUT=$(CDPATH='' cd -- "$OUT" && pwd)
 for p in "${PLUGINS[@]}"; do
     [[ -d "$SDK/qt/plugins/$p" ]] && mkdir -p "$OUT/$p" && cp "$SDK/qt/plugins/$p"/*.dll "$OUT/$p/"
 done
@@ -106,7 +106,12 @@ while IFS= read -r -d '' f; do queue+=("$f"); done < <(find "$OUT" \( -path "$OU
 while ((${#queue[@]})); do
     f="${queue[0]}"
     queue=("${queue[@]:1}")
+    if ! imports=$("$OBJDUMP" -p "$f" | sed -n 's/^ *DLL Name: //p'); then
+        echo "windows-stage: could not read imports from $f" >&2
+        exit 1
+    fi
     while read -r dll; do
+        [[ -n "$dll" ]] || continue
         key="${dll,,}"
         [[ -n "${seen[$key]:-}" ]] && continue
         seen[$key]=1
@@ -118,7 +123,16 @@ while ((${#queue[@]})); do
                 break
             fi
         done
-    done < <("$OBJDUMP" -p "$f" | sed -n 's/^ *DLL Name: //p')
+    done <<<"$imports"
 done
+
+# The SDK records the hashes of both DLLs built from the pinned archive. Compare against
+# the staged bytes so an old or mixed pair cannot slip through via the dependency walk.
+receipt="$SDK/openssl/dll-receipt"
+if [[ ! -f "$receipt" || ! -r "$receipt" || -L "$receipt" ]] ||
+   ! bash "$ROOT/tools/windows-sdk.sh" --openssl-receipt "$OUT" | cmp -s -- - "$receipt"; then
+    echo "windows-stage: staged OpenSSL DLLs do not match the pinned SDK receipt — rebuild the Windows SDK" >&2
+    exit 1
+fi
 
 printf 'windows-stage: %s — %s files, %s\n' "$OUT" "$(find "$OUT" -type f | wc -l)" "$(du -sh "$OUT" | cut -f1)"

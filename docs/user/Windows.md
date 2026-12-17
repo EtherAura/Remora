@@ -170,7 +170,8 @@ To find out more, run these in PowerShell from the Remora install directory:
 .\remora.exe guest start
 ```
 
-`guest status` says whether the guest is running. `guest start` starts it if needed and names the
+`guest status` says whether the guest is running and, when it is stopped after a failed start,
+which step failed, with its reason and where the logs are. `guest start` starts it if needed and names the
 step that fails, with its reason. If it still fails, run `.\remora.exe guest diagnose` and attach
 the `diagnose.txt` it writes to your bug report.
 
