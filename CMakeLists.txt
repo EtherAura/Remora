@@ -27,10 +27,20 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Core Widgets Test Network Sql OpenGLWid
 # DBus: org.freedesktop.FileManager1, so "show this folder" is asked as itself rather than as an
 # inode/directory mime lookup that any media player can win (see showFolder in MainWindow.cpp).
 # A freedesktop session bus is a Linux desktop's, so the Windows client (bd remora-7oih) asks
-# Explorer instead and needs no DBus. WebEngine is required on Linux, where every package carries
-# it. Qt ships it for Windows only in the MSVC flavour, and the FreeBSD package can temporarily
-# be absent from the official catalog. Both builds can use manual Reddit sign-in in that case.
-if(WIN32)
+# Explorer instead and needs no DBus.
+#
+# WebEngine (WebEngineWidgets) is used only by the embedded Reddit sign-in window; without it the
+# Reddit login is a manual sign-in. REMORA_WEBENGINE=OFF leaves it out everywhere: it is not even
+# searched for. ON (the default) requires it on Linux, where a package can carry it; Qt ships it for
+# Windows only in the MSVC flavour, and the FreeBSD package can temporarily be absent from the
+# official catalog, so there ON only uses it when it is found.
+option(REMORA_WEBENGINE "Build the embedded Reddit sign-in with Qt WebEngine" ON)
+if(NOT REMORA_WEBENGINE)
+    if(NOT WIN32)
+        find_package(Qt6 6.4 REQUIRED COMPONENTS DBus)
+    endif()
+    set(REMORA_HAVE_WEBENGINE OFF)
+elseif(WIN32)
     find_package(Qt6 6.4 QUIET COMPONENTS WebEngineWidgets)
     set(REMORA_HAVE_WEBENGINE ${Qt6WebEngineWidgets_FOUND})
 elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -44,7 +54,9 @@ endif()
 # against. WebEngine is versioned on its own, so it is read from its own package, never assumed to
 # match Core. tools/test-qt-version-report.sh checks these lines against a separate lookup.
 message(STATUS "Qt6Core: ${Qt6Core_VERSION}")
-if(Qt6WebEngineWidgets_FOUND)
+if(NOT REMORA_WEBENGINE)
+    message(STATUS "Qt6WebEngineWidgets: not used (REMORA_WEBENGINE=OFF, manual Reddit sign-in)")
+elseif(Qt6WebEngineWidgets_FOUND)
     message(STATUS "Qt6WebEngineWidgets: ${Qt6WebEngineWidgets_VERSION}")
 else()
     message(STATUS "Qt6WebEngineWidgets: not found")
@@ -421,7 +433,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${CMAKE_BINARY_DIR}/phone-test")
     set_tests_properties(phone_qr PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
-# Python runs four suites and two prereqs cases, and nothing that is built or installed, so a
+# Python runs offline suites and two prereqs cases, and nothing that is built or installed, so a
 # machine without it still configures and builds Remora; those tests then do not run, and this
 # says so. -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON turns a missing interpreter into a configure
 # error instead: CI and the packages' own test runs pass it, so the suites cannot drop out quietly.
@@ -443,10 +455,15 @@ elseif(Python3_Interpreter_FOUND)
     add_test(NAME public_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_public_audit.py)
     add_test(NAME image_release COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_image_release.py)
     add_test(NAME windows_receipts COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_windows_receipts.py)
+    # The staging fixture uses Bash stubs and GNU utilities.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME windows_stage COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_windows_stage.py)
+    endif()
     add_test(NAME whpx_promote COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_whpx_promote.py)
+    add_test(NAME ffmpeg_inputs COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_ffmpeg_inputs.py)
 else()
-    message(STATUS "tests: Python 3 not found — play_install, arm_fetch, public_images, public_audit and image_release are "
-        "not registered, and prereqs skips its two image-helper cases")
+    message(STATUS "tests: Python 3 not found — Python suites are not registered, "
+        "and prereqs skips its two image-helper cases")
 endif()
 # A cross-built suite is a Windows program, so ctest runs it through Wine (tools/windows-wine.sh):
 # a smoke test, not a sign-off — tools/windows-stage.sh --tests stages the suites for a real

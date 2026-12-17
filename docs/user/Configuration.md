@@ -51,12 +51,16 @@ Rules that apply to every key:
 | key | default | meaning |
 |---|---|---|
 | `backend` | inferred from `ssh_host` | `bare` or `remote` |
-| `ssh_host` | unset | `user@host` of a remote docker host. Setting it selects the `remote` target |
+| `ssh_host` | unset | `user@host` of a remote docker host |
 | `container_name` | `remora-<profile>` | the container, and how Remora finds a running instance |
 | `data_dir` | per target, see [Deploy Targets](Deploy-Targets.md#per-target-defaults) | host directory holding the device's `/data`: its private layer by default |
 | `data_base_dir` | per target, see [Deploy Targets](Deploy-Targets.md#per-target-defaults) | shared read-mostly base layer that profiles on one host stand on |
 | `host_adb_port` | 5555 | host port published for adb |
 | `adb_bind` | `127.0.0.1` on `bare`, every interface on `remote` | address the adb port is published on. `0.0.0.0` publishes everywhere |
+
+When `backend` is inferred, a blank `ssh_host=` in a profile overrides the shared host in
+`[Defaults]` and selects the local target. Remove the profile key to inherit the shared host
+and select the `remote` target.
 
 Profiles created in the workspace get their own `container_name`, `data_dir`
 (`~/.remora-<profile>`) and `host_adb_port` written in. See [Deploy Targets](Deploy-Targets.md).
@@ -169,9 +173,9 @@ Changing `shared_folders` or `companion_apps` recreates the container on the nex
 | `image_tag` | resolved from the features | deploy exactly this image |
 | `features` | the version's defaults | build features, see [Image Features](Image-Features.md) |
 | `android_version` | 16 | 16 or 17 |
-| `build_host` | this machine; on Windows, the profile's `ssh_host` | docker host that builds and holds images. A Windows client has no local docker, so it uses the profile's docker host, with `build_dir` and `output_dir` defaulting to the same paths in that host's home |
-| `build_dir` | `~/.cache/remora/image-build` | overlay-build context |
-| `output_dir` | `~/.local/share/remora/images` | where exported image archives land |
+| `build_host` | this machine; on Windows, the remote profile's `ssh_host` if available | docker host that builds and holds images. A Windows client has no local docker, so when `build_host` is unset or empty it falls back to the remote profile's `ssh_host` if that value is non-empty. For an explicit or implicit remote build host, `~` in the directory defaults is that host's home. For a local build, it is the client's home |
+| `build_dir` | `~/.cache/remora/image-build` | overlay-build context. Setting this overrides only the `build_dir` default |
+| `output_dir` | `~/.local/share/remora/images` | where exported image archives land. Setting this overrides only the `output_dir` default |
 | `source_host` | this machine; required on Windows | host where the source tree lives and compiles. A Windows client refuses source pulls and builds without one |
 | `source_tree` | none, required for a source build | the LineageOS or AOSP checkout |
 | `source_kind` | `lineage` | `lineage` or `aosp` |

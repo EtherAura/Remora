@@ -205,16 +205,29 @@ void posixShellEnv(QProcess &p) {
     p.setProcessEnvironment(env);
 }
 
-QString stageSourceAssets(Spawner &sp, const QString &host) {
+std::optional<QString> stageSourceAssets(Spawner &sp, const QString &host, QString &error) {
+    error.clear();
     const QString localVendor = vendorDir();
     if (host.isEmpty()) return localVendor + QStringLiteral("/source-patches");
+
+    const auto failed = [&error](const QString &step, const ProcResult &result) {
+        error = QStringLiteral("%1 failed (exit code %2)").arg(step).arg(result.rc);
+        QString detail = result.stderrTail.trimmed();
+        if (detail.isEmpty()) detail = result.out.trimmed();
+        if (!detail.isEmpty()) error += QStringLiteral(": ") + detail;
+        return std::nullopt;
+    };
     const QString remoteRoot = QStringLiteral("~/.cache/remora/source-assets");
-    sp.run(Spawner::sshArgv(host, QStringLiteral("mkdir -p %1").arg(remoteRoot)), {}, {});
-    sp.run(Spawner::scpArgv({localVendor + QStringLiteral("/source-build"),
-                             localVendor + QStringLiteral("/source-patches"),
-                             host + QStringLiteral(":") + remoteRoot + QStringLiteral("/")},
-                            {QStringLiteral("-r"), QStringLiteral("-q")}),
-           {}, {});
+    const ProcResult mkdir =
+        sp.run(Spawner::sshArgv(host, QStringLiteral("mkdir -p %1").arg(remoteRoot)), {}, {});
+    if (mkdir.rc != 0) return failed(QStringLiteral("SSH mkdir"), mkdir);
+    const ProcResult copy =
+        sp.run(Spawner::scpArgv({localVendor + QStringLiteral("/source-build"),
+                                localVendor + QStringLiteral("/source-patches"),
+                                host + QStringLiteral(":") + remoteRoot + QStringLiteral("/")},
+                               {QStringLiteral("-r"), QStringLiteral("-q")}),
+               {}, {});
+    if (copy.rc != 0) return failed(QStringLiteral("SCP source assets"), copy);
     return remoteRoot + QStringLiteral("/source-patches");
 }
 
@@ -274,6 +287,16 @@ QStringList publicReleaseConflicts(const SourceBuildPlan &plan) {
     if (plan.withPlaySpoof) out << QStringLiteral("play_spoof");
     if (plan.withShamiko) out << QStringLiteral("shamiko");
     return out;
+}
+
+static QString selectSourceBuilder(const QString &sbuild) {
+    // Preserve trailing newlines so only the label and Docker's optional line ending match.
+    return QStringLiteral(
+               "{ if builder_label=$(docker image inspect -f '{{index .Config.Labels "
+               "\"remora.builder\"}}' remora-builder:latest 2>/dev/null && printf x) && "
+               "{ [ \"$builder_label\" = 2x ] || [ \"$builder_label\" = '2\nx' ]; }; then :; "
+               "else docker build -t remora-builder:latest -f %1/builder.Dockerfile %1; fi; }")
+        .arg(sbuild);
 }
 
 QStringList sourceBuildSteps(const SourceBuildPlan &plan, const VendorReader &readVendorPath) {
@@ -680,11 +703,8 @@ QStringList sourceBuildSteps(const SourceBuildPlan &plan, const VendorReader &re
                      .arg(bc, plan.archVariant);
     }
     steps << QStringLiteral("cp %1/do-build.sh %2/do-build.sh").arg(sbuild, tree);
-    steps << QStringLiteral(
-                  "[ \"$(docker image inspect -f '{{index .Config.Labels \"remora.builder\"}}' "
-                  "remora-builder:latest 2>/dev/null)\" = 2 ] || "
-                  "docker build -t remora-builder:latest -f %1/builder.Dockerfile %1")
-                  .arg(sbuild);
+    const QString builderSelection = selectSourceBuilder(sbuild);
+    steps << builderSelection;
     QString featureEnv;
     if (withGapps) featureEnv += QStringLiteral(" -e WITH_GAPPS=true");
     if (withNdk) featureEnv += QStringLiteral(" -e WITH_NDK=true");
@@ -996,13 +1016,10 @@ QStringList sourceBuildSteps(const SourceBuildPlan &plan, const VendorReader &re
                                        "preparation: copying do-build.sh failed — stopping\" >&2; "
                                        "exit 1; }; ")
                             .arg(sbuild, tree)
-                      + QStringLiteral("{ [ \"$(docker image inspect -f '{{index .Config.Labels "
-                                       "\"remora.builder\"}}' remora-builder:latest 2>/dev/null)\" "
-                                       "= 2 ] || docker build -t remora-builder:latest -f "
-                                       "%1/builder.Dockerfile %1; } || { echo \"mesa_source "
+                      + builderSelection
+                      + QStringLiteral(" || { echo \"mesa_source "
                                        "preparation: the builder image failed — stopping\" >&2; "
                                        "exit 1; }; ")
-                            .arg(sbuild)
                       // the full build's own container run, so the module build gets the same
                       // lunch, bounds and environment — only do-build.sh's arguments differ
                       + steps.last()

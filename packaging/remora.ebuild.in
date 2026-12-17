@@ -22,18 +22,19 @@ S="${WORKDIR}/Remora-${PV}"
 LICENSE="GPL-3"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="test"
+IUSE="test +webengine"
 RESTRICT="!test? ( test )"
 
-# Qt 6: Core Widgets Test Network Sql+SQLite DBus OpenGLWidgets (qtbase), Multimedia, WebEngineWidgets. The
-# mirror decodes and records with FFmpeg; the host frame encoder and decoder link it too, and
-# remora-frame-decoder (host_decode) exports VA surfaces itself. The phone link makes its key and
-# certificate with OpenSSL's libcrypto.
+# Qt 6: Core Widgets Test Network Sql+SQLite DBus OpenGLWidgets (qtbase), Multimedia, and under
+# USE=webengine WebEngineWidgets, which only the embedded Reddit sign-in window uses: without it the
+# Reddit login is a manual sign-in. The mirror decodes and records with FFmpeg; the host frame
+# encoder and decoder link it too, and remora-frame-decoder (host_decode) exports VA surfaces
+# itself. The phone link makes its key and certificate with OpenSSL's libcrypto.
 COMMON_DEPEND="
 	dev-libs/openssl:=
 	dev-qt/qtbase:6[dbus,gui,network,opengl,sql,sqlite,widgets]
 	dev-qt/qtmultimedia:6
-	dev-qt/qtwebengine:6[widgets]
+	webengine? ( dev-qt/qtwebengine:6[widgets] )
 	media-libs/libva:=
 	media-video/ffmpeg:=
 "
@@ -77,6 +78,7 @@ src_configure() {
 	# helpers, instead of at the extracted source tree it was built from.
 	local mycmakeargs=(
 		-DREMORA_INSTALLED_VENDOR=ON
+		-DREMORA_WEBENGINE=$(usex webengine)
 	)
 	cmake_src_configure
 }
@@ -89,6 +91,7 @@ src_test() {
 	# Python is required here, so the suites that need it fail configure rather than drop out.
 	local mycmakeargs=(
 		-DREMORA_INSTALLED_VENDOR=OFF
+		-DREMORA_WEBENGINE=$(usex webengine)
 		-DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
 		-DPython3_EXECUTABLE="${PYTHON}"
 	)

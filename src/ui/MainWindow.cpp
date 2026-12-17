@@ -7460,16 +7460,17 @@ void MainWindow::rebuildIntegrationsList() {
         // arm64-injected apps read differently: they run under the native bridge, and their
         // UPDATE OWNER decides what Play can do to them (bd remora-4ei.91). Shell-claimed is
         // PROTECTED — Play cannot silently push the broken x86_64 split, updates come only from
-        // Update ARM apps. Play-owned or unclaimed is only REPAIRED AFTER THE FACT — Play may
-        // overwrite it at any update, and the guard puts the arm64 build back at the next
+        // Update ARM apps. Without Remora's claim, the guard can only REPAIR AFTER THE FACT:
+        // an update may overwrite the arm64 build, and the guard puts it back at the next
         // Connect. Say which, because one is preventive and the other leaves a broken window.
         // Without an owner answer yet (probe pending or stale), fall back to the pin alone.
         const bool arm = armApps_.contains(e.pkg);
         const bool pinned = isArmPinned(pcfg, e.pkg);
         const bool ownerKnown = armOwners_.contains(e.pkg);
         const QString owner = armOwners_.value(e.pkg);
+        const auto ownerKind = classifyArmUpdateOwner(owner);
         QString tag, tip;
-        if (ownerKnown && armUpdateOwnerProtects(owner)) {
+        if (ownerKnown && ownerKind == ArmUpdateOwnerKind::Protected) {
             tag = QStringLiteral("   · arm64 (protected)");
             tip = QStringLiteral(
                 "This app has no working x86_64 build, so Remora keeps it on arm64 (it runs "
@@ -7477,23 +7478,32 @@ void MainWindow::rebuildIntegrationsList() {
                 "claim, so Play cannot silently push the broken x86_64 split over it. New "
                 "versions come only from Update ARM apps, which keeps it arm64.");
         } else if (ownerKnown) {
-            const bool play = owner == QLatin1String("com.android.vending");
-            tag = play ? QStringLiteral("   · arm64 (Play-owned)")
-                       : QStringLiteral("   · arm64 (unclaimed)");
-            tip = (play ? QStringLiteral(
-                       "This app runs as arm64 (native bridge), but PLAY still owns its "
-                       "updates — it can overwrite it with the broken x86_64 build at any "
-                       "update. ")
-                        : QStringLiteral(
-                       "This app runs as arm64 (native bridge), but no update-ownership claim "
-                       "is recorded — Play may silently auto-update it onto the broken x86_64 "
-                       "build. "))
-                  + QStringLiteral(
-                      "The arm guard puts the arm64 build back at the next Connect; the app "
-                      "may be broken in between.\n\nTo claim it for Remora now, reinstall it "
-                      "via Import / export… → Install ARM app from Google Play — app data is "
-                      "kept, and the fetch reports the claim as it finishes. A guard repair "
-                      "after Play's first strike claims it the same way.");
+            if (ownerKind == ArmUpdateOwnerKind::Play) {
+                tag = QStringLiteral("   · arm64 (Play-owned)");
+                tip = QStringLiteral(
+                    "This app runs as arm64 (native bridge), but PLAY still owns its "
+                    "updates — it can overwrite it with the broken x86_64 build at any "
+                    "update. ");
+            } else if (ownerKind == ArmUpdateOwnerKind::Other) {
+                tag = QStringLiteral("   · arm64 (owned by another app)");
+                tip = QStringLiteral(
+                    "This app runs as arm64 (native bridge). %1 owns its updates, so "
+                    "Remora's update protection does not apply. ").arg(owner);
+            } else {
+                tag = QStringLiteral("   · arm64 (unclaimed)");
+                tip = QStringLiteral(
+                    "This app runs as arm64 (native bridge), but no update-ownership claim "
+                    "is recorded — Play may silently auto-update it onto the broken x86_64 "
+                    "build. ");
+            }
+            tip += QStringLiteral(
+                "The arm guard puts the arm64 build back at the next Connect; the app "
+                "may be broken in between.\n\nTo claim it for Remora now, reinstall it "
+                "via Import / export… → Install ARM app from Google Play — app data is "
+                "kept, and the fetch reports the claim as it finishes.");
+            tip += ownerKind == ArmUpdateOwnerKind::Other
+                ? QStringLiteral(" A guard repair after an overwrite claims it the same way.")
+                : QStringLiteral(" A guard repair after Play's first strike claims it the same way.");
         } else if (pinned) {
             tag = QStringLiteral("   · arm64 (auto-repair)");
             tip = QStringLiteral(
@@ -8028,42 +8038,33 @@ void MainWindow::installArmApp(const QString &profile, const QString &pkg) {
     auto *w = new ArmAppInstallWorker(b, cfg, pkg, this);
     connect(w, &ArmAppInstallWorker::sigLine, this, &MainWindow::appendLog);
     connect(w, &ArmAppInstallWorker::sigDone, this, [this, profile, pkg](bool ok, QString detail) {
-        setRunning(false);
-        statusBar()->showMessage(detail, ok ? 8000 : 0);
         if (!ok) {
+            setRunning(false);
+            statusBar()->showMessage(detail);
             // Say it in the log too, not just a status bar message that scrolls away — a failed
             // repair is exactly the thing a user needs to be able to read back later.
             appendLog(QStringLiteral("=== ARM install FAILED for %1: %2 ===").arg(pkg, detail));
             return;
         }
-        // Trust the DEVICE, not the exit code. The fetch script can return 0 having installed
-        // nothing that took effect, and a pin recorded against an app that is still x86_64 makes
-        // the guard re-fetch it forever while the app stays broken. Ask what the ABI actually is
-        // before recording anything (bd remora-e5x.31). Off the UI thread — this talks to the
-        // device, the same reason probeArmApps() does.
-        RemoraConfig probe = loadInstance(path_, profile);
-        probe.integration.armApps = QStringList{pkg};
+        statusBar()->showMessage(QStringLiteral("checking the ARM build of %1…").arg(pkg));
+        // A fetch can exit zero without an effective install. Confirm the ABI on the device
+        // before saving a pin, which would make the guard re-fetch the app on later checks.
+        const RemoraConfig probe = loadInstance(path_, profile);
         const Backend pb = inferBackend(probe);
         auto *verify = QThread::create([this, profile, pkg, probe, pb] {
             RealSpawner sp;
-            const bool stillWrong = !armPinsNeedingRepair(sp, probe, pb).isEmpty();
+            const bool confirmed = armAbiConfirmed(sp, probe, pb, pkg);
             QMetaObject::invokeMethod(
                 this,
-                [this, profile, pkg, stillWrong] {
-                    if (stillWrong) {
-                        appendLog(QStringLiteral(
-                                      "=== %1: the fetch reported success but the app is STILL "
-                                      "not arm64 — not pinning it, because a pin here would make "
-                                      "the guard retry forever against an app that never "
-                                      "changed ===")
-                                      .arg(pkg));
-                        statusBar()->showMessage(
-                            QStringLiteral("%1 is still not arm64 — see the Log pane").arg(pkg), 0);
+                [this, profile, pkg, confirmed] {
+                    setRunning(false);
+                    if (!confirmed) {
+                        const QString message =
+                            QStringLiteral("could not confirm the ARM64 build of %1").arg(pkg);
+                        appendLog(message);
+                        statusBar()->showMessage(message);
                         return;
                     }
-                    // A successful ARM fetch IS the statement that this app has no working x86_64
-                    // build — record it so the guard puts it back when Play overwrites it, instead
-                    // of the user rediscovering the same crash weeks later.
                     RemoraConfig pcfg = loadInstance(path_, profile);
                     if (!isArmPinned(pcfg, pkg)) {
                         setArmPinned(pcfg, pkg, true);
@@ -8076,6 +8077,8 @@ void MainWindow::installArmApp(const QString &profile, const QString &pkg) {
                                       "Play replaces it with an x86_64 build")
                                       .arg(pkg));
                     }
+                    statusBar()->showMessage(QStringLiteral("confirmed %1 is installed as arm64")
+                                                 .arg(pkg), 8000);
                     if (profile == instance_) refreshAppsPage();  // new entry + arm64 badge
                 },
                 Qt::QueuedConnection);

@@ -632,6 +632,21 @@ private slots:
         QVERIFY(!stalePifProfile(QStringLiteral("{\"SECURITY_PATCH\":\"2026-01-30\"}"), today).has_value());
     }
 
+    void pifStalenessHonorsCustomCutoff() {
+        const QDate today = QDate::fromString(QStringLiteral("2026-02-15"), Qt::ISODate);
+        auto json = [](const QString &patch) {
+            return QStringLiteral("{\"SECURITY_PATCH\":\"%1\"}").arg(patch);
+        };
+        QVERIFY(!remora::stalePifProfile(json(QStringLiteral("2025-11-16")), today, 3).has_value());
+
+        // The default six-month cutoff would leave this profile unreported.
+        const QString patch = QStringLiteral("2025-11-15");
+        const auto stale = remora::stalePifProfile(json(patch), today, 3);
+        QVERIFY(stale.has_value());
+        QCOMPARE(stale->securityPatch, patch);
+        QCOMPARE(stale->monthsOld, 3);
+    }
+
     void pifStalenessReportsUndatableButNotAbsent() {
         const QDate today(2026, 7, 29);
         // No SECURITY_PATCH, a malformed one, and unparseable JSON are all UNDATABLE, which is
@@ -646,6 +661,34 @@ private slots:
         // But NO profile at all is silence — that is the feature's problem, not this check's.
         QVERIFY(!stalePifProfile(QString(), today).has_value());
         QVERIFY(!stalePifProfile(QStringLiteral("   \n "), today).has_value());
+    }
+
+    void pifStalenessReportsUnusablePatchDates_data() {
+        QTest::addColumn<QString>("json");
+        QTest::addColumn<QString>("expectedPatch");
+
+        QTest::newRow("array document")
+            << QStringLiteral(R"(["2025-04-05"])") << QString();
+        QTest::newRow("numeric patch")
+            << QStringLiteral(R"({"SECURITY_PATCH":20250405})") << QString();
+        QTest::newRow("empty patch")
+            << QStringLiteral(R"({"SECURITY_PATCH":""})") << QString();
+        QTest::newRow("date with suffix")
+            << QStringLiteral(R"({"SECURITY_PATCH":"2025-04-05x"})")
+            << QStringLiteral("2025-04-05x");
+        QTest::newRow("date with embedded newline")
+            << QStringLiteral(R"({"SECURITY_PATCH":"2025-04\n-05"})")
+            << QStringLiteral("2025-04\n-05");
+    }
+
+    void pifStalenessReportsUnusablePatchDates() {
+        QFETCH(QString, json);
+        QFETCH(QString, expectedPatch);
+
+        const auto result = stalePifProfile(json, QDate(2026, 7, 29));
+        QVERIFY2(result.has_value(), qPrintable(json));
+        QCOMPARE(result->monthsOld, -1);
+        QCOMPARE(result->securityPatch, expectedPatch);
     }
 
     // bd remora-4ei.55: the entry records a property of the PRE-BUILT images and has no
@@ -848,7 +891,111 @@ private slots:
         QCOMPARE(lunchConfigFor(17), QStringLiteral("remora_x86_64-cp2a-userdebug"));
         QVERIFY(lunchConfigFor(15).isEmpty());
         QVERIFY(lunchConfigFor(18).isEmpty());
+        QVERIFY(lunchConfigFor(7).isEmpty());
         QVERIFY(lunchConfigFor(0).isEmpty());
+    }
+
+    // The words a make variable ends up holding, read the way make reads them: backslash
+    // continuations join lines, '#' starts a comment, ':=' and '=' replace and '+=' appends. A
+    // comment or a longer name that merely contains the product is not the product.
+    static QStringList makeVariableWords(const QString &text, const QString &var) {
+        QStringList logical;
+        QString pending;
+        for (QString line : text.split(QLatin1Char('\n'))) {
+            if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+            const qsizetype hash = line.indexOf(QLatin1Char('#'));
+            if (hash >= 0) line.truncate(hash);
+            if (line.endsWith(QLatin1Char('\\'))) {
+                line.chop(1);
+                pending += line + QLatin1Char(' ');
+                continue;
+            }
+            logical << pending + line;
+            pending.clear();
+        }
+        if (!pending.isEmpty()) logical << pending;
+        const QRegularExpression assign(QStringLiteral("^\\s*%1\\s*(:=|\\+=|\\?=|=)(.*)$")
+                                            .arg(QRegularExpression::escape(var)));
+        QStringList words;
+        for (const QString &l : logical) {
+            const QRegularExpressionMatch m = assign.match(l);
+            if (!m.hasMatch()) continue;
+            const QStringList value = m.captured(2).split(QRegularExpression(QStringLiteral("\\s+")),
+                                                          Qt::SkipEmptyParts);
+            const QString op = m.captured(1);
+            if (op == QStringLiteral("+=")) words << value;
+            else if (op == QStringLiteral("?=")) { if (words.isEmpty()) words = value; }
+            else words = value;
+        }
+        return words;
+    }
+
+    void makeVariableWordsReadsLikeMake() {
+        const QString mk = QStringLiteral(
+            "# PRODUCT_MAKEFILES := $(LOCAL_DIR)/commented.mk\n"
+            "PRODUCT_MAKEFILES := \\\n"
+            "    $(LOCAL_DIR)/a.mk \\\r\n"
+            "    $(LOCAL_DIR)/b.mk # trailing comment\n"
+            "PRODUCT_MAKEFILES_EXTRA := $(LOCAL_DIR)/longer.mk\n"
+            "PRODUCT_MAKEFILES += $(LOCAL_DIR)/c.mk\n"
+            "PRODUCT_NAME := first\n"
+            "PRODUCT_NAME := second\n");
+        QCOMPARE(makeVariableWords(mk, QStringLiteral("PRODUCT_MAKEFILES")),
+                 (QStringList{QStringLiteral("$(LOCAL_DIR)/a.mk"), QStringLiteral("$(LOCAL_DIR)/b.mk"),
+                              QStringLiteral("$(LOCAL_DIR)/c.mk")}));
+        QCOMPARE(makeVariableWords(mk, QStringLiteral("PRODUCT_NAME")),
+                 QStringList{QStringLiteral("second")});
+        QVERIFY(makeVariableWords(mk, QStringLiteral("PRODUCT_DEVICE")).isEmpty());
+        QVERIFY(makeVariableWords(QString(), QStringLiteral("PRODUCT_NAME")).isEmpty());
+    }
+
+    // The lunch product the registry hands to BUILD_LUNCH must be one the staged device tree
+    // defines: AndroidProducts.mk lists <product>.mk in PRODUCT_MAKEFILES, and that makefile sets
+    // PRODUCT_NAME := <product>. Renaming any one of the three alone makes lunch fail at the start
+    // of a build that has already spent its sync; this fails it here instead.
+    void registryLunchProductIsDefinedByTheDeviceTree() {
+        QDir root(QCoreApplication::applicationDirPath());
+        QString base;
+        for (int up = 0; up < 4; ++up) {
+            const QString cand =
+                root.absoluteFilePath(QStringLiteral("vendor/source-build/device-remora"));
+            if (QFileInfo(cand).isDir()) { base = cand; break; }
+            if (!root.cdUp()) break;
+        }
+        if (base.isEmpty()) base = sourcePath(QStringLiteral("vendor/source-build/device-remora"));
+        if (!QFileInfo(base).isDir())
+            QSKIP("the device tree is neither beside the test binary nor in the checkout");
+
+        const auto readAll = [](const QString &path, QString *out) {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+            *out = QString::fromUtf8(f.readAll());
+            return true;
+        };
+        QString products;
+        QVERIFY2(readAll(base + QStringLiteral("/AndroidProducts.mk"), &products),
+                 qPrintable(base + QStringLiteral("/AndroidProducts.mk is unreadable")));
+        const QStringList makefiles =
+            makeVariableWords(products, QStringLiteral("PRODUCT_MAKEFILES"));
+
+        int checked = 0;
+        for (const AndroidRelease &r : androidReleases()) {
+            if (r.lunchProduct.isEmpty()) continue;
+            ++checked;
+            const QString entry = QStringLiteral("$(LOCAL_DIR)/%1.mk").arg(r.lunchProduct);
+            QVERIFY2(makefiles.contains(entry),
+                     qPrintable(QStringLiteral("Android %1's lunch product '%2' is not in "
+                                               "PRODUCT_MAKEFILES (%3)")
+                                    .arg(r.version)
+                                    .arg(r.lunchProduct, makefiles.join(QLatin1Char(' ')))));
+            QString product;
+            const QString mkPath = base + QLatin1Char('/') + r.lunchProduct + QStringLiteral(".mk");
+            QVERIFY2(readAll(mkPath, &product), qPrintable(mkPath + QStringLiteral(" is unreadable")));
+            QCOMPARE(makeVariableWords(product, QStringLiteral("PRODUCT_NAME")),
+                     QStringList{r.lunchProduct});
+        }
+        // Non-vacuous: the source-buildable releases do carry a lunch product.
+        QVERIFY(checked > 0);
     }
 
     // bd remora-82c.2. The per-version facts now come from ONE registry, and every accessor reads

@@ -1175,6 +1175,83 @@ private slots:
                  QString());
     }
 
+    // `remora guest status`.
+    static GuestVm::Status stoppedStatus() {
+        GuestVm::Status st;
+        st.shipped = true;
+        st.provisioned = true;
+        st.image = QStringLiteral("Alpine 3.21, kernel 6.12");
+        return st;
+    }
+    static QString baseStatusText(const QString &dir) {
+        return QStringLiteral("guest:   stopped\nimage:   Alpine 3.21, kernel 6.12\nstate:   ") +
+               QDir::toNativeSeparators(dir) + QLatin1Char('\n');
+    }
+    void statusTextForAFailedStart() {
+        const QString dir = GuestVm::stateDir();
+        GuestVm::Status st = stoppedStatus();
+        st.failedStep = QStringLiteral("SSH reachable");
+        st.failureReason = QStringLiteral("SSH and Docker did not become ready");
+        const QString t = guestStatusText(st, GuestVm::imageDir(), dir);
+        QVERIFY2(t.startsWith(baseStatusText(dir)), qPrintable(t));
+        QVERIFY2(t.contains(QStringLiteral("\nlast start failed: SSH reachable: SSH and Docker did "
+                                           "not become ready\n")),
+                 qPrintable(t));
+        QVERIFY(t.contains(QDir::toNativeSeparators(dir + QStringLiteral("/console.log"))));
+        QVERIFY(t.contains(QStringLiteral("remora guest diagnose")));
+        QVERIFY(t.contains(QDir::toNativeSeparators(dir + QStringLiteral("/diagnose.txt"))));
+        QVERIFY(t.endsWith(QLatin1Char('\n')));
+        // No reason recorded: the step alone, and no dangling colon.
+        st.failureReason.clear();
+        QVERIFY(guestStatusText(st, GuestVm::imageDir(), dir)
+                    .contains(QStringLiteral("\nlast start failed: SSH reachable\n")));
+        // A line break inside the record stays on the one line.
+        st.failedStep = QStringLiteral("QEMU started\n");
+        st.failureReason = QStringLiteral("QEMU exited\nwith code 1");
+        const QString nl = guestStatusText(st, GuestVm::imageDir(), dir);
+        QVERIFY2(nl.contains(QStringLiteral("\nlast start failed: QEMU started: QEMU exited with "
+                                            "code 1\n")),
+                 qPrintable(nl));
+    }
+    void statusTextForAStoppedGuest() {
+        const QString dir = GuestVm::stateDir();
+        QCOMPARE(guestStatusText(stoppedStatus(), GuestVm::imageDir(), dir), baseStatusText(dir));
+        // A step that is only whitespace is no failure either.
+        GuestVm::Status st = stoppedStatus();
+        st.failedStep = QStringLiteral(" \n");
+        st.failureReason = QStringLiteral("stray");
+        QCOMPARE(guestStatusText(st, GuestVm::imageDir(), dir), baseStatusText(dir));
+    }
+    void statusTextForARunningGuest() {
+        const QString dir = GuestVm::stateDir();
+        GuestVm::Status st = stoppedStatus();
+        st.running = true;
+        st.pid = 4242;
+        st.sshPort = 2222;
+        st.accel = QStringLiteral("whpx");
+        st.failedStep = QStringLiteral("Docker reachable");
+        st.failureReason = QStringLiteral("old");
+        QCOMPARE(guestStatusText(st, GuestVm::imageDir(), dir),
+                 QStringLiteral("guest:   running (whpx, pid 4242, ssh on 127.0.0.1:2222)\n"
+                                "image:   Alpine 3.21, kernel 6.12\nstate:   ") +
+                     QDir::toNativeSeparators(dir) + QLatin1Char('\n'));
+    }
+    void statusTextNotShippedNorProvisioned() {
+        const QString img = GuestVm::imageDir();
+        const QString dir = GuestVm::stateDir();
+        GuestVm::Status st;
+        QCOMPARE(guestStatusText(st, img, dir),
+                 QStringLiteral("guest:   stopped\nimage:   not installed (expected in ") +
+                     QDir::toNativeSeparators(img) + QStringLiteral(")\nstate:   ") +
+                     QDir::toNativeSeparators(dir) +
+                     QStringLiteral(" (nothing provisioned yet)\n"));
+        // The failure line still follows today's lines unchanged.
+        st.failedStep = QStringLiteral("disks created");
+        const QString t = guestStatusText(st, img, dir);
+        QVERIFY(t.contains(QStringLiteral(" (nothing provisioned yet)\nlast start failed: disks "
+                                          "created\n")));
+    }
+
 private:
     static QString diagnoseText() {
         QFile f(GuestVm::stateDir() + QStringLiteral("/diagnose.txt"));

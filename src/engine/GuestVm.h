@@ -94,4 +94,9 @@ struct GuestChip {
 GuestChip guestRunnerChip(bool running, const QString &failedStep, const QString &failureReason,
                           const QString &dockerError, const QString &stateDir);
 
+// What `remora guest status` prints, from the guest's state alone: the guest, image and state
+// lines, newline-terminated, and for a stopped guest whose last start failed, that step, its reason
+// and where the logs are. Pure, as guestRunnerChip. `imageDir`/`stateDir` are GuestVm's.
+QString guestStatusText(const GuestVm::Status &st, const QString &imageDir, const QString &stateDir);
+
 }  // namespace remora

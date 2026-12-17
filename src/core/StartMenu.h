@@ -42,8 +42,9 @@ QString windowsArgs(const QStringList &args);
 // no trailing dot or space, not a device name (CON, NUL, COM1…), never empty.
 QString windowsFileName(const QString &name);
 
-// A PNG wrapped as a one-image .ico, which Windows reads natively at up to 256×256 (the agent's
-// icon renders are 192). Empty when the bytes are not a PNG of that size.
+// Wraps the PNG bytes unchanged in a one-image .ico. Requires the PNG signature, a complete
+// 13-byte IHDR with dimensions in the range 1–256, at least one IDAT, and a complete empty IEND
+// at the end of the input. Checks chunk framing without decoding pixels or verifying CRCs.
 QByteArray icoFromPng(const QByteArray &png);
 
 }  // namespace remora

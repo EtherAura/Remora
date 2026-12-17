@@ -68,9 +68,9 @@ static Backend backendArg(const QStringList &a, Backend def = Backend::Bare) {
     const int i = a.indexOf(QStringLiteral("--backend"));
     if (!(i > 0 && i + 1 < a.size())) return def;
     // The same refusal a backend=vm PROFILE gets at preflight. backendFromString maps every
-    // unknown spelling to Bare, which is right for an unset key and wrong for this one: `--backend
-    // vm` was accepted without a word and planned a local deploy while the usage line still
-    // advertised the flag.
+    // unknown spelling to the local backend (effectiveBackend(Bare): Remote where the local docker
+    // is Remora's own guest), which is wrong for this one: `--backend vm` was accepted without a
+    // word and planned a local deploy while the usage line still advertised the flag.
     if (isRetiredVmBackend(a[i + 1])) {
         QTextStream(stderr) << "remora: --backend vm: " << retiredVmBackendMessage() << '\n';
         ::exit(2);
@@ -955,19 +955,7 @@ static int cmdGuest(const QStringList &a, QTextStream &out) {
         return 1;
     };
     if (sub == QLatin1String("status")) {
-        const GuestVm::Status st = guest.status();
-        out << "guest:   " << (st.running ? QStringLiteral("running (%1, pid %2, ssh on 127.0.0.1:%3)")
-                                                   .arg(st.accel)
-                                                   .arg(st.pid)
-                                                   .arg(st.sshPort)
-                                             : QStringLiteral("stopped"))
-            << '\n'
-            << "image:   " << (st.shipped ? st.image : QStringLiteral("not installed (expected in %1)")
-                                                          .arg(QDir::toNativeSeparators(
-                                                              GuestVm::imageDir())))
-            << '\n'
-            << "state:   " << QDir::toNativeSeparators(GuestVm::stateDir())
-            << (st.provisioned ? QString() : QStringLiteral(" (nothing provisioned yet)")) << '\n';
+        out << guestStatusText(guest.status(), GuestVm::imageDir(), GuestVm::stateDir());
         return 0;
     }
     if (sub == QLatin1String("start")) {
@@ -2527,9 +2515,16 @@ static int cmdSourceBuild(const QStringList &a, QTextStream &out) {
     }
 
     RealSpawner sp;
+    QString stagingError;
+    const auto patchRoot = stageSourceAssets(sp, host, stagingError);
+    if (!patchRoot) {
+        QTextStream err(stderr);
+        err << "build --source: " << stagingError << "\n";
+        return 1;
+    }
     SourceBuildPlan plan;
     plan.tree = tree;
-    plan.patchRoot = stageSourceAssets(sp, host);
+    plan.patchRoot = *patchRoot;
     plan.sourceBuildDir = plan.patchRoot.left(plan.patchRoot.lastIndexOf(QLatin1Char('/')))
                           + QStringLiteral("/source-build");
     plan.enabledPatches = enabled;

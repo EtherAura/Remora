@@ -3,6 +3,7 @@
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <optional>
 
 #include "core/SourcePatches.h"  // VendorReader
 #include "engine/Engine.h"
@@ -136,13 +137,10 @@ QStringList ptyRunArgv(const QString &cmd, const QString &sshHost);
 // bash; it surfaced the moment the build ran as a systemd unit, which inherits the LOGIN shell.
 void posixShellEnv(QProcess &p);
 
-// Put the vendored source assets where the build host can read them, and return the patch root.
-// Local is a no-op (the vendor tree is already there); remote scps source-build + source-patches.
-// NB MainWindow keeps its OWN copy of this — deliberately, not by oversight. The GUI's runs on the
-// main thread from the Pull-source path and must keep the event loop turning (bd remora-51z), which
-// a plain Spawner cannot do; this one must not depend on Qt Widgets. Both are eight lines and do
-// the same two commands. If either grows, merge them behind an injected wait.
-QString stageSourceAssets(Spawner &sp, const QString &host);
+// Return the patch root after staging source-build and source-patches for a remote build.
+// Local builds use the vendor tree directly. On failure return nullopt and set error.
+// MainWindow stages separately to keep the GUI event loop turning.
+std::optional<QString> stageSourceAssets(Spawner &sp, const QString &host, QString &error);
 
 // The docker tag a source build produces. Carries the platform version, because a build for one
 // Android version landing in another's namespace is indistinguishable from the golden images, and

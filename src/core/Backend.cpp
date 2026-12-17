@@ -24,8 +24,11 @@ QString backendToString(Backend b) {
 // "vm" now lands here too, and that is deliberately NOT a silent migration to remote: see
 // isRetiredVmBackend(), which the loader uses to flag the profile so preflight can refuse it with
 // instructions instead of quietly deploying it somewhere else.
+//
+// The value is trimmed first, as isRetiredVmBackend() and gpuModeFromString() trim theirs: QSettings
+// keeps the padding of a quoted remorarc value, and an untrimmed " remote " would land on local.
 Backend backendFromString(const QString &s) {
-    if (s == QLatin1String("remote")) return Backend::Remote;
+    if (s.trimmed() == QLatin1String("remote")) return Backend::Remote;
     return effectiveBackend(Backend::Bare);
 }
 

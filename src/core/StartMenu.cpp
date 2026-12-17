@@ -2,6 +2,7 @@
 
 #include <QRegularExpression>
 #include <QtEndian>
+#include <limits>
 
 namespace remora {
 
@@ -46,13 +47,26 @@ QString windowsArgs(const QStringList &args) {
 }
 
 QString windowsFileName(const QString &name) {
+    constexpr int kMaxNameLength = 100;
+    const auto stripInvalidSuffix = [](QString &text) {
+        while (!text.isEmpty()) {
+            const QChar last = text.back();
+            // The UTF-16 limit can expose punctuation or cut a surrogate pair.
+            if (last != QLatin1Char('.') && last != QLatin1Char(' ') && !last.isHighSurrogate())
+                break;
+            text.chop(1);
+        }
+    };
     QString s;
     for (const QChar c : name)
         s += (c.unicode() < 0x20 || QStringLiteral("<>:\"/\\|?*").contains(c)) ? QLatin1Char('_')
                                                                                 : c;
     s = s.trimmed();
-    while (s.endsWith(QLatin1Char('.')) || s.endsWith(QLatin1Char(' '))) s.chop(1);
-    if (s.size() > 100) s = s.left(100).trimmed();
+    stripInvalidSuffix(s);
+    if (s.size() > kMaxNameLength) {
+        s = s.left(kMaxNameLength).trimmed();
+        stripInvalidSuffix(s);
+    }
     // A device name is reserved with any extension, so "NUL.lnk" opens the device, not a file.
     static const QRegularExpression kDevice(
         QStringLiteral("^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00B9\u00B2\u00B3])(\\..*)?$"),
@@ -61,9 +75,9 @@ QString windowsFileName(const QString &name) {
     const QRegularExpressionMatch device = kDevice.match(s);
     if (device.hasMatch()) {
         s.insert(device.capturedLength(1), QLatin1Char('_'));
-        if (s.size() > 100) {
-            s.truncate(100);
-            while (s.endsWith(QLatin1Char('.')) || s.endsWith(QLatin1Char(' '))) s.chop(1);
+        if (s.size() > kMaxNameLength) {
+            s.truncate(kMaxNameLength);
+            stripInvalidSuffix(s);
         }
     }
     return s;
@@ -71,12 +85,37 @@ QString windowsFileName(const QString &name) {
 
 QByteArray icoFromPng(const QByteArray &png) {
     static const QByteArray kSignature("\x89PNG\r\n\x1a\n", 8);
-    // The IHDR chunk is always first: width and height are its first two fields.
-    if (png.size() < 24 || !png.startsWith(kSignature) || png.mid(12, 4) != "IHDR") return {};
+    constexpr qsizetype kChunkFraming = 12;  // length, type and CRC
+    constexpr qsizetype kIcoHeader = 6 + 16;
+    if (!png.startsWith(kSignature)) return {};
+
+    qsizetype offset = kSignature.size();
+    bool sawIdat = false;
+    for (;;) {
+        const qsizetype remaining = png.size() - offset;
+        if (remaining < kChunkFraming) return {};
+        const char *chunk = png.constData() + offset;
+        const quint32 length = qFromBigEndian<quint32>(chunk);
+        if (length > quint64(remaining - kChunkFraming)) return {};
+        const QByteArrayView type(chunk + 4, 4);
+        if (offset == kSignature.size() && (type != "IHDR" || length != 13)) return {};
+
+        offset += kChunkFraming + qsizetype(length);
+        if (type == "IDAT") sawIdat = true;
+        if (type == "IEND") {
+            if (length != 0 || !sawIdat || offset != png.size()) return {};
+            break;
+        }
+    }
+
+    if (quint64(offset) > std::numeric_limits<quint32>::max() ||
+        offset > std::numeric_limits<qsizetype>::max() - kIcoHeader)
+        return {};
+    // Width and height are the first two fields of the validated IHDR.
     const quint32 w = qFromBigEndian<quint32>(png.constData() + 16);
     const quint32 h = qFromBigEndian<quint32>(png.constData() + 20);
     if (w == 0 || h == 0 || w > 256 || h > 256) return {};
-    QByteArray ico(6 + 16, '\0');
+    QByteArray ico(kIcoHeader, '\0');
     char *d = ico.data();
     qToLittleEndian<quint16>(1, d + 2);  // type: icon
     qToLittleEndian<quint16>(1, d + 4);  // one image
@@ -84,8 +123,8 @@ QByteArray icoFromPng(const QByteArray &png) {
     d[7] = char(h == 256 ? 0 : h);
     qToLittleEndian<quint16>(1, d + 10);   // colour planes
     qToLittleEndian<quint16>(32, d + 12);  // bits per pixel
-    qToLittleEndian<quint32>(quint32(png.size()), d + 14);
-    qToLittleEndian<quint32>(6 + 16, d + 18);  // where the image starts
+    qToLittleEndian<quint32>(quint32(offset), d + 14);
+    qToLittleEndian<quint32>(kIcoHeader, d + 18);  // where the image starts
     return ico + png;
 }
 

@@ -7,6 +7,7 @@
 #include <QtTest>
 
 #include <algorithm>
+#include <utility>
 
 #include "TestPlatform.h"
 #include "core/PublicImage.h"
@@ -109,6 +110,51 @@ private slots:
         QVERIFY(!implicit.image.imageTag);
         QVERIFY(!implicit.image.androidVersion);
         QCOMPARE(implicit.backend.dataDir, saved.backend.dataDir);
+    }
+
+    // Outside the guest branch, every reader on a missing remorarc answers empty (or its
+    // fallback) and leaves nothing behind: reading is never what brings the file into being.
+    void readersOnAMissingRemorarcReturnEmptyAndWriteNothing() {
+        const ScopedLocalDockerIsGuest guest(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        QVERIFY(!QFileInfo::exists(path));
+        const auto dirIsEmpty = [&dir] {
+            return QDir(dir.path()).entryList(QDir::AllEntries | QDir::Hidden | QDir::System |
+                                              QDir::NoDotAndDotDot)
+                .isEmpty();
+        };
+
+        const RemoraConfig c = loadInstance(path, QStringLiteral("My Profile"));
+        QCOMPARE(c.backend.containerName, std::optional<QString>("remora-my-profile"));
+        QVERIFY(!c.image.imageTag);
+        QVERIFY(!c.image.androidVersion);
+        QVERIFY(!c.backend.backend);
+        QVERIFY(!c.gpu.mode);
+        QVERIFY(!c.display.width);
+        QVERIFY(!c.display.height);
+        QVERIFY(!c.backend.dataDir);
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(dirIsEmpty());
+
+        QVERIFY(listInstances(path).isEmpty());
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(dirIsEmpty());
+
+        QCOMPARE(activeInstance(path), QStringLiteral("default"));
+        QVERIFY(!QFileInfo::exists(path));
+        QCOMPARE(activeInstance(path, QStringLiteral("other")), QStringLiteral("other"));
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(dirIsEmpty());
+
+        QVERIFY(loadDeployments(path).isEmpty());
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(dirIsEmpty());
+
+        QVERIFY(loadImageSources(path).isEmpty());
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(dirIsEmpty());
     }
 
     // Every case below writes to a QTemporaryDir, but the store's default path is the user's real
@@ -382,6 +428,56 @@ private slots:
         const QStringList expected{QStringLiteral("camera-a"), QStringLiteral("camera-b")};
         QVERIFY(inherited.input.cameraDevices.has_value());
         QCOMPARE(*inherited.input.cameraDevices, expected);
+    }
+
+    void explicitlyEmptySshHostRoundTrip() {
+        const ScopedLocalDockerIsGuest guest(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString profile = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/ssh_host");
+        const QString profileKey = QStringLiteral("Instance-x/ssh_host");
+        const QString sharedHost = QStringLiteral("shared-ssh-host-value");
+        {
+            QFile fixture(path);
+            QVERIFY(fixture.open(QIODevice::WriteOnly));
+            const QByteArray ini = "[Defaults]\nssh_host=" + sharedHost.toUtf8()
+                                   + "\n[Instance-x]\nssh_host=\n";
+            QCOMPARE(fixture.write(ini), qint64(ini.size()));
+            QVERIFY(fixture.flush());
+        }
+
+        RemoraConfig loaded = loadInstance(path, profile);
+        QVERIFY(loaded.backend.sshHost.has_value());
+        QVERIFY(loaded.backend.sshHost->isEmpty());
+        QCOMPARE(inferBackend(loaded), Backend::Bare);
+
+        saveInstance(path, profile, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QVERIFY(s.contains(profileKey));
+            QVERIFY(s.value(profileKey).toString().isEmpty());
+        }
+        loaded = loadInstance(path, profile);
+        QVERIFY(loaded.backend.sshHost.has_value());
+        QVERIFY(loaded.backend.sshHost->isEmpty());
+
+        loaded.backend.sshHost.reset();
+        saveInstance(path, profile, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QVERIFY(!s.contains(profileKey));
+            QCOMPARE(s.value(defaultsKey).toString(), sharedHost);
+        }
+        const RemoraConfig inherited = loadInstance(path, profile);
+        QVERIFY(inherited.backend.sshHost.has_value());
+        QCOMPARE(*inherited.backend.sshHost, sharedHost);
+        QCOMPARE(inferBackend(inherited), Backend::Remote);
     }
 
     // bd remora-6laf.8 — the Google Play option and the terms version it was accepted under
@@ -766,6 +862,126 @@ private slots:
             QCOMPARE(s.status(), QSettings::NoError);
         }
         QCOMPARE(loadInstance(path, profile).mirror.windowFullscreen, std::optional<bool>(true));
+    }
+
+    void loadsLayeredIntegerSettings_data() {
+        QTest::addColumn<QByteArray>("value");
+        QTest::addColumn<bool>("hasDefaults");
+        QTest::addColumn<bool>("valid");
+        QTest::addColumn<int>("expectedValue");
+        for (bool hasDefaults : {false, true}) {
+            const char *layer = hasDefaults ? "with-defaults" : "without-defaults";
+            QTest::addRow("missing-%s", layer) << QByteArray() << hasDefaults << false << 0;
+            QTest::addRow("blank-%s", layer) << QByteArray("") << hasDefaults << false << 0;
+            QTest::addRow("trailing-text-%s", layer) << QByteArray("12px") << hasDefaults << false << 0;
+            QTest::addRow("overflow-%s", layer) << QByteArray("99999999999") << hasDefaults << false << 0;
+            QTest::addRow("embedded-newline-%s", layer) << QByteArray("12\\n34") << hasDefaults << false << 0;
+        }
+        QTest::newRow("explicit-zero") << QByteArray("0") << true << true << 0;
+        QTest::newRow("negative-coordinate") << QByteArray("-40") << true << true << -40;
+    }
+
+    void loadsLayeredIntegerSettings() {
+        QFETCH(QByteArray, value);
+        QFETCH(bool, hasDefaults);
+        QFETCH(bool, valid);
+        QFETCH(int, expectedValue);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString profile = QStringLiteral("mirror");
+        QByteArray ini = "[Defaults]\n";
+        if (hasDefaults)
+            ini += "window_x=120\nwidth=1280\n";
+        ini += "[Instance-mirror]\n";
+        if (!value.isNull()) {
+            const QByteArray width = valid ? QByteArray("1440") : value;
+            ini += "window_x=" + value + "\nwidth=" + width + '\n';
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(file.write(ini), ini.size());
+        QVERIFY(file.flush());
+        file.close();
+
+        const RemoraConfig loaded = loadInstance(path, profile);
+        std::optional<int> expectedX;
+        std::optional<int> expectedWidth;
+        if (hasDefaults) {
+            expectedX = 120;
+            expectedWidth = 1280;
+        }
+        if (valid) {
+            expectedX = expectedValue;
+            expectedWidth = 1440;
+        }
+        QCOMPARE(loaded.mirror.windowX, expectedX);
+        QCOMPARE(loaded.display.width, expectedWidth);
+
+        if (valid) {
+            const QString savedProfile = QStringLiteral("saved");
+            saveInstance(path, savedProfile, loaded);
+            const RemoraConfig reloaded = loadInstance(path, savedProfile);
+            QCOMPARE(reloaded.mirror.windowX, expectedX);
+            QCOMPARE(reloaded.display.width, expectedWidth);
+        }
+    }
+
+    void loadsLayeredBooleanSettings_data() {
+        QTest::addColumn<QByteArray>("defaults");
+        QTest::addColumn<QByteArray>("instance");
+        QTest::addColumn<bool>("expectedSet");
+        QTest::addColumn<bool>("expectedValue");
+
+        for (const QByteArray &defaults : {QByteArray("true"), QByteArray("false"), QByteArray()}) {
+            const bool hasDefault = !defaults.isNull();
+            const char *layer = hasDefault ? defaults.constData() : "no-default";
+            const bool inherited = defaults == "true";
+            QTest::addRow("missing-%s", layer) << defaults << QByteArray() << hasDefault << inherited;
+            for (const auto &invalid : {
+                     std::pair{"blank", ""},
+                     std::pair{"misspelled", "flase"},
+                     std::pair{"longer", "truely"},
+                     std::pair{"embedded-newline", "tr\\nue"},
+                     std::pair{"list", "true,false"},
+                     std::pair{"longer-number", "01"},
+                 }) {
+                QTest::addRow("%s-%s", invalid.first, layer)
+                    << defaults << QByteArray(invalid.second) << hasDefault << inherited;
+            }
+            for (const QByteArray &yes : {QByteArray("true"), QByteArray("TRUE"), QByteArray("1"),
+                                          QByteArray("\"  TrUe  \"")}) {
+                QTest::addRow("explicit-%s-%s", yes.constData(), layer) << defaults << yes << true << true;
+            }
+            for (const QByteArray &no : {QByteArray("false"), QByteArray("False"), QByteArray("0")}) {
+                QTest::addRow("explicit-%s-%s", no.constData(), layer) << defaults << no << true << false;
+            }
+        }
+        QTest::newRow("invalid-default-only") << QByteArray("flase") << QByteArray() << false << false;
+    }
+
+    void loadsLayeredBooleanSettings() {
+        QFETCH(QByteArray, defaults);
+        QFETCH(QByteArray, instance);
+        QFETCH(bool, expectedSet);
+        QFETCH(bool, expectedValue);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        QByteArray ini = "[Defaults]\n";
+        if (!defaults.isNull())
+            ini += "audio=" + defaults + '\n';
+        ini += "[Instance-x]\n";
+        if (!instance.isNull())
+            ini += "audio=" + instance + '\n';
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(file.write(ini), ini.size());
+        QVERIFY(file.flush());
+        file.close();
+
+        const auto expected = expectedSet ? std::optional<bool>(expectedValue) : std::nullopt;
+        QCOMPARE(loadInstance(path, QStringLiteral("x")).mirror.audio, expected);
     }
 
     void roundTripsSignedMirrorWindowCoordinates_data() {
@@ -1208,6 +1424,169 @@ private slots:
         const RemoraConfig y = loadInstance(path, QStringLiteral("y"));
         QVERIFY(!y.gpu.mode.has_value());
         QCOMPARE(y.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+    }
+
+    void resaveInstanceGpuMode_data() {
+        QTest::addColumn<QString>("defaultsMode");
+        QTest::addColumn<QString>("instanceMode");
+        QTest::addColumn<bool>("instanceModeValid");
+
+        QTest::newRow("malformed-without-default")
+            << QString() << QStringLiteral("hots") << false;
+        QTest::newRow("malformed-with-valid-default")
+            << QStringLiteral("host") << QStringLiteral("host-extra") << false;
+        QTest::newRow("malformed-with-newline")
+            << QStringLiteral("host") << QStringLiteral("host\nguest") << false;
+        QTest::newRow("valid-with-malformed-default")
+            << QStringLiteral("hots") << QStringLiteral("host") << true;
+    }
+
+    void resaveInstanceGpuMode() {
+        QFETCH(QString, defaultsMode);
+        QFETCH(QString, instanceMode);
+        QFETCH(bool, instanceModeValid);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/gpu_mode");
+        const QString modeKey = QStringLiteral("Instance-x/gpu_mode");
+        const QString widthKey = QStringLiteral("Instance-x/width");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            if (!defaultsMode.isNull()) s.setValue(defaultsKey, defaultsMode);
+            s.setValue(modeKey, instanceMode);
+            s.setValue(widthKey, 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        const auto expectedMode = instanceModeValid || defaultsMode == QStringLiteral("host")
+            ? std::optional<GpuMode>(GpuMode::Host) : std::nullopt;
+        const auto expectedUnrecognised = instanceModeValid
+            ? std::nullopt : std::optional<QString>(instanceMode);
+        RemoraConfig loaded = loadInstance(path, name);
+        QCOMPARE(loaded.gpu.mode, expectedMode);
+        QCOMPARE(loaded.gpu.unrecognisedMode, expectedUnrecognised);
+        QCOMPARE(loaded.display.width, std::optional<int>(1024));
+
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QVERIFY(s.contains(modeKey));
+            QCOMPARE(s.value(modeKey).toString(), instanceMode);
+            QCOMPARE(s.contains(defaultsKey), !defaultsMode.isNull());
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+        }
+
+        RemoraConfig reloaded = loadInstance(path, name);
+        QCOMPARE(reloaded.gpu.mode, expectedMode);
+        QCOMPARE(reloaded.gpu.unrecognisedMode, expectedUnrecognised);
+        if (instanceModeValid) return;
+
+        reloaded.gpu.mode = GpuMode::Guest;
+        reloaded.gpu.unrecognisedMode.reset();
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral("guest"));
+        }
+        const RemoraConfig corrected = loadInstance(path, name);
+        QCOMPARE(corrected.gpu.mode, std::optional<GpuMode>(GpuMode::Guest));
+        QVERIFY(!corrected.gpu.unrecognisedMode.has_value());
+    }
+
+    // A blank gpu_mode is no value: it neither sets a mode nor clears an unrecognised one, so a
+    // blank [Instance-x] key leaves whatever [Defaults] said, valid or not. The match is exact, so
+    // a capitalised "Host" is kept aside for preflight to refuse rather than read as host. Each
+    // [Defaults] needs its own file; the blank keys are checked on disk first, or the case below
+    // would prove nothing about a key that is present and empty.
+    void blankGpuModeDoesNotResetDefaultsAndCapitalisedIsUnrecognised() {
+        QTemporaryDir hostDir, autoDir, bareDir;
+        QVERIFY(hostDir.isValid());
+        QVERIFY(autoDir.isValid());
+        QVERIFY(bareDir.isValid());
+        const QString hostPath = rc(hostDir);
+        const QString autoPath = rc(autoDir);
+        const QString barePath = rc(bareDir);
+        {
+            QSettings s(hostPath, QSettings::IniFormat);
+            s.setValue("Defaults/gpu_mode", QStringLiteral("host"));
+            s.setValue("Instance-x/gpu_mode", QString());
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(autoPath, QSettings::IniFormat);
+            s.setValue("Defaults/gpu_mode", QStringLiteral("auto"));
+            s.setValue("Instance-y/gpu_mode", QString());
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(barePath, QSettings::IniFormat);
+            s.setValue("Instance-z/gpu_mode", QStringLiteral("Host"));
+            s.setValue("Instance-w/gpu_mode", QString());
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings h(hostPath, QSettings::IniFormat);
+            QVERIFY(h.contains("Instance-x/gpu_mode"));
+            QVERIFY(h.value("Instance-x/gpu_mode").toString().isEmpty());
+            QSettings a(autoPath, QSettings::IniFormat);
+            QVERIFY(a.contains("Instance-y/gpu_mode"));
+            QVERIFY(a.value("Instance-y/gpu_mode").toString().isEmpty());
+            QSettings b(barePath, QSettings::IniFormat);
+            QVERIFY(!b.contains("Defaults/gpu_mode"));
+            QVERIFY(b.contains("Instance-w/gpu_mode"));
+            QVERIFY(b.value("Instance-w/gpu_mode").toString().isEmpty());
+            QCOMPARE(b.value("Instance-z/gpu_mode").toString(), QStringLiteral("Host"));
+        }
+
+        const RemoraConfig x = loadInstance(hostPath, QStringLiteral("x"));
+        QCOMPARE(x.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
+        QVERIFY(!x.gpu.unrecognisedMode.has_value());
+
+        const RemoraConfig y = loadInstance(autoPath, QStringLiteral("y"));
+        QVERIFY(!y.gpu.mode.has_value());
+        QCOMPARE(y.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("auto")));
+
+        const RemoraConfig z = loadInstance(barePath, QStringLiteral("z"));
+        QVERIFY(!z.gpu.mode.has_value());
+        QCOMPARE(z.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("Host")));
+
+        const RemoraConfig w = loadInstance(barePath, QStringLiteral("w"));
+        QVERIFY(!w.gpu.mode.has_value());
+        QVERIFY(!w.gpu.unrecognisedMode.has_value());
+    }
+
+    // A quoted, padded backend=" remote " keeps its padding through QSettings (checked first, or
+    // the case below proves nothing) and must still load as remote, not fall back to local docker.
+    void loadInstanceReadsPaddedRemoteBackend() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-x/backend", QStringLiteral(" remote "));
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), QStringLiteral(" remote "));
+        }
+        const RemoraConfig c = loadInstance(path, QStringLiteral("x"));
+        QCOMPARE(c.backend.backend, std::optional<Backend>(Backend::Remote));
+        QVERIFY(!c.backend.retiredVmBackend);
     }
 
     // shortcut_mod is comma-separated alternatives, and a comma is QSettings' INI list separator:

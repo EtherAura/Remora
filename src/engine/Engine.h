@@ -656,6 +656,8 @@ void setAppMode(RemoraConfig &cfg, const QString &pkg, const QString &mode);
 // Play will happily "update" back to the broken split unless something puts them back.
 bool isArmPinned(const RemoraConfig &cfg, const QString &pkg);
 void setArmPinned(RemoraConfig &cfg, const QString &pkg, bool pinned);
+// The device positively identified this package with primaryCpuAbi=arm64-v8a.
+bool armAbiConfirmed(Spawner &sp, const RemoraConfig &cfg, Backend backend, const QString &pkg);
 // Which pinned packages have LOST their arm64 ABI on the live device (Play re-installed the
 // x86_64 split). Empty when everything is intact, the device is unreachable, or nothing is
 // pinned — the caller cannot distinguish those and does not need to: all three mean "no repair
