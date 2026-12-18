@@ -46,8 +46,9 @@ PlayIntegrityFork — osm0sis and contributors. GPL v3.
 
 QR Code generator library (C++) — Project Nayuki. MIT License (in its banner).
     https://www.nayuki.io/page/qr-code-generator-library  ·  src/third_party/qrcodegen/
-    qrcodegen.cpp and qrcodegen.hpp from the v1.8.0 release, unmodified. Draws the phone's
-    pairing code.
+    qrcodegen.cpp and qrcodegen.hpp from v1.8.0 draw the phone's pairing code. Remora
+    uses long arithmetic for the finder-pattern and color-balance penalties when
+    choosing a mask.
 
 
 == Linked libraries (runtime dependencies, not distributed here) ==

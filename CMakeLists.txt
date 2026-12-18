@@ -113,8 +113,8 @@ add_library(remora_core STATIC
     src/core/SourcePatches.cpp
     src/core/SplashFormats.cpp
     src/core/StartMenu.cpp
-    # Project Nayuki's QR Code generator, v1.8.0 unmodified (MIT; NOTICE): core/QrCode draws the
-    # phone's pairing code with it.
+    # Project Nayuki's QR Code generator v1.8.0 draws the phone's pairing code.
+    # See NOTICE for the MIT license and local scoring changes.
     src/third_party/qrcodegen/qrcodegen.cpp
 )
 target_include_directories(remora_core PUBLIC src)

@@ -21,6 +21,8 @@
  *   Software.
  */
 
+// Remora computes the finder-pattern and balance penalties in long.
+
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -786,7 +788,7 @@ bool QrCode::getBit(long x, int i) {
 
 const int QrCode::PENALTY_N1 =  3;
 const int QrCode::PENALTY_N2 =  3;
-const int QrCode::PENALTY_N3 = 40;
+const long QrCode::PENALTY_N3 = 40L;
 const int QrCode::PENALTY_N4 = 10;
 
 
