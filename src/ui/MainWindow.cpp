@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 #include "engine/AppTransfer.h"
+#include "engine/Appearance.h"
 #include "engine/PlayInstall.h"
 #include "engine/Addons.h"
 #include "engine/PublicImages.h"
@@ -1292,10 +1293,31 @@ void MainWindow::buildUi() {
             "transfer-apps / export-apks / import-apks."));
         connect(transferBtn, &QPushButton::clicked, this, &MainWindow::onTransferApps);
         runButtons_ << transferBtn;  // gated while any deploy/connect/install is running
+        auto *appearanceBtn = new QPushButton(themeIcon({"preferences-desktop-wallpaper",
+                                                          "preferences-desktop-theme"}),
+                                              QStringLiteral("Appearance"));
+        appearanceBtn->setToolTip(QStringLiteral("Manage the optional Android companion."));
+        auto *appearanceMenu = new QMenu(appearanceBtn);
+        if (!bundledAppearanceApk().isEmpty()) {
+            appearanceMenu->addAction(QStringLiteral("Install bundled companion"), this,
+                                      [this] { onAppearanceCommand(QStringLiteral("install-bundled")); });
+        }
+        appearanceMenu->addAction(QStringLiteral("Download companion APK"), this, [] {
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/EtherAura/Remora/releases")));
+        });
+        appearanceMenu->addAction(QStringLiteral("Install or update APK…"), this,
+                                   [this] { onAppearanceCommand(QStringLiteral("install")); });
+        appearanceMenu->addAction(QStringLiteral("Enable sync"), this,
+                                   [this] { onAppearanceCommand(QStringLiteral("enable")); });
+        appearanceMenu->addAction(QStringLiteral("Disable sync"), this,
+                                   [this] { onAppearanceCommand(QStringLiteral("disable")); });
+        appearanceBtn->setMenu(appearanceMenu);
+        runButtons_ << appearanceBtn;
         bl->addWidget(allBtn);
         bl->addWidget(noneBtn);
         bl->addSpacing(10);
         bl->addWidget(updateBtn);
+        bl->addWidget(appearanceBtn);
         bl->addSpacing(10);
         // Root-hiding MODE, in the bar rather than the table: unlike the denylist beside it, this
         // is one value for the whole profile — off/shamiko/denylist/full describes how Magisk
@@ -5007,6 +5029,42 @@ void MainWindow::onGooglePlayToggled(bool on) {
                             "it").arg(base.imageTag),
         8000);
     refreshImageGating();
+}
+
+void MainWindow::onAppearanceCommand(const QString &verb) {
+    const QString profile = instance_;
+    QStringList args{QStringLiteral("appearance"), verb, profile};
+    if (verb == QLatin1String("install")) {
+        const QString apk = QFileDialog::getOpenFileName(this, QStringLiteral("Install Remora Appearance"),
+                                                         {}, QStringLiteral("Android packages (*.apk)"));
+        if (apk.isEmpty()) return;
+        args << apk;
+    }
+    auto *process = new QProcess(this);
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    const QString title = QStringLiteral("Remora Appearance");
+    connect(process, &QProcess::errorOccurred, this, [this, process, title](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return;
+        setRunning(false);
+        showFailure(title, QStringLiteral("Could not start Remora"), process->errorString());
+        process->deleteLater();
+    });
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, process, profile, title](int code, QProcess::ExitStatus status) {
+        setRunning(false);
+        const QString message = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+        if (code != 0 || status != QProcess::NormalExit) {
+            showFailure(title, QStringLiteral("Appearance operation failed"), message);
+        } else {
+            if (profile == instance_)
+                cfg_.integration.appearanceSync = loadInstance(path_, profile).integration.appearanceSync;
+            noteRemorarcWritten();
+            QMessageBox::information(this, title, message);
+        }
+        process->deleteLater();
+    });
+    setRunning(true);
+    process->start(QCoreApplication::applicationFilePath(), args);
 }
 
 void MainWindow::runImageCommand(const QStringList &args, const QString &title) {

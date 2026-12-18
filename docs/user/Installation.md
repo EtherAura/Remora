@@ -21,6 +21,10 @@ Every [release](https://github.com/EtherAura/Remora/releases/latest) carries:
   runner, and `<installer>.whpx-receipt.json` once it has also passed on the Windows Hypervisor
   Platform.
 
+For optional [wallpaper and accent sync](Android-Apps-on-the-Desktop.md#follow-your-desktop-appearance)
+on Android 17, look for `Remora-<version>-android-appearance.apk` in the release assets.
+Older releases don't include this companion.
+
 A new version is published as a **prerelease** first. Its Windows installer has already been
 installed and used on a clean Windows machine by then, but GitHub's machines cannot run the Windows
 Hypervisor Platform that Remora's guest uses on a PC. The release becomes the latest one once that

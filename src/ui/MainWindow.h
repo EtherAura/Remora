@@ -94,6 +94,7 @@ private slots:
     // After Connect: re-fetch any arm64-pinned app Play has overwritten with an x86_64 build.
     void runArmGuard(const QString &profile);
     void onTransferApps();    // Apps page: transfer/export/import installed APKs dialog
+    void onAppearanceCommand(const QString &verb);
     void onOpenDeviceStorage();  // Apps page: browse <dataDir>/media/0 (= the device's /sdcard)
     // Shown when that path is not ours to open: the POSIX-ACL grant on this profile's storage,
     // behind pkexec. `pending` is reopened once the grant lands, so one click still gets there.

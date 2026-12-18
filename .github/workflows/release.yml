@@ -191,14 +191,14 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # The phone app, built from the SDK this runner carries, WITHOUT the release key: phone/build.sh
-  # and everything it compiles run here, where no secret is. The phone-sign job below signs it.
+  # Build the Android apps without the release key. The signing job runs no source-tree code.
   phone:
-    name: Phone app APK
+    name: Android apps (unsigned)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
       apk: ${{ steps.version.outputs.apk }}
+      appearance_apk: ${{ steps.version.outputs.appearance_apk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -216,6 +216,7 @@ jobs:
             exit 1
           fi
           echo "apk=Remora-$VERSION-android-phone.apk" >> "$GITHUB_OUTPUT"
+          echo "appearance_apk=Remora-$VERSION-android-appearance.apk" >> "$GITHUB_OUTPUT"
 
       # The two packages phone/build.sh needs, by name: a no-op when the image has them already, and
       # a newer image cannot change what the app is built with.
@@ -228,25 +229,30 @@ jobs:
       - name: Build, unsigned
         env:
           REMORA_PHONE_UNSIGNED: '1'
+          REMORA_APPEARANCE_UNSIGNED: '1'
         run: |
           set -euo pipefail
-          PATH="$JAVA_HOME_17_X64/bin:$PATH" phone/build.sh "$ANDROID_HOME"
+          export PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          phone/build.sh "$ANDROID_HOME"
+          appearance/build.sh "$ANDROID_HOME"
+          mkdir unsigned-apks
+          cp phone/out/remora-phone-unsigned.apk appearance/out/remora-appearance-unsigned.apk unsigned-apks/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: phone-apk-unsigned
-          path: phone/out/remora-phone-unsigned.apk
+          path: unsigned-apks/
           retention-days: 1
           if-no-files-found: error
 
-  # The release key signs the phone app here, the one place that key is used: a job that runs
+  # The release key signs the Android apps here, the one place that key is used: a job that runs
   # nothing of the repository, only the runner's Java and the Android SDK's own zipalign and
-  # apksigner, on the APK the phone job built. The key is a secret of the `release` environment,
+  # apksigner, on the APKs the previous job built. The key is a secret of the `release` environment,
   # which only v* tags may use, so no branch's or pull request's workflow can read it. The
   # certificate is checked against phone/release-cert.sha256, so a wrong or rotated secret fails the
   # release instead of shipping an APK no installed copy accepts as an update.
   phone-sign:
-    name: Phone app APK (signed)
+    name: Android apps (signed)
     needs: phone
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -274,6 +280,7 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.REMORA_PHONE_KEYSTORE }}
           REMORA_PHONE_KEYSTORE_PASSWORD: ${{ secrets.REMORA_PHONE_KEYSTORE_PASSWORD }}
           APK: ${{ needs.phone.outputs.apk }}
+          APPEARANCE_APK: ${{ needs.phone.outputs.appearance_apk }}
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$REMORA_PHONE_KEYSTORE_PASSWORD" ]; then
@@ -281,30 +288,36 @@ jobs:
             exit 1
           fi
           tools="$ANDROID_HOME/build-tools/36.0.0"
-          # apksigner keeps the alignment phone/build.sh gave it; check it is there before signing.
-          "$tools/zipalign" -c -p 4 unsigned/remora-phone-unsigned.apk
           keystore="$RUNNER_TEMP/phone-release.p12"
           trap 'rm -f "$keystore"' EXIT
           (umask 077 && base64 -d <<<"$KEYSTORE_BASE64" > "$keystore")
           # The password stays in the environment: apksigner reads it from there, never from argv.
-          "$JAVA_HOME_17_X64/bin/java" -jar "$tools/lib/apksigner.jar" sign --ks "$keystore" --ks-type PKCS12 \
-            --ks-pass env:REMORA_PHONE_KEYSTORE_PASSWORD --out "$APK" unsigned/remora-phone-unsigned.apk
+          sign_apk() {
+            "$tools/zipalign" -c -p 4 "$1"
+            "$JAVA_HOME_17_X64/bin/java" -jar "$tools/lib/apksigner.jar" sign --ks "$keystore" --ks-type PKCS12 \
+              --ks-pass env:REMORA_PHONE_KEYSTORE_PASSWORD --out "$2" "$1"
+          }
+          sign_apk unsigned/remora-phone-unsigned.apk "$APK"
+          sign_apk unsigned/remora-appearance-unsigned.apk "$APPEARANCE_APK"
 
       - name: Check the signing certificate
         env:
           APK: ${{ needs.phone.outputs.apk }}
+          APPEARANCE_APK: ${{ needs.phone.outputs.appearance_apk }}
         run: |
           set -euo pipefail
-          certs=$("$JAVA_HOME_17_X64/bin/java" -jar "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" \
-            verify --print-certs "$APK")
-          echo "$certs"
-          got=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs")
           want=$(tr -d '[:space:]' < phone/release-cert.sha256)
-          if [ "$got" != "$want" ] || grep -q '^Signer #2' <<<"$certs"; then
-            echo "::error file=phone/release-cert.sha256::the APK is signed by '$got', the release key is '$want'"
-            exit 1
-          fi
-          sha256sum "$APK" | tee "$APK.sha256"
+          for apk in "$APK" "$APPEARANCE_APK"; do
+            certs=$("$JAVA_HOME_17_X64/bin/java" -jar "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" \
+              verify --print-certs "$apk")
+            echo "$certs"
+            got=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs")
+            if [ "$got" != "$want" ] || grep -q '^Signer #2' <<<"$certs"; then
+              echo "::error file=phone/release-cert.sha256::$apk is signed by '$got', the release key is '$want'"
+              exit 1
+            fi
+            sha256sum "$apk" | tee "$apk.sha256"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -312,11 +325,13 @@ jobs:
           path: |
             ${{ needs.phone.outputs.apk }}
             ${{ needs.phone.outputs.apk }}.sha256
+            ${{ needs.phone.outputs.appearance_apk }}
+            ${{ needs.phone.outputs.appearance_apk }}.sha256
           retention-days: 1
           if-no-files-found: error
 
   release:
-    name: Publish Linux, Windows, FreeBSD and phone release assets
+    name: Publish Linux, Windows, FreeBSD and Android release assets
     needs: [windows, windows-smoke, freebsd, phone-sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -354,6 +369,7 @@ jobs:
             echo "installer=Remora-$VERSION-windows-x64-setup.exe"
             echo "freebsd=Remora-$VERSION-freebsd15-amd64.pkg"
             echo "apk=Remora-$VERSION-android-phone.apk"
+            echo "appearance_apk=Remora-$VERSION-android-appearance.apk"
           } >> "$GITHUB_OUTPUT"
 
       - name: Verify the tag matches every version in the tree
@@ -613,10 +629,11 @@ jobs:
         with:
           name: phone-apk
 
-      - name: Check the phone app's checksum
+      - name: Check the Android APK checksums
         env:
           APK: ${{ steps.version.outputs.apk }}
-        run: sha256sum -c "$APK.sha256"
+          APPEARANCE_APK: ${{ steps.version.outputs.appearance_apk }}
+        run: sha256sum -c "$APK.sha256" "$APPEARANCE_APK.sha256"
 
       # A Sigstore-backed record that these exact bytes came from this workflow at this commit:
       #
@@ -636,6 +653,7 @@ jobs:
             ${{ steps.version.outputs.installer }}
             ${{ steps.version.outputs.freebsd }}
             ${{ steps.version.outputs.apk }}
+            ${{ steps.version.outputs.appearance_apk }}
 
       # PUBLISHED AS A PRERELEASE (bd remora-26w7.4). The Windows installer has passed under TCG above,
       # but no GitHub runner has the Windows Hypervisor Platform. tools/windows-whpx-promote.py, on a
@@ -663,4 +681,6 @@ jobs:
             ${{ steps.version.outputs.freebsd }}.sha256
             ${{ steps.version.outputs.apk }}
             ${{ steps.version.outputs.apk }}.sha256
+            ${{ steps.version.outputs.appearance_apk }}
+            ${{ steps.version.outputs.appearance_apk }}.sha256
           fail_on_unmatched_files: true

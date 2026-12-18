@@ -9,6 +9,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Added
 
+- Android 17 profiles can follow your desktop wallpaper and accent color. Install the optional
+  [Remora Appearance companion](docs/user/Android-Apps-on-the-Desktop.md#follow-your-desktop-appearance)
+  from **Apps → Appearance** and enable sync in Android. Sync is off by default.
 - `remora guest diagnose` writes one text file to attach to a bug report about Remora's Linux
   guest, `diagnose.txt` in the guest's folder (`%LOCALAPPDATA%\remora\guest` on Windows), and
   prints its path. It holds Remora's version, the system's name and build, the result of each

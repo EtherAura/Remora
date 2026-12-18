@@ -233,6 +233,7 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("fullscreen_app")) c.mirror.fullscreenApp = s.value("fullscreen_app").toString();
         readBool("desktop_new_window", c.mirror.desktopNewWindow);
         readBool("desktop_menu", c.integration.desktopMenu);
+        readBool("appearance_sync", c.integration.appearanceSync);
         if (has("app_modes")) c.integration.appModes = splitList(s.value("app_modes").toString());
         readBool("auto_update_apps", c.integration.autoUpdateApps);
         readInt("auto_update_hours", c.integration.autoUpdateHours);
@@ -412,6 +413,7 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wStr("fullscreen_app", c.mirror.fullscreenApp);
     wBool("desktop_new_window", c.mirror.desktopNewWindow);
     wBool("desktop_menu", c.integration.desktopMenu);
+    wBool("appearance_sync", c.integration.appearanceSync);
     wList("app_modes", c.integration.appModes);
     wBool("auto_update_apps", c.integration.autoUpdateApps);
     wInt("auto_update_hours", c.integration.autoUpdateHours);

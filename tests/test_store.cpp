@@ -685,6 +685,7 @@ private slots:
         c.mirror.extra = QStringList{QStringLiteral("--extra-a"), QStringLiteral("--extra-b")};
 
         c.integration.desktopMenu = false;
+        c.integration.appearanceSync = true;
         c.integration.appModes =
             QStringList{QStringLiteral("app.a=desktop"), QStringLiteral("app.b=freeform")};
         c.integration.autoUpdateApps = true;
@@ -809,6 +810,7 @@ private slots:
         QCOMPARE(l.mirror.extra, c.mirror.extra);
 
         QCOMPARE(l.integration.desktopMenu, c.integration.desktopMenu);
+        QCOMPARE(l.integration.appearanceSync, c.integration.appearanceSync);
         QCOMPARE(l.integration.appModes, c.integration.appModes);
         QCOMPARE(l.integration.autoUpdateApps, c.integration.autoUpdateApps);
         QCOMPARE(l.integration.autoUpdateHours, c.integration.autoUpdateHours);

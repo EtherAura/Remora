@@ -15,14 +15,19 @@ inherit cmake optfeature python-any-r1 xdg
 
 DESCRIPTION="Build, deploy and mirror Android running in Docker"
 HOMEPAGE="https://github.com/EtherAura/Remora"
-# The release's source tarball asset: `git archive --prefix=Remora-<version>/`.
-SRC_URI="https://github.com/EtherAura/Remora/releases/download/v${PV}/Remora-${PV}.tar.gz"
+# The companion is a separately signed release asset. Portage verifies its Manifest digest
+# and installs it alongside Remora only when requested.
+MY_APPEARANCE_APK="Remora-${PV}-android-appearance.apk"
+SRC_URI="
+	https://github.com/EtherAura/Remora/releases/download/v${PV}/Remora-${PV}.tar.gz
+	appearance? ( https://github.com/EtherAura/Remora/releases/download/v${PV}/${MY_APPEARANCE_APK} )
+"
 S="${WORKDIR}/Remora-${PV}"
 
 LICENSE="GPL-3"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="test +webengine"
+IUSE="appearance test +webengine"
 RESTRICT="!test? ( test )"
 
 # Qt 6: Core Widgets Test Network Sql+SQLite DBus OpenGLWidgets (qtbase), Multimedia, and under
@@ -73,6 +78,10 @@ pkg_setup() {
 	use test && python-any-r1_pkg_setup
 }
 
+src_unpack() {
+	unpack "Remora-${PV}.tar.gz"
+}
+
 src_configure() {
 	# Points the binary at /usr/share/remora/vendor, where the install puts the scripts and native
 	# helpers, instead of at the extracted source tree it was built from.
@@ -80,6 +89,12 @@ src_configure() {
 		-DREMORA_INSTALLED_VENDOR=ON
 		-DREMORA_WEBENGINE=$(usex webengine)
 	)
+	if use appearance; then
+		mycmakeargs+=(
+			"-DREMORA_APPEARANCE_APK=${DISTDIR}/${MY_APPEARANCE_APK}"
+			"-DCMAKE_INSTALL_SYSCONFDIR=${EPREFIX}/etc"
+		)
+	fi
 	cmake_src_configure
 }
 

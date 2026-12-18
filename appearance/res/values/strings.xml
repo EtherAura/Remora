@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Remora Appearance</string>
+    <string name="follow_desktop">Follow desktop wallpaper and accent</string>
+    <string name="description">Remora can update this Android profile’s home-screen wallpaper and Material You colors when your desktop changes.</string>
+</resources>

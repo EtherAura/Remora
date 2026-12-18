@@ -308,6 +308,7 @@ struct IntegrationConfig {
     // installed Android app (real icons). On (default) it is refreshed after every successful
     // connect; off disables the auto-refresh (existing entries are managed manually).
     std::optional<bool> desktopMenu;
+    std::optional<bool> appearanceSync;  // start the optional appearance companion's host watcher
     // Per-app window mode for menu launches: "<pkg>=desktop" (the configured desktop resolution)
     // or "<pkg>=freeform" (a phone-sized popup display; resizes reflow the app).
     // "freeform-stretch" is a legacy spelling of freeform from when letterboxed popups existed.

@@ -69,6 +69,10 @@ find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 
 include(GNUInstallDirs)
 
+set(REMORA_APPEARANCE_APK "" CACHE FILEPATH "Optional prebuilt, signed Remora Appearance APK")
+file(RELATIVE_PATH REMORA_APPEARANCE_RELATIVE_APK "${CMAKE_INSTALL_FULL_BINDIR}"
+    "${CMAKE_INSTALL_FULL_DATADIR}/remora/appearance/remora-appearance.apk")
+
 # Installed builds read the vendored scripts from the share dir; dev builds from the source tree.
 option(REMORA_INSTALLED_VENDOR "Point REMORA_VENDOR_DIR at the installed share location" OFF)
 if(REMORA_INSTALLED_VENDOR)
@@ -118,6 +122,7 @@ target_link_libraries(remora_core PUBLIC Qt6::Core)
 
 # --- engine (impure: QProcess subprocess/ssh, backends, orchestrator) ---
 add_library(remora_engine STATIC
+    src/engine/Appearance.cpp
     src/engine/PublicImages.cpp
     src/engine/PlayInstall.cpp
     src/engine/Addons.cpp
@@ -146,10 +151,14 @@ target_include_directories(remora_engine PUBLIC src)
 # with Qt. Both replace a local curl and sqlite3, which a Windows client does not have
 # (bd remora-7oih.3).
 target_link_libraries(remora_engine PUBLIC remora_core Qt6::Core Qt6::Network Qt6::Sql
-    OpenSSL::Crypto)
+    OpenSSL::Crypto PRIVATE Qt6::Gui)
+target_compile_definitions(remora_engine PRIVATE
+    REMORA_APPEARANCE_RELATIVE_APK="${REMORA_APPEARANCE_RELATIVE_APK}")
 # Start-menu shortcuts are written through the shell's COM objects (Spawner::writeShortcut).
 if(WIN32)
-    target_link_libraries(remora_engine PUBLIC ole32 uuid)
+    target_link_libraries(remora_engine PUBLIC ole32 uuid PRIVATE dwmapi)
+else()
+    target_link_libraries(remora_engine PRIVATE Qt6::DBus)
 endif()
 # The drift audit (bd remora-y9y9) needs both trees' locations and which one this binary reads:
 # REMORA_VENDOR_DIR is what it stages from, the other two are the counterpart candidates it
@@ -635,6 +644,22 @@ endforeach()
 
 # --- install (binary + vendored scripts + desktop integration) ---
 install(TARGETS remora RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(REMORA_APPEARANCE_APK)
+    if(NOT EXISTS "${REMORA_APPEARANCE_APK}" OR IS_DIRECTORY "${REMORA_APPEARANCE_APK}")
+        message(FATAL_ERROR "REMORA_APPEARANCE_APK must name an APK file")
+    endif()
+    # Portage supplies DISTDIR files through symlinks. Embed the APK bytes in the package.
+    get_filename_component(appearance_apk_source "${REMORA_APPEARANCE_APK}" REALPATH)
+    install(FILES "${appearance_apk_source}"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/remora/appearance RENAME remora-appearance.apk)
+    if(UNIX)
+        set(appearance_autostart io.github.EtherAura.Remora.Appearance.desktop)
+        configure_file("packaging/${appearance_autostart}.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/${appearance_autostart}" @ONLY)
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${appearance_autostart}"
+            DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/autostart)
+    endif()
+endif()
 # The link's user unit, installed but not enabled: letting phones in is an opt-in.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     configure_file(packaging/remora-link.service.in "${CMAKE_BINARY_DIR}/remora-link.service" @ONLY)

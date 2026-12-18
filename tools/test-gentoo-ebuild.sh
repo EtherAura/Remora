@@ -58,7 +58,7 @@ ebuild_eval() {
         set -eu
         PN=remora PV="$2" PR=r0
         P="$PN-$PV" PF="$PN-$PV" PVR="$PV"
-        WORKDIR=/portage-workdir
+        WORKDIR=/portage-workdir DISTDIR=/portage-distfiles EPREFIX="${EPREFIX-}"
         INHERITED=""
         inherit() {
             INHERITED="$*"
@@ -66,6 +66,7 @@ ebuild_eval() {
         }
         xdg_pkg_postinst() { :; }
         optfeature() { shift; printf "%s\n" "$@"; }
+        unpack() { printf "%s\n" "$@"; }
         # The enabled USE flags come from EBUILD_USE (space-separated); usex is the EAPI 8 one.
         use() { case " ${EBUILD_USE-} " in *" $1 "*) return 0 ;; esac; return 1; }
         usex() { if use "$1"; then printf "%s" "${2-yes}"; else printf "%s" "${3-no}"; fi; }
@@ -177,7 +178,21 @@ check_ebuild() {  # check_ebuild <version>
     tarball_url=$(pkgbuild_eval 'printf "%s\n" "${source[0]//$pkgver/@V@}"')
     tarball_url=${tarball_url//@V@/$version}
     expect "$version: PKGBUILD source= is the tarball asset" "$tarball_url" "$asset"
-    expect "$version: SRC_URI" "$(ebuild_eval "$ebuild" "$version" 'printf "%s" "$SRC_URI"')" "$asset"
+    local apk_url="https://github.com/EtherAura/Remora/releases/download/v$version/Remora-$version-android-appearance.apk"
+    expect "$version: companion fetch is conditional" \
+        "$(ebuild_eval "$ebuild" "$version" 'printf "%s\n" "$SRC_URI"' | xargs)" \
+        "$asset appearance? ( $apk_url )"
+    expect "$version: only the source tarball is unpacked" \
+        "$(ebuild_eval "$ebuild" "$version" 'src_unpack')" "Remora-$version.tar.gz"
+    expect "$version: default build passes no companion APK" \
+        "$(cmake_args "$ebuild" "$version" src_configure "webengine")" \
+        $'-DREMORA_INSTALLED_VENDOR=ON\n-DREMORA_WEBENGINE=yes'
+    expect "$version: USE=appearance passes the signed APK" \
+        "$(cmake_args "$ebuild" "$version" src_configure "appearance webengine")" \
+        $'-DREMORA_INSTALLED_VENDOR=ON\n-DREMORA_WEBENGINE=yes\n'"-DREMORA_APPEARANCE_APK=/portage-distfiles/Remora-$version-android-appearance.apk"$'\n-DCMAKE_INSTALL_SYSCONFDIR=/etc'
+    expect "$version: Gentoo Prefix keeps XDG autostart under its /etc" \
+        "$(EPREFIX=/prefix cmake_args "$ebuild" "$version" src_configure "appearance" | tail -n1)" \
+        "-DCMAKE_INSTALL_SYSCONFDIR=/prefix/etc"
     expect "$version: S" "$(ebuild_eval "$ebuild" "$version" 'printf "%s" "$S"')" \
         "/portage-workdir/Remora-$version"
     expect "$version: KEYWORDS" "$(ebuild_eval "$ebuild" "$version" 'printf "%s" "$KEYWORDS"')" "~amd64"
@@ -204,13 +219,13 @@ check_ebuild() {  # check_ebuild <version>
     OPTFEATURES=$(ebuild_eval "$ebuild" "$version" 'pkg_postinst')
     expect "$version: tests are restricted unless USE=test" \
         "$(ebuild_eval "$ebuild" "$version" 'printf "%s|%s" "$IUSE" "$RESTRICT"')" \
-        "test +webengine|!test? ( test )"
+        "appearance test +webengine|!test? ( test )"
 
     # WebEngine is only the embedded Reddit sign-in, so it is a USE flag, on by default (the +
     # above), and both configure phases tell CMake which way it went, once.
     local phase flags want got
     for phase in src_configure src_test; do
-        for flags in "webengine" "" "test webengine" "test"; do
+        for flags in "webengine" "" "test webengine" "test" "appearance webengine" "appearance"; do
             case " $flags " in *" webengine "*) want=yes ;; *) want=no ;; esac
             if ! got=$(cmake_args "$ebuild" "$version" "$phase" "$flags"); then
                 fail "$version: $phase with USE='$flags' did not run"

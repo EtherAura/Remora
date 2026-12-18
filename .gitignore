@@ -32,6 +32,7 @@ androguard.log
 /agent/out/
 # phone/build.sh output: the unsigned and signed APKs and their intermediates
 /phone/out/
+/appearance/out/
 /vendor/agent/agent.dex
 /vendor/native/uinput-kbd
 

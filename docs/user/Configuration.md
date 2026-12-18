@@ -146,6 +146,7 @@ Malformed binding values are refused with an error, not quietly replaced.
 | key | default | meaning |
 |---|---|---|
 | `desktop_menu` | on | refresh the profile's launcher folder after each connect: in the desktop's application menu on Linux, in the Start menu on Windows |
+| `appearance_sync` | off | start the host wallpaper and accent watcher on connect. The optional Remora Appearance APK must be installed and enabled in Android |
 | `app_modes` | freeform | per app, `<pkg>=desktop` or `<pkg>=freeform` |
 | `auto_update_apps` / `auto_update_hours` | off / 24 | run the Play update sweep after a connect when this many hours have passed |
 | `arm_apps` | none | packages pinned to their arm64 build |

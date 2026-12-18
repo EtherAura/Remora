@@ -1,20 +1,25 @@
 #include <QApplication>
+#include <QCache>
 #include <QCheckBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QLocalSocket>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTcpSocket>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QLockFile>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QTextStream>
 #include <QThread>
+#include <QTimer>
 
 #include <unistd.h>
 
@@ -33,6 +38,7 @@
 #include "core/Resolver.h"
 #include "core/SourcePatches.h"
 #include "engine/AppTransfer.h"
+#include "engine/Appearance.h"
 #include "engine/PlayInstall.h"
 #include "engine/PublicImages.h"
 #include "engine/Engine.h"
@@ -702,6 +708,8 @@ static int cmdUp(const QStringList &a) {
                         ok ? LastUp::Result::Ok : LastUp::Result::Failed,
                         ok ? QString() : refused ? QStringLiteral("conflict") : sink.failedStep(), rc});
     if (ok && resolve(cfg, b).desktopMenu) syncAppMenuDetached(sp, inst);
+    if (ok && b == inferBackend(cfg) && cfg.integration.appearanceSync.value_or(false))
+        startAppearanceWatcher(sp, inst);
     QTextStream(stderr) << (ok ? "\nconnected.\n" : "\nnot connected — see the messages above.\n");
     return rc;
 }
@@ -1249,6 +1257,8 @@ static int cmdReconnect(const QStringList &a) {
     const RemoraConfig cfg = configAndBackend(a, inst, b);
     const bool ok = reconnectRun(b, cfg, sink, sp, connectCaps(cfg, b, sp), inst);
     if (ok && resolve(cfg, b).desktopMenu) syncAppMenuDetached(sp, inst);
+    if (ok && b == inferBackend(cfg) && cfg.integration.appearanceSync.value_or(false))
+        startAppearanceWatcher(sp, inst);
     QTextStream(stderr) << (ok ? "\nconnected.\n"
                                : "\nnot connected — is the instance running? (try `up`)\n");
     return ok ? 0 : 1;
@@ -1285,6 +1295,7 @@ static int cmdDesktop(const QStringList &a) {
     ConsoleSink sink;
     const bool ok = smartRun(b, cfg, sink, sp, std::nullopt, kDesktopTitlePrefix + inst,
                              [](const Conflict &) { return false; }, /*fullscreenDisplay=*/true);
+    if (ok && cfg.integration.appearanceSync.value_or(false)) startAppearanceWatcher(sp, inst);
     return ok ? 0 : 1;
 }
 
@@ -1352,6 +1363,7 @@ static int cmdApp(const QStringList &a) {
     ConsoleSink sink;
     const bool ok = smartRun(b, cfg, sink, sp, std::nullopt, title,
                              [](const Conflict &) { return false; }, /*fullscreenDisplay=*/true);
+    if (ok && cfg.integration.appearanceSync.value_or(false)) startAppearanceWatcher(sp, inst);
     return ok ? 0 : 1;
 }
 
@@ -1612,6 +1624,312 @@ static int execAdb(const QString &target, const QStringList &tail) {
     QTextStream(stderr) << "remora: could not exec adb — is it installed?\n";
     return 127;
 #endif
+}
+
+// The XDG autostart service follows the KDE session. Keep the login workers in its process
+// group so the session can stop them, and let the regular profile lock handle manual Connect.
+static int cmdAppearanceLogin() {
+    const QString store = defaultRemorarcPath();
+    QStringList enabled;
+    for (const QString &profile : listInstances(store)) {
+        if (loadInstance(store, profile).integration.appearanceSync.value_or(false))
+            enabled << profile;
+    }
+    if (enabled.isEmpty()) return 0;
+
+    auto *app = QCoreApplication::instance();
+    int pending = enabled.size();
+    int result = 0;
+    const auto finished = [&](QProcess *watcher, bool failed) {
+        watcher->deleteLater();
+        if (failed) result = 1;
+        if (--pending == 0) app->exit(result);
+    };
+    QTimer::singleShot(0, app, [&] {
+        for (const QString &profile : enabled) {
+            auto *watcher = new QProcess(app);
+            watcher->setProcessChannelMode(QProcess::ForwardedChannels);
+            QObject::connect(watcher, &QProcess::finished, app,
+                             [&, watcher](int code, QProcess::ExitStatus status) {
+                finished(watcher, code != 0 || status != QProcess::NormalExit);
+            });
+            QObject::connect(watcher, &QProcess::errorOccurred, app,
+                             [&, watcher, profile](QProcess::ProcessError error) {
+                if (error != QProcess::FailedToStart) return;
+                QTextStream(stderr) << "remora appearance: could not start the watcher for "
+                                    << profile << ": " << watcher->errorString() << '\n';
+                finished(watcher, true);
+            });
+            watcher->start(QCoreApplication::applicationFilePath(),
+                           {"appearance", "watch", profile, "--managed"});
+        }
+    });
+    return QCoreApplication::exec();
+}
+
+// Appearance is an APK in the selected guest's /data plus a watcher on the client session.
+// Neither the Docker host's desktop nor its image participate.
+static int cmdAppearance(const QStringList &args) {
+    QTextStream err(stderr);
+    QTextStream out(stdout);
+    const auto usage = [&] {
+        err << "usage: remora appearance install [<profile>] <apk>\n"
+            << "       remora appearance install-bundled [<profile>]\n"
+            << "       remora appearance enable|disable|remove [<profile>]\n"
+            << "       remora appearance watch [<profile>] [--once]"
+               " [--wallpaper <file>] [--accent <RRGGBB>]\n"
+            << "       remora appearance login\n";
+        return 2;
+    };
+
+    const QString verb = args.value(2);
+    if (verb == QLatin1String("login")) return args.size() == 3 ? cmdAppearanceLogin() : usage();
+    if (!QStringList{"install", "install-bundled", "enable", "disable", "remove", "watch"}.contains(verb))
+        return usage();
+
+    QStringList positional;
+    QString wallpaperPath, accent;
+    bool once = false, managed = false;
+    for (int i = 3; i < args.size(); ++i) {
+        const QString arg = args[i];
+        if (verb == QLatin1String("watch") && arg == QLatin1String("--once")) {
+            once = true;
+        } else if (verb == QLatin1String("watch") && arg == QLatin1String("--managed")) {
+            managed = true;
+        } else if (verb == QLatin1String("watch")
+                   && (arg == QLatin1String("--wallpaper") || arg == QLatin1String("--accent"))) {
+            if (i + 1 >= args.size()) return usage();
+            if (arg == QLatin1String("--wallpaper")) wallpaperPath = args[++i];
+            else accent = args[++i].toLower();
+        } else if (arg.startsWith(QLatin1Char('-'))) {
+            return usage();
+        } else {
+            positional << arg;
+        }
+    }
+
+    if (verb == QLatin1String("install") && (positional.isEmpty() || positional.size() > 2))
+        return usage();
+    QString apk;
+    if (verb == QLatin1String("install")) {
+        apk = positional.takeLast();
+    } else if (verb == QLatin1String("install-bundled")) {
+        apk = bundledAppearanceApk();
+        if (apk.isEmpty()) {
+            err << "remora appearance: this installation has no bundled companion APK.\n";
+            return 1;
+        }
+    }
+    if (positional.size() > 1) return usage();
+    const QString store = defaultRemorarcPath();
+    const QString profile = positional.isEmpty() ? activeInstance(store)
+                                                  : requireInstance(positional.first());
+    RealSpawner sp;
+
+    if (verb != QLatin1String("watch")) {
+        if (verb == QLatin1String("disable") || verb == QLatin1String("remove")) {
+            RemoraConfig cfg = loadInstance(store, profile);
+            cfg.integration.appearanceSync = false;
+            saveInstance(store, profile, cfg);
+            if (verb == QLatin1String("disable")) {
+                out << "Appearance sync disabled for " << profile << ".\n";
+                return 0;
+            }
+        }
+        if (verb.startsWith(QLatin1String("install")) && !QFileInfo(apk).isFile()) {
+            err << "remora appearance: APK not found: " << apk << '\n';
+            return 2;
+        }
+        const QString target = adbLink(profile, sp);
+        if (target.isEmpty()) return 1;
+        if (verb == QLatin1String("remove"))
+            return execAdb(target, {QStringLiteral("uninstall"), QLatin1String(kAppearancePackage)});
+        if (!apk.isEmpty()) {
+            const ProcResult installed = sp.runTimed(
+                {"adb", "-s", target, "install", "--no-incremental", "-r", apk}, 120000);
+            if (installed.rc != 0) {
+                err << installed.out << installed.stderrTail << '\n';
+                return 1;
+            }
+        }
+        const ProcResult grant = sp.runTimed({"adb", "-s", target, "shell", "pm", "grant",
+                                              QLatin1String(kAppearancePackage),
+                                              "android.permission.WRITE_SECURE_SETTINGS"}, 5000);
+        if (grant.rc != 0) {
+            err << "remora appearance: could not grant the companion access to Android colors. "
+                << grant.stderrTail << '\n';
+            return 1;
+        }
+        RemoraConfig cfg = loadInstance(store, profile);
+        cfg.integration.appearanceSync = true;
+        saveInstance(store, profile, cfg);
+        startAppearanceWatcher(sp, profile);
+        out << "Enabled on " << profile
+            << ". Open Remora Appearance in Android and turn on Follow desktop wallpaper and accent.\n";
+        return 0;
+    }
+
+    if (accent.startsWith(QLatin1Char('#'))) accent.remove(0, 1);
+    static const QRegularExpression rgb(QStringLiteral("^[0-9a-f]{6}$"));
+    if ((!accent.isEmpty() && !rgb.match(accent).hasMatch())
+        || (!wallpaperPath.isEmpty() && !QFileInfo(wallpaperPath).isFile())) return usage();
+
+    QLockFile lock(appearanceLockPath(profile));
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock()) {
+        if (!managed) err << "remora appearance: a watcher is already running for " << profile << ".\n";
+        return managed ? 0 : 1;
+    }
+
+    QString previousError, target, route, wallpaperKey, applied;
+    AppearanceTransfer transfer = AppearanceTransfer::Detect;
+    bool waitForWallpaperAccent = false;
+    AppearanceWallpaper wallpaper;
+    QCache<QString, AppearanceWallpaper> encodedWallpapers(32 * 1024 * 1024);
+    QFileSystemWatcher wallpaperFiles;
+    const auto sync = [&]() -> QString {
+        HostAppearance host = readHostAppearance();
+        waitForWallpaperAccent = host.accentFromWallpaper && accent.isEmpty();
+        if (!wallpaperPath.isEmpty()) host.wallpaperPath = wallpaperPath;
+        if (!accent.isEmpty()) host.accent = accent;
+
+        const QFileInfo image(host.wallpaperPath);
+        if (!once) {
+            QStringList paths;
+            if (!host.wallpaperPath.isEmpty()) {
+                if (image.isFile()) paths << image.absoluteFilePath();
+                const QString dir = image.absolutePath();
+                if (QFileInfo(dir).isDir()) paths << dir;
+            }
+            const QStringList watched = wallpaperFiles.files() + wallpaperFiles.directories();
+            for (const QString &path : watched)
+                if (!paths.contains(path)) wallpaperFiles.removePath(path);
+            for (const QString &path : paths)
+                if (!watched.contains(path)) wallpaperFiles.addPath(path);
+        }
+        const QString key = host.wallpaperPath.isEmpty()
+                                ? host.wallpaperColor
+                                : QStringLiteral("%1\n%2\n%3")
+                                      .arg(host.wallpaperPath).arg(image.size())
+                                      .arg(image.lastModified().toMSecsSinceEpoch());
+        if (key != wallpaperKey) {
+            if (const AppearanceWallpaper *cached = encodedWallpapers.object(key)) {
+                wallpaper = *cached;
+            } else {
+                wallpaper = encodeAppearanceWallpaper(host);
+                if (!wallpaper.digest.isEmpty())
+                    encodedWallpapers.insert(key, new AppearanceWallpaper(wallpaper), wallpaper.jpeg.size());
+            }
+            // A partially written cache file will be retried on the next filesystem notification.
+            wallpaperKey = wallpaper.digest.isEmpty() ? QString() : key;
+        }
+        if (!wallpaperPath.isEmpty() && wallpaper.digest.isEmpty())
+            return QStringLiteral("Could not read the selected wallpaper.");
+        if (wallpaper.digest.isEmpty() && host.accent.isEmpty())
+            return QStringLiteral("Desktop appearance is unavailable. Use --wallpaper or --accent.");
+
+        const QString wanted = wallpaper.digest + QLatin1Char(':') + host.accent;
+        if (applied == wanted && previousError.isEmpty()) return {};
+
+        const RemoraConfig cfg = loadInstance(store, profile);
+        const RunContext ctx = makeContext(cfg, inferBackend(cfg));
+        const QString nextRoute = ctx.guest + QLatin1Char('\n') + ctx.rc.containerName
+                                  + QLatin1Char('\n') + ctx.rc.target;
+        if (nextRoute != route) {
+            route = nextRoute;
+            target.clear();
+            transfer = AppearanceTransfer::Detect;
+        }
+        QString error;
+        if (target.isEmpty()) {
+            target = resolveAdbTarget(sp, ctx, &error);
+            if (!target.isEmpty()) sp.runTimed({"adb", "connect", target}, 4000);
+        }
+        if (target.isEmpty()
+            || sp.runTimed({"adb", "-s", target, "get-state"}, 2500).out.trimmed() != QLatin1String("device")) {
+            target.clear();
+            if (error.isEmpty()) error = QStringLiteral("Waiting for the Android profile to connect.");
+            return error;
+        }
+        error = syncAppearance(sp, target, wallpaper, host.accent, transfer, [&]() -> QString {
+            if (!accent.isEmpty()) return accent;
+            const HostAppearance latest = readHostAppearance();
+            if ((!wallpaperPath.isEmpty() || latest.wallpaperPath == host.wallpaperPath)
+                && latest.wallpaperColor == host.wallpaperColor) return latest.accent;
+            return {};
+        });
+        if (error.isEmpty()) applied = wallpaper.digest + QLatin1Char(':') + host.accent;
+        return error;
+    };
+    if (once) {
+        const QString error = sync();
+        if (error.isEmpty()) out << "Android appearance is up to date.\n";
+        else err << error << '\n';
+        return error.isEmpty() ? 0 : 1;
+    }
+
+    QTimer update;
+    update.setSingleShot(true);
+    const auto optedIn = [&] {
+        return !managed || loadInstance(store, profile).integration.appearanceSync.value_or(false);
+    };
+    QObject::connect(&update, &QTimer::timeout, &update, [&] {
+        if (!optedIn()) {
+            QCoreApplication::quit();
+            return;
+        }
+        const QString error = sync();
+        if (!error.isEmpty() && error != previousError) err << error << Qt::endl;
+        previousError = error;
+    });
+
+    AppearanceEvents events;
+    QElapsedTimer wallpaperChange;
+    const auto scheduleWallpaper = [&] {
+        wallpaperChange.start();
+        // Give Plasma a short window to provide a wallpaper-derived accent for this update.
+        if (!update.isActive()) update.start(waitForWallpaperAccent ? 220 : 65);
+    };
+    QObject::connect(&events, &AppearanceEvents::wallpaperChanged, &update, scheduleWallpaper);
+    QObject::connect(&wallpaperFiles, &QFileSystemWatcher::fileChanged, &update, [&] {
+        // Replacing an image can preserve its size and modification time.
+        encodedWallpapers.remove(wallpaperKey);
+        wallpaperKey.clear();
+        wallpaper = {};
+        scheduleWallpaper();
+    });
+    QObject::connect(&wallpaperFiles, &QFileSystemWatcher::directoryChanged, &update, scheduleWallpaper);
+    QObject::connect(&events, &AppearanceEvents::wallpaperAccentChanged, &update, [&] {
+        // Plasma can finish extracting the accent after the new wallpaper is already visible.
+        if (wallpaperChange.isValid() && wallpaperChange.elapsed() < 5000) update.start(0);
+    });
+
+    QFileSystemWatcher controls;
+    const QString wakePath = appearanceWakePath(profile);
+    if (managed) {
+        QFile wake(wakePath);
+        if (wake.open(QIODevice::WriteOnly | QIODevice::Append)) {
+            wake.close();
+            controls.addPath(wake.fileName());
+        }
+        if (QFileInfo::exists(store)) controls.addPath(store);
+        QObject::connect(&controls, &QFileSystemWatcher::fileChanged, &update, [&](const QString &path) {
+            if (!optedIn()) {
+                QCoreApplication::quit();
+                return;
+            }
+            if (!controls.files().contains(path) && QFileInfo::exists(path)) controls.addPath(path);
+            if (path == wakePath) {
+                transfer = AppearanceTransfer::Detect;
+                if (!previousError.isEmpty()) {
+                    target.clear();
+                    if (!update.isActive()) update.start(65);
+                }
+            }
+        });
+    }
+    scheduleWallpaper();
+    return QCoreApplication::exec();
 }
 
 static int cmdShell(const QStringList &a) {
@@ -2874,6 +3192,8 @@ static void printUsage(QTextStream &out) {
         << "  images list|check|fetch|rollback|cleanup-plan [--tag tag] [--source HTTPS_URL] [--host user@host]\n"
            "                            authenticated public images; verify before import/promotion;\n"
            "                            check for a newer release; preview obsolete tags with cleanup-plan\n"
+        << "  appearance install|install-bundled|enable|disable|remove|watch|login\n"
+        << "                                   optional desktop appearance sync\n"
         << "  play-install --show-terms  view the optional Google Play provider and terms\n"
            "  play-install --base tag --accept-terms VERSION [--host user@host] [--tag remora-local:tag]\n"
            "                            verified direct download, COPY-only local overlay; --rollback tag removes it\n"
@@ -3031,6 +3351,7 @@ int main(int argc, char **argv) {
     if (cmd == QLatin1String("watch-boot")) return cmdWatchBoot(args);
     if (cmd == QLatin1String("push-app")) return cmdPushApp(args, out);
     if (cmd == QLatin1String("recipe")) return cmdRecipe(args, out);
+    if (cmd == QLatin1String("appearance")) return cmdAppearance(args);
     if (cmd == QLatin1String("play-install")) return cmdPlayInstall(args);
     if (cmd == QLatin1String("images")) return cmdImages(args);
     if (cmd == QLatin1String("build"))

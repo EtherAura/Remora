@@ -4,6 +4,7 @@
 
 #include "core/Builders.h"
 #include "engine/AppTransfer.h"
+#include "engine/Appearance.h"
 #include "store/Store.h"
 #include "core/Features.h"
 #include "core/ImageBuild.h"
@@ -57,6 +58,16 @@ void EngineWorker::run() {
     // name (legacy callers prefixed it with "Remora:" — still accepted).
     QString inst = windowTitle_;
     if (inst.startsWith(QStringLiteral("Remora:"))) inst = inst.mid(int(qstrlen("Remora:")));
+    if (ok && mode_ != Sleep && cfg_.integration.appearanceSync.value_or(false) && !inst.isEmpty()) {
+        // A Runners row can override the host for this launch. Appearance consent belongs to the
+        // saved profile's device, which is also the route the detached watcher will resolve.
+        const RemoraConfig saved = loadInstance(defaultRemorarcPath(), inst);
+        if (saved.backend.sshHost.value_or(QString()).trimmed()
+                == cfg_.backend.sshHost.value_or(QString()).trimmed()
+            && inferBackend(saved) == backend_) {
+            startAppearanceWatcher(sp, inst);
+        }
+    }
     if (ok && mode_ != Fullscreen && mode_ != Sleep && resolve(cfg_, backend_).desktopMenu &&
         !inst.isEmpty())
         emit sigMenuSynced(appMenuSync(sp, cfg_, backend_, inst, *this));

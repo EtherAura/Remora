@@ -54,6 +54,50 @@ launched. To change one, edit `app_modes` (entries look like `<package>=desktop`
 workspace. `freeform_display` sets the geometry of the phone-shaped window (default
 `1080x2340/420`).
 
+## Follow your desktop appearance
+
+Remora Appearance lets a running Android 17 profile follow the wallpaper and accent on the
+computer running Remora. Install it separately for each profile where you want it.
+
+1. Connect the Android profile.
+2. In **Apps → Appearance**, download `Remora-<version>-android-appearance.apk` from a release
+   that includes it, or build the APK from source as described below. Choose **Install or update APK…**.
+3. Open **Remora Appearance** in Android and turn on **Follow desktop wallpaper and accent**.
+
+The Linux and FreeBSD clients follow the active KDE Plasma 6 Activity and use its primary
+display for the wallpaper. Image, Slideshow and Picture of the Day use the image available
+from Plasma or its cache. Windows follows the primary display’s wallpaper and the system
+color exposed by Desktop Window Manager. For other desktops, or wallpapers from an unsupported
+plugin, you can specify an image file and accent explicitly. Android adapts the accent to its
+Material You palette. The wallpaper is applied to the Android home screen.
+
+The watcher starts after installation and on subsequent connects. It listens for Activity and
+wallpaper changes without polling while idle. Connect retries any pending change. Use
+**Apps → Appearance → Disable sync** or switch off sync in Android. You can uninstall the
+companion like any other Android app. Installing or removing the APK requires no image rebuild
+or container restart.
+
+Update Remora and the companion APK together to use the faster wallpaper and accent transfer.
+
+On Gentoo, enable the off-by-default `appearance` USE flag on `app-emulation/remora` to include
+the signed APK and the KDE login entry. Choose **Apps → Appearance → Install bundled companion**
+or run `remora appearance install-bundled "Android 17"` to install the packaged APK in a profile.
+At KDE login the entry starts watchers for profiles that already have sync enabled. An Android
+instance that is off or asleep can stay that way until you connect to it.
+
+```sh
+remora appearance install "Android 17" /path/to/remora-appearance.apk
+remora appearance disable "Android 17"
+remora appearance watch "Android 17" --wallpaper ~/Pictures/wallpaper.jpg --accent 527D90
+remora appearance enable "Android 17"
+remora appearance remove "Android 17"
+```
+
+The foreground `watch` command supports `--once` for a single update. Stop the managed watcher
+with `disable` before running it manually. If you build the APK from source,
+`appearance/build.sh <Android SDK or AOSP source tree>` produces a debug-signed APK under
+`appearance/out`. Android requires the same signing key for APK updates.
+
 ## Sleep and wake
 
 ```sh

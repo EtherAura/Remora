@@ -66,6 +66,11 @@ the command line is also the way to drive Remora over ssh.
 | `remora logcat [<profile>] [args…]` | Stream the device log. Arguments pass through to `adb logcat` |
 | `remora prop [<profile>] [get <key> \| set <key> <value>]` | Read or write Android properties. With no verb it prints them all |
 | `remora install [<profile>] [-r\|-g\|…] <apk>` | Push and install an APK. Flags pass through to `adb install` |
+| `remora appearance install [<profile>] <apk>` | Install the optional Remora Appearance APK and start the host watcher |
+| `remora appearance install-bundled [<profile>]` | Install the APK included in a build with companion packaging |
+| `remora appearance enable\|disable\|remove [<profile>]` | Manage the watcher or uninstall the companion |
+| `remora appearance watch [<profile>] [--once] [--wallpaper <file>] [--accent <RRGGBB>]` | Run appearance sync in the foreground, optionally with explicit inputs |
+| `remora appearance login` | Start watchers for profiles with appearance sync enabled. Used by the KDE login entry |
 | `remora push-app [<profile>] <dir>` | Copy a companion-app directory (one containing `<Name>.apk`) to the docker host, and print the `companion_apps=` line to add |
 | `remora reddit-login [<profile>]` | Log the Reddit app in through an embedded reddit.com login window |
 | `remora reddit-login [<profile>] --user <name> --cookie -` | The same, headless: the captured session cookie is read from stdin |

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Remora Appearance
+Comment=Sync wallpaper and accent for opted-in Android profiles
+Exec="@CMAKE_INSTALL_FULL_BINDIR@/remora" appearance login
+TryExec=@CMAKE_INSTALL_FULL_BINDIR@/remora
+Icon=io.github.EtherAura.Remora
+OnlyShowIn=KDE;
+NoDisplay=true
