@@ -19,7 +19,7 @@ public interface Capture {
      */
     int[] prepare(int alignment, int maxSize);
 
-    /** Point the display at this consumer surface. */
+    /** Point the display at this consumer surface. Frame delivery is asynchronous. */
     void start(Surface surface);
 
     /** Release the display (the surface belongs to the caller). */
@@ -32,10 +32,11 @@ public interface Capture {
     int inputDisplayId();
 
     /**
-     * Force a composition. A mirror display only composes when its source does, so a settled
+     * Request a composition. A mirror display only composes when its source does, so a settled
      * screen composes nothing and a consumer that has just attached would sit on one stale frame
      * forever. {@code hard} detaches and reattaches the surface (unambiguous, can flicker); the
-     * soft form only dirties the display.
+     * soft form only dirties the display. Returning from either form does not acknowledge that
+     * a frame reached the current consumer.
      */
     void requestRecompose(boolean hard);
 }

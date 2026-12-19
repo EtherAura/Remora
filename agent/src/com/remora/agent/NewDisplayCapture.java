@@ -192,6 +192,7 @@ public final class NewDisplayCapture implements Capture {
         // Deliberately NOT releasing the display: a resize rebuilds the consumer around the same
         // display, and releasing here would take the running app down with it
         // (DESTROY_CONTENT_ON_REMOVAL). release() ends it for good.
+        lastSurface = null;
         if (display != null) display.setSurface(null);
     }
 
@@ -214,12 +215,12 @@ public final class NewDisplayCapture implements Capture {
     @Override
     public void requestRecompose(boolean hard) {
         VirtualDisplay vd = display;
-        if (vd == null) return;
+        Surface surface = lastSurface;
+        if (vd == null || surface == null) return;
         try {
             if (hard) {
-                Surface s = lastSurface;
                 vd.setSurface(null);
-                vd.setSurface(s);
+                vd.setSurface(surface);
             } else {
                 vd.resize(width, height, dpi);
             }

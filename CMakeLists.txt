@@ -436,6 +436,14 @@ file(MAKE_DIRECTORY "${REMORA_TEST_HOME}/.config" "${REMORA_TEST_HOME}/.local/sh
 # suites do not require Bash (the FreeBSD release job runs CTest there too).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME gentoo_ebuild COMMAND bash "${CMAKE_SOURCE_DIR}/tools/test-gentoo-ebuild.sh")
+    add_test(NAME agent_watchdog COMMAND "${CMAKE_COMMAND}"
+        "-DAGENT_DIR=${CMAKE_SOURCE_DIR}/agent"
+        "-DTEST_CLASSES=${CMAKE_BINARY_DIR}/agent-watchdog"
+        -P "${CMAKE_SOURCE_DIR}/agent/test/run.cmake")
+    # Require the marker to be the entire output so a compiler or assertion error stays fatal.
+    set_tests_properties(agent_watchdog PROPERTIES
+        SKIP_REGULAR_EXPRESSION "^REMORA_AGENT_WATCHDOG_JDK_UNAVAILABLE[\r\n]+$"
+        TIMEOUT 30)
     # The phone app's QR decoder, on this machine's JVM against qrencode's codes. Skipped, not
     # failed, without a JDK or qrencode: neither is needed to build Remora.
     add_test(NAME phone_qr COMMAND bash "${CMAKE_SOURCE_DIR}/phone/test/run.sh"

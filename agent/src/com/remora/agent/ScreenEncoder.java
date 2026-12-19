@@ -31,17 +31,8 @@ public final class ScreenEncoder {
     private static final int REPEAT_FRAME_DELAY_US = 100_000;    // repeat a static frame after 100ms
     private static final String KEY_MAX_FPS_TO_ENCODER = "max-fps-to-encoder";
 
-    // Descending, and only consulted before the first frame — see prepareRetry().
+    // Descending, and only applied before the first frame.
     private static final int[] MAX_SIZE_FALLBACK = {2560, 1920, 1600, 1280, 1024, 800};
-    private static final int MAX_CONSECUTIVE_ERRORS = 3;
-    // After an error recovery the restarted codec owes an immediate config packet, so silence
-    // past this deadline means it is wedged rather than idle (see encode()). A pinned encoder's
-    // first output gets the same bound: a component that cannot run here — VA-API on a
-    // guest-rendered container with no VA device — takes input and never answers (bd remora-hsdz).
-    private static final int FIRST_OUTPUT_TIMEOUT_MS = 5000;
-    // Halfway through a bounded wait the capture is made to compose once more, so a timeout
-    // measures the encoder and never a display that simply had nothing new to show.
-    private static final int FIRST_OUTPUT_NUDGE_MS = FIRST_OUTPUT_TIMEOUT_MS / 2;
 
     private final Session session;
     private final int sessionId;
@@ -56,11 +47,9 @@ public final class ScreenEncoder {
     private final VideoStreamer streamer;
 
     private int maxSize;
-    private boolean firstFrameSent;
-    private int consecutiveErrors;
-    private boolean recovering;
+    private final EncoderWatchdog watchdog;
+    private final EncoderWatchdog.Retry retry = new EncoderWatchdog.Retry();
     private String activeEncoder;        // the component the current codec is
-    private boolean codecProducedOutput; // the current codec has emitted any buffer at all
     private boolean fellBack;            // the pinned encoder was replaced by the default
     private volatile boolean clientResized;
     private volatile boolean stopped;
@@ -91,6 +80,7 @@ public final class ScreenEncoder {
         }
         final String enc = opts.get("video_encoder");
         this.encoderName = enc != null && !enc.isEmpty() ? enc : null;
+        this.watchdog = new EncoderWatchdog(encoderName != null);
         this.videoBitRate = intOpt(opts, "video_bit_rate", 8_000_000);
         this.requestedMaxSize = intOpt(opts, "max_size", 0);
         this.maxSize = requestedMaxSize;
@@ -122,7 +112,7 @@ public final class ScreenEncoder {
         }
     }
 
-    /** A bounded wait for output ran out: the codec took input and produced nothing. */
+    /** The codec produced nothing before its startup or recovery deadline. */
     private static final class NoOutputException extends IOException {
         NoOutputException(String message) {
             super(message);
@@ -131,14 +121,7 @@ public final class ScreenEncoder {
 
     public void stop() {
         stopped = true;
-        MediaCodec codec = runningCodec;
-        if (codec != null) {
-            try {
-                codec.signalEndOfInputStream();  // unblocks dequeueOutputBuffer with an EOS
-            } catch (Exception e) {
-                // racing teardown — the encode loop is exiting anyway
-            }
-        }
+        signalEndOfInput(runningCodec);
     }
 
     /**
@@ -196,13 +179,19 @@ public final class ScreenEncoder {
                 format.setInteger(MediaFormat.KEY_HEIGHT, size[1]);
 
                 Surface surface = null;
+                EncoderInput input = null;
                 boolean codecStarted = false;
                 boolean captureStarted = false;
                 String fallBackBecause = null;
                 try {
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = codec.createInputSurface();
-                    capture.start(surface);
+                    // Only a cold watched start needs a timestamp for the first input buffer.
+                    // Recovery has its own deadline and a warm restart can use the codec surface.
+                    if (watchdog.needsInputProbe()) {
+                        input = new EncoderInput(surface, size[0], size[1]);
+                    }
+                    capture.start(input != null ? input.surface() : surface);
                     captureStarted = true;
                     // A new display exists only now, and input has been waiting for it (Controller).
                     session.notifyDisplayReady();
@@ -213,13 +202,19 @@ public final class ScreenEncoder {
                     if (stopped) {
                         alive = false;
                     } else {
+                        watchdog.start(SystemClock.elapsedRealtime());
+                        if (input != null) {
+                            final MediaCodec currentCodec = codec;
+                            input.start(() -> watchdog.onInput(SystemClock.elapsedRealtime()),
+                                        () -> signalEndOfInput(currentCodec));
+                        }
                         // FORMAT's resize bit tells the client "you asked for this size" apart
                         // from "the device changed size under you" — it resizes its window only
                         // for the latter.
                         final boolean wasClientResize = clientResized;
                         clientResized = false;
                         streamer.writeFormat(size[0], size[1], wasClientResize);
-                        encode(codec);
+                        encode(codec, input);
                         alive = !stopped;
                     }
                 } catch (IllegalStateException | IllegalArgumentException | IOException e) {
@@ -235,38 +230,58 @@ public final class ScreenEncoder {
                         // it took input and stayed silent, and never could if it errored at
                         // every size the ladder tries. Either way the platform's default for the
                         // type gets one attempt before the stream is failed.
-                        final boolean pinnedSilent = encoderName != null && !codecProducedOutput;
-                        if (pinnedSilent && e instanceof NoOutputException) {
-                            if (fellBack) {
+                        final boolean pinnedSilent = watchdog.pinnedSilent();
+                        final boolean timedOut = e instanceof NoOutputException;
+                        final int smallerSize = smallerMaxSize(size[0], size[1]);
+                        switch (retry.afterError(pinnedSilent, timedOut, fellBack, smallerSize > 0)) {
+                            case SAME_SIZE:
+                                SystemClock.sleep(50);
+                                watchdog.onRetry();
+                                break;
+                            case SMALLER_SIZE:
+                                maxSize = smallerSize;
+                                Ln.i("session " + sessionId + " retrying video at max_size=" + smallerSize);
+                                watchdog.onRetry();
+                                break;
+                            case FALLBACK:
+                                fallBackBecause = timedOut
+                                        ? "produced no output within " + EncoderWatchdog.TIMEOUT_MS + " ms"
+                                        : "failed at every size (" + e + ")";
+                                break;
+                            case FAIL:
+                                if (!pinnedSilent || !timedOut || !fellBack) throw e;
                                 throw new ConfigurationException(
                                         "video encoder " + encoderName + " produced no output, nor"
                                         + " did the default " + activeEncoder + " (" + e.getMessage()
                                         + ")");
-                            }
-                            fallBackBecause = "produced no output within "
-                                              + FIRST_OUTPUT_TIMEOUT_MS + " ms";
-                        } else if (prepareRetry(size[0], size[1])) {
-                            recovering = true;
-                        } else if (pinnedSilent && !fellBack) {
-                            fallBackBecause = "failed at every size (" + e + ")";
-                        } else {
-                            throw e;
                         }
                         alive = true;
                     }
                 } finally {
                     runningCodec = null;
-                    if (captureStarted) capture.stop();
-                    if (codecStarted) {
+                    if (input != null) input.stop();
+                    try {
+                        if (captureStarted) capture.stop();
+                    } finally {
                         try {
-                            codec.stop();
-                        } catch (IllegalStateException e) {
-                            // already dead — reset() below is what matters
+                            if (codecStarted) {
+                                try {
+                                    codec.stop();
+                                } catch (IllegalStateException e) {
+                                    // already dead — reset() below is what matters
+                                }
+                            }
+                            codec.reset();
+                        } finally {
+                            try {
+                                if (input != null) input.close();
+                            } finally {
+                                if (surface != null) surface.release();
+                            }
                         }
                     }
-                    codec.reset();
-                    if (surface != null) surface.release();
                 }
+                if (stopped) break;
                 if (fallBackBecause != null) {
                     final MediaCodec failed = codec;
                     codec = null;
@@ -313,7 +328,10 @@ public final class ScreenEncoder {
      */
     public void onClientResize() {
         clientResized = true;
-        MediaCodec codec = runningCodec;
+        signalEndOfInput(runningCodec);
+    }
+
+    private static void signalEndOfInput(MediaCodec codec) {
         if (codec != null) {
             try {
                 codec.signalEndOfInputStream();
@@ -324,80 +342,54 @@ public final class ScreenEncoder {
     }
 
     /**
-     * Waiting forever for output is right in steady state — no output means a static screen —
-     * but not straight after an error recovery, where the restarted codec owes a config packet
-     * immediately and REPEAT_PREVIOUS_FRAME_AFTER guarantees it input. Silence there means a
-     * wedged codec (a dead media engine, say), and without a deadline the socket stays open and
-     * the client freezes on its last frame, indistinguishable from working. A pinned encoder
-     * that has not produced anything yet is held to the same deadline, for the same reason.
+     * A static screen can leave the steady-state dequeue waiting indefinitely.
+     * Recovery needs a deadline from restart because the client is already displaying the last
+     * frame and otherwise cannot tell if recovery has stalled. Only the first cold start waits
+     * for a real frame transfer. A fallback after that transfer is bounded from restart.
      */
-    private void encode(MediaCodec codec) throws IOException {
+    private void encode(MediaCodec codec, EncoderInput input) throws IOException {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        boolean requireOutput = recovering || (encoderName != null && !codecProducedOutput);
-        final long start = SystemClock.elapsedRealtime();
-        boolean nudged = false;
-        boolean eos;
-        do {
-            int id;
-            if (requireOutput) {
-                id = codec.dequeueOutputBuffer(info, 100_000);  // µs
-                if (id == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (stopped) return;
-                    final long waited = SystemClock.elapsedRealtime() - start;
-                    if (waited >= FIRST_OUTPUT_TIMEOUT_MS) {
-                        throw new NoOutputException("no output within " + FIRST_OUTPUT_TIMEOUT_MS
-                                                    + " ms" + (recovering ? " after recovery" : ""));
-                    }
-                    if (!nudged && waited >= FIRST_OUTPUT_NUDGE_MS) {
-                        nudged = true;
-                        capture.requestRecompose(true);
-                    }
-                }
-            } else {
-                id = codec.dequeueOutputBuffer(info, -1);
-            }
+        while (!stopped) {
+            int id = codec.dequeueOutputBuffer(info, watchdog.pending() ? 100_000 : -1);
             try {
-                if (id >= 0) {
-                    if (!codecProducedOutput) {
-                        codecProducedOutput = true;
+                if (stopped) return;
+                if (input != null) input.checkFailure();
+                boolean eos = id >= 0 && (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                if (id < 0) {
+                    switch (watchdog.poll(SystemClock.elapsedRealtime())) {
+                        case TIMEOUT:
+                            throw new NoOutputException("no output within "
+                                    + EncoderWatchdog.TIMEOUT_MS + " ms"
+                                    + (watchdog.recovering() ? " after recovery" : ""));
+                        case NUDGE:
+                            capture.requestRecompose(true);
+                            break;
+                        default:
+                            break;
+                    }
+                } else if (!eos || info.size > 0) {
+                    if (watchdog.onOutput()) {
                         Ln.i("session " + sessionId + " video encoder in use: " + activeEncoder);
                     }
-                    recovering = false;  // producing output again — back to blocking waits
-                    requireOutput = false;
                 }
-                eos = id >= 0 && (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 if (id >= 0 && info.size > 0) {
-                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        firstFrameSent = true;
-                        consecutiveErrors = 0;
-                    }
                     ByteBuffer buffer = codec.getOutputBuffer(id);
                     streamer.writePacket(buffer, info);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) retry.onFrameSent();
                 }
+                if (eos) return;
             } finally {
                 if (id >= 0) codec.releaseOutputBuffer(id, false);
             }
-        } while (!eos);
+        }
     }
 
-    private boolean prepareRetry(int width, int height) {
-        if (firstFrameSent) {
-            // Past the first frame, downsizing would be a surprise — retry the same size a few
-            // times and then give up, so a permanently broken encoder ends the stream instead of
-            // spinning.
-            if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) return false;
-            SystemClock.sleep(50);
-            return true;
-        }
+    private static int smallerMaxSize(int width, int height) {
         final int current = Math.max(width, height);
         for (int candidate : MAX_SIZE_FALLBACK) {
-            if (candidate < current) {
-                maxSize = candidate;
-                Ln.i("session " + sessionId + " retrying video at max_size=" + candidate);
-                return true;
-            }
+            if (candidate < current) return candidate;
         }
-        return false;
+        return 0;
     }
 
     private MediaCodec createMediaCodec() throws IOException, ConfigurationException {
@@ -426,8 +418,7 @@ public final class ScreenEncoder {
 
     /**
      * The pinned encoder cannot run here: try the platform's default for the same type, once.
-     * Starts over as the first attempt did — full size, error budget reset — because nothing the
-     * pinned encoder taught us about sizes applies to a different component.
+     * Restore the requested size, but keep the stream's input history and retry budget.
      */
     private MediaCodec createFallbackCodec(String why) throws IOException, ConfigurationException {
         MediaCodec codec = MediaCodec.createEncoderByType(mimeType);
@@ -442,9 +433,6 @@ public final class ScreenEncoder {
              + " — retrying once with the default " + codecName + " encoder, " + name);
         fellBack = true;
         activeEncoder = name;
-        codecProducedOutput = false;
-        recovering = false;
-        consecutiveErrors = 0;
         maxSize = requestedMaxSize;
         return codec;
     }

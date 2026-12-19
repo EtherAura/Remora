@@ -27,6 +27,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora waits for a slow app display to send its first frame before starting the pinned
+  video encoder's five-second timeout. If the default encoder also stays silent for five
+  seconds after the switch, Remora reports the failure even if the screen hasn't changed.
 - Apps whose names collide after shortening or case-insensitive comparison keep separate Windows
   Start-menu shortcuts, even when a fallback name is already in use.
 - Windows installer builds reject missing or mismatched OpenSSL DLLs before packaging.
