@@ -444,6 +444,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_tests_properties(agent_watchdog PROPERTIES
         SKIP_REGULAR_EXPRESSION "^REMORA_AGENT_WATCHDOG_JDK_UNAVAILABLE[\r\n]+$"
         TIMEOUT 30)
+    add_test(NAME agent_watchdog_javac_banner COMMAND bash
+        "${CMAKE_SOURCE_DIR}/agent/test/javac-banner.sh" "${CMAKE_COMMAND}" "${CMAKE_SOURCE_DIR}/agent")
+    set_tests_properties(agent_watchdog_javac_banner PROPERTIES TIMEOUT 30)
     # The phone app's QR decoder, on this machine's JVM against qrencode's codes. Skipped, not
     # failed, without a JDK or qrencode: neither is needed to build Remora.
     add_test(NAME phone_qr COMMAND bash "${CMAKE_SOURCE_DIR}/phone/test/run.sh"
