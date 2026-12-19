@@ -1,9 +1,7 @@
-# Remora boot-property setup (bd remora-28ix.4), and the one early-init guard every deploy must
-# carry (bd remora-a766).
+# Remora boot-property setup and container isolation (remora-28ix.4, remora-a766, remora-8ixk).
 #
 # The host contract is androidboot.remora_*; init turns every androidboot.<key> on its own argv
-# into ro.boot.<key>. Two of those need a second property set from them, and that is all this
-# file does now.
+# into ro.boot.<key>. Two of those need a second property set from them.
 #
 # THIS WAS AN ADAPTER AND IS NOT ONE ANY MORE (bd remora-28ix.4 step 4). It used to
 # map fourteen ro.boot.remora_* keys onto the inherited pre-migration names, for consumers that
@@ -24,8 +22,7 @@
 #     pin is write-once and beat every runtime decision (bd remora-xqt1), so the ICD is a boot
 #     arg and this is where it lands.
 #
-# AND ONE GUARD, at the end: the kernel's sysrq trigger masked inside the container. It is here
-# because this is the file every deploy delivers, however old the image underneath.
+# This file also carries the mount guards below so they reach existing images on deploy.
 #
 # ONE FILE, TWO DELIVERY ROADS, and it must stay byte-identical on both (test-enforced):
 #   - bind-mounted to /vendor/etc/init/remora.props.rc by buildDockerRunArgv on every deploy,
@@ -63,3 +60,23 @@ on early-init && property:ro.boot.remora_vulkan=*
 on early-init
     write /dev/.remora-sysrq 0
     mount none /dev/.remora-sysrq /proc/sysrq-trigger bind
+
+# Host-wide memory stalls can make lmkd kill the foreground launcher (remora-8ixk).
+# Android creates its apps subtree before early-init. Bind its pressure signal before
+# init starts lmkd and it opens its monitors. With nsdelegate the namespace root
+# rejects triggers even when writable, which is why we use the apps subtree.
+# Only do this inside a private, non-root cgroup v2 hierarchy. Leave an existing
+# mount alone and check that a real PSI trigger works (it expires on close).
+on early-init
+    exec -- /system/bin/sh -c "
+        cd /sys/fs/cgroup || exit 0
+        grep -q ' /sys/fs/cgroup .* - cgroup2 ' /proc/self/mountinfo || exit 0
+        grep -q ' /proc/pressure/memory ' /proc/self/mountinfo && exit 0
+        grep -qx '0::/' /proc/1/cgroup && grep -qx domain cgroup.type || exit 0
+        grep -qx 1 cgroup.procs || exit 0
+        cd apps || exit 0
+        if [ -e cgroup.pressure ]; then grep -qx 1 cgroup.pressure || exit 0; fi
+        [ -w memory.pressure ] && grep -q '^full ' memory.pressure || exit 0
+        printf 'full 700000 1000000' > memory.pressure || exit 0
+        mount -o bind /sys/fs/cgroup/apps/memory.pressure /proc/pressure/memory
+    "

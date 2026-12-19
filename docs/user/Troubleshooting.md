@@ -61,6 +61,61 @@ On an NVIDIA host, the host frame encoder can crash inside FFmpeg's Vulkan code.
 carries an optional host FFmpeg patch for that:
 [host-prereqs](../../vendor/host-prereqs/README.md) describes it. Nothing depends on it.
 
+### Home flashes black but the Android status bar stays visible
+
+If the wallpaper and taskbar disappear during a large build, check which app handles
+Home and look for that package in Android's low-memory log. Run these on the Docker
+host, replacing the example container name with yours.
+
+```sh
+container=remora-android-17
+docker exec "$container" cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME
+docker exec "$container" logcat -b all -d -s lowmemorykiller:I | tail -60
+docker exec "$container" device_config list lmkd_native
+```
+
+If Android is awake but the launcher has no process or window, ask it to open the
+selected Home app again. This keeps the launcher choice and layout.
+
+```sh
+docker exec "$container" am start -a android.intent.action.MAIN -c android.intent.category.HOME
+```
+
+A build elsewhere on the host can stall long enough for Android's low-memory
+daemon (`lmkd`) to kill the launcher, even when Android apps are barely waiting for
+memory. On hosts with a private cgroup v2 hierarchy and a working pressure monitor
+for Android's `apps` group, Remora now points Android's memory pressure file at that
+group before `lmkd` starts. This keeps Android's normal partial and full stall
+checks. Remora supplies the startup code each time it deploys the container, so
+it also applies to existing images and survives image updates. Reconnecting the
+mirror alone does not rerun startup.
+
+To verify it, compare the two device and inode pairs printed inside Android. A
+match means Android sees pressure from this instance's apps. To see host pressure,
+run the last command on the Docker host.
+
+```sh
+docker exec "$container" stat -Lc '%d:%i %n' /proc/pressure/memory /sys/fs/cgroup/apps/memory.pressure
+cat /proc/pressure/memory
+```
+
+If the app group is missing or rejects pressure triggers, Remora leaves the original
+signal in place. It also respects an existing mount at `/proc/pressure/memory`.
+Genuine memory shortages can still cause kills. Reduce concurrent build jobs if
+the host is running short of memory.
+
+If you previously set temporary Android 17 overrides for this problem, they also
+survive image updates. After verifying the app signal, restore the defaults for
+**only the keys you changed**. Omit any other keys from the loop.
+
+```sh
+docker exec "$container" device_config list_local_overrides | grep '^lmkd_native/'
+for key in pressure_after_kill_min_score psi_complete_stall_ms swap_compression_ratio; do
+    docker exec "$container" device_config clear_override lmkd_native "$key"
+    docker exec "$container" device_config delete lmkd_native "$key"
+done
+```
+
 ## GPU and video
 
 | what you see | cause | fix |
