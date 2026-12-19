@@ -3161,6 +3161,16 @@ private slots:
         QVERIFY(!at60.last().contains("peak_refresh_rate"));
         QVERIFY(!at60.last().contains("min_refresh_rate"));
         QCOMPARE(at60, unset);
+
+        // Check each full command so a longer value or a second write cannot slip through.
+        for (int fps : {61, 90}) {
+            c.fps = fps;
+            const QStringList commands = buildDeviceTuneArgv(c, "localhost:5555").last().split("; ");
+            QCOMPARE(commands.filter("peak_refresh_rate"),
+                     QStringList{QStringLiteral("settings put system peak_refresh_rate %1").arg(fps)});
+            QCOMPARE(commands.filter("min_refresh_rate"),
+                     QStringList{QStringLiteral("settings put system min_refresh_rate %1").arg(fps)});
+        }
     }
 
     // Guest timezone (bd remora-c8t): emitted only when resolved (the resolver leaves it empty —
