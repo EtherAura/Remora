@@ -3532,8 +3532,9 @@ private slots:
         const QString hash = rc.dataSyncDir.mid(prefix.size());
         QCOMPARE(hash.size(), 12);
         QVERIFY(QRegularExpression(QStringLiteral("^[0-9a-f]{12}$")).match(hash).hasMatch());
-        // The durable dir is on disk, never on the tmpfs it exists to outlive.
-        QVERIFY(!rc.dataSyncDir.startsWith(QStringLiteral("/tmp/")));
+        // The default follows HOME, not the live data dir. CTest puts HOME in the
+        // build tree, which can itself be under /tmp (the FreeBSD package job).
+        QCOMPARE(isVolatileDataDir(rc.dataSyncDir), isVolatileDataDir(QDir::homePath()));
         // /tmp itself is volatile too.
         QVERIFY(!resolve(withDataDir(QStringLiteral("/tmp")), Backend::Bare).dataSyncDir.isEmpty());
     }
@@ -3554,17 +3555,20 @@ private slots:
         SKIP_ON_WINDOWS(kBareHost);
         const QString sync = QStringLiteral("/srv/durable-a");
         // Neither a home path nor anything that merely contains "tmp" is the tmpfs.
-        for (const QString &d : {QStringLiteral("/srv/remora-a"), QStringLiteral("/tmpfoo/a"),
+        for (const QString &d : {QStringLiteral("/home/test/.remora-bm-data"),
+                                 QStringLiteral("/srv/remora-a"), QStringLiteral("/tmpfoo/a"),
                                  QStringLiteral("/var/tmp/a"), QStringLiteral("~/tmp/a"),
                                  QStringLiteral("tmp/a"), QStringLiteral("/srv/tmp/a")}) {
             const ResolvedConfig rc = resolve(withDataDir(d, sync), Backend::Bare);
             QCOMPARE(rc.dataDir, d);
             QVERIFY2(rc.dataSyncDir.isEmpty(), qPrintable(d));
         }
-        // The empty profile's default data dir is on disk: no sync.
+        // The default data dir lives under HOME. Only a temporary HOME makes it volatile.
         RemoraConfig unset;
         unset.backend.dataSyncDir = sync;
-        QVERIFY(resolve(unset, Backend::Bare).dataSyncDir.isEmpty());
+        const ResolvedConfig defaults = resolve(unset, Backend::Bare);
+        QCOMPARE(defaults.dataDir, QDir::homePath() + QStringLiteral("/.remora-bm-data"));
+        QCOMPARE(defaults.dataSyncDir, isVolatileDataDir(QDir::homePath()) ? sync : QString());
         // A path that only folds into /tmp is volatile, and a trailing slash names the same dir.
         const QString plain = resolve(withDataDir(QStringLiteral("/tmp/x")), Backend::Bare).dataSyncDir;
         QVERIFY(!plain.isEmpty());
