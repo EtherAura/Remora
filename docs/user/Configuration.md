@@ -139,7 +139,11 @@ Malformed binding values are refused with an error, not quietly replaced.
 | `macvlan_host_route` | on | add a host-side route so this machine can reach its own macvlan container (`bare`) |
 | `macvlan_shim_ip` | one below the range | the host shim's own address |
 | `dns` | image default | up to four DNS servers |
-| `proxy_type` / `proxy_host` / `proxy_port` | unset | system proxy: `static` with host and port, or `none` |
+| `proxy_type` / `proxy_host` / `proxy_port` | unset | Use `static` with a host and optional port (default 3128), or `none` to disable the proxy. Omit `proxy_type` to keep Android's default. Blank values and other spellings fail preflight. |
+
+If the Proxy menu shows **Invalid proxy type**, choose a setting to correct the saved value.
+Choosing **(no proxy configured)** removes the key. Editing other settings leaves the value intact.
+You can still open an app or desktop window on a running device.
 
 ## Apps and desktop integration
 

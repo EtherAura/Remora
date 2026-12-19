@@ -2632,6 +2632,68 @@ private slots:
         QCOMPARE(hostCfg.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
     }
 
+    void proxyTypePreflight_data() {
+        QTest::addColumn<QString>("type");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("unset") << QString() << true;
+        QTest::newRow("static") << QStringLiteral("static") << true;
+        QTest::newRow("none") << QStringLiteral("none") << true;
+        QTest::newRow("empty") << QStringLiteral("") << false;
+        QTest::newRow("pac") << QStringLiteral("pac") << false;
+        QTest::newRow("wrong case") << QStringLiteral("Static") << false;
+        QTest::newRow("padded") << QStringLiteral("static ") << false;
+    }
+
+    void proxyTypePreflight() {
+        QFETCH(QString, type);
+        QFETCH(bool, accepted);
+        // A null test string omits the key. Writing an empty string keeps proxy_type= present.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("remorarc"));
+        if (!type.isNull()) {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(QStringLiteral("Instance-Test/proxy_type"), type);
+            s.sync();
+        }
+        RemoraConfig cfg = withGuest(loadInstance(path, QStringLiteral("Test")));
+        QCOMPARE(cfg.network.proxyType.has_value(), !type.isNull());
+        if (cfg.network.proxyType) QCOMPARE(*cfg.network.proxyType, type);
+        // Android supplies the default port when only the host is given.
+        if (type == QLatin1String("static"))
+            cfg.network.proxyHost = QStringLiteral("proxy.example");
+        for (const Backend b : deployTargets()) {
+            FakeSpawner sp;
+            RecordingSink sink;
+            const auto ctx = makeContext(cfg, b);
+            QCOMPARE(ctx.rc.proxyType, cfg.network.proxyType);
+            QCOMPARE(runChain(makeDeployer(b, sp, 24, 0)->steps(ctx), sink), accepted);
+            QCOMPARE(sink.of("preflight"), accepted ? StepState::Ok : StepState::Failed);
+            if (accepted) continue;
+            QCOMPARE(sink.of("provision"), StepState::Skipped);
+            QVERIFY2(sp.calls.isEmpty(), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+            const QString said = sink.details.join(QLatin1Char(' '));
+            const QString bad = type.isEmpty() ? QStringLiteral("\"\"") : type;
+            QVERIFY2(said.contains(QStringLiteral("proxy_type=") + bad), qPrintable(said));
+            QVERIFY(said.contains(QStringLiteral("proxy_type=static")));
+            QVERIFY(said.contains(QStringLiteral("proxy_type=none")));
+        }
+    }
+
+    void invalidProxyStopsBeforeDeployPreparation() {
+        RemoraConfig cfg = withGuest();
+        cfg.network.proxyType = QStringLiteral("pac");
+        for (const Backend b : deployTargets()) {
+            FakeSpawner sp;
+            RecordingSink smart, direct;
+            QVERIFY(!smartRun(b, cfg, smart, sp));
+            QCOMPARE(smart.of("preflight"), StepState::Failed);
+            QVERIFY(!connectRun(b, cfg, direct, sp));
+            QCOMPARE(direct.of("preflight"), StepState::Failed);
+            QVERIFY2(sp.calls.isEmpty(), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+        }
+    }
+
     // bd remora-4ei.89. A data dir holding an UNLAYERED /data must not be deployed as an overlay
     // diff dir. Nothing errors if it is — the overlay creates an empty upper/, /data comes up blank,
     // Android reinitialises, app uids are reassigned and the GSF checkin identity is re-minted, so
@@ -5756,6 +5818,29 @@ private slots:
         QVERIFY(smartRun(Backend::Remote, appWindowProfile(), sink, sp, std::nullopt, {}, {},
                          /*fullscreenDisplay=*/true));
         QVERIFY(hasCall(sp, "docker run"));
+    }
+
+    // A later profile edit cannot change a running device's proxy. Only a cold start needs it.
+    void invalidProxyAllowsOnlyAnExistingExtraWindow() {
+        RemoraConfig cfg = appWindowProfile();
+        cfg.network.proxyType = QStringLiteral("pac");
+        for (const Backend b : deployTargets()) {
+            for (const bool running : {true, false}) {
+                FakeSpawner sp;
+                sp.containerRunning = running;
+                RecordingSink sink;
+                QCOMPARE(smartRun(b, cfg, sink, sp, std::nullopt, {}, {},
+                                  /*fullscreenDisplay=*/true), running);
+                QCOMPARE(hasCall(sp, "mirror -s"), running);
+                QVERIFY(!hasCall(sp, "docker run"));
+                QVERIFY(!hasCall(sp, "docker rm"));
+                if (!running) {
+                    QCOMPARE(sink.of("preflight"), StepState::Failed);
+                    QCOMPARE(sp.calls.size(), 1);
+                    QVERIFY(hasCall(sp, "State.Running"));
+                }
+            }
+        }
     }
 
     // Networking is baked at docker run like the image and the geometry, and this no-op is the

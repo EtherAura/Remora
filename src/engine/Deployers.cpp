@@ -1044,6 +1044,8 @@ private:
         if (auto retired = retiredVmBackend(ctx)) return *retired;
         if (sp_.localOs() != LocalOs::Unix) return StepResult::fail(bareNeedsLinuxMessage());
         if (auto bad = unrecognisedGpuMode(ctx)) return *bad;
+        if (const QString proxy = proxyTypeRefusal(ctx.rc.proxyType); !proxy.isEmpty())
+            return StepResult::fail(proxy);
         if (auto miss = missingHostTools(sp_, log)) return *miss;
         if (!groups(sp_, log).contains("docker"))
             return StepResult::fail(
@@ -1453,6 +1455,8 @@ private:
         auto log = mkLog(sink, "preflight");
         if (auto retired = retiredVmBackend(ctx)) return *retired;
         if (auto bad = unrecognisedGpuMode(ctx)) return *bad;
+        if (const QString proxy = proxyTypeRefusal(ctx.rc.proxyType); !proxy.isEmpty())
+            return StepResult::fail(proxy);
         // No baked ssh host (bd remora-4ei.12) — name the missing field instead of dialling an
         // empty target and reporting it as unreachable.
         if (ctx.guest.isEmpty())

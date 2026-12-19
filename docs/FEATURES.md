@@ -387,7 +387,7 @@ add a *No titlebar and frame* window rule for the `remora` window class.
 | `macvlan_host_route` | on | add a host-side route so this machine can reach its own macvlan container (matters on `bare`) |
 | `macvlan_shim_ip` | one below the range | the host shim's own address |
 | `dns` | image default | up to four DNS servers |
-| `proxy_type` / `proxy_host` / `proxy_port` | unset | system proxy: `static` with host and port (port defaults to 3128), or `none` |
+| `proxy_type` / `proxy_host` / `proxy_port` | unset | Use `static` with a host and optional port (default 3128), or `none` to disable the proxy. Omit `proxy_type` to keep Android's default. Blank values and other spellings fail preflight. |
 
 ### Apps and desktop integration
 

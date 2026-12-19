@@ -53,4 +53,8 @@ std::optional<GpuMode> gpuModeFromString(const QString &s);
 // The refusal — the valid values and what each means — worded once for preflight.
 QString unrecognisedGpuModeMessage(const QString &value);
 
+// The builder passes a present proxy_type to Android verbatim, even an empty string.
+// Only an absent key or the exact spellings "static" and "none" pass without a refusal.
+QString proxyTypeRefusal(const std::optional<QString> &value);
+
 }  // namespace remora

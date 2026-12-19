@@ -7,6 +7,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Fixed
+
+- Remora now stops before deployment if `proxy_type` is blank or unsupported. Use `static` for a
+  proxy server, `none` to disable the proxy, or remove the key to keep Android's default.
+
 ## [2026.12.6] - 2026-12-19
 
 ### Added

@@ -1582,9 +1582,9 @@ void MainWindow::buildUi() {
         // Proxy sits beside DNS for the same reason DNS sits here: network.proxy* keys in the
         // same remorarc group, the same boot-arg block in the builder, the same recreate-not-
         // rebuild cost (bd remora-w02j). Only the vocabulary ipconfigstore actually reads is
-        // offered — static and none; pac is real too but needs a PAC URL the config does not
-        // carry, so it stays a hand edit until someone asks for it.
+        // offered. PAC would require a URL the profile cannot supply.
         proxyTypeCombo_ = new QComboBox();
+        proxyTypeCombo_->setPlaceholderText(QStringLiteral("Invalid proxy type — choose a setting"));
         proxyTypeCombo_->addItem(QStringLiteral("(no proxy configured)"), QString());
         proxyTypeCombo_->addItem(QStringLiteral("static — explicit host + port"),
                                  QStringLiteral("static"));
@@ -3319,8 +3319,10 @@ void MainWindow::loadConfig() {
     if (cfg_.advanced.rootHiding)
         rootHidingCombo_->setCurrentIndex(qMax(0, rootHidingCombo_->findData(*cfg_.advanced.rootHiding)));
     dnsEdit_->setText(cfg_.network.dns.join(QStringLiteral(", ")));
-    proxyTypeCombo_->setCurrentIndex(
-        qMax(0, proxyTypeCombo_->findData(cfg_.network.proxyType.value_or(QString()))));
+    // Leave an invalid hand edit unselected. An unrelated autosave must preserve it for
+    // preflight until the user chooses a replacement, including the explicit unset row.
+    proxyTypeCombo_->setCurrentIndex(proxyTypeRefusal(cfg_.network.proxyType).isEmpty()
+        ? proxyTypeCombo_->findData(cfg_.network.proxyType.value_or(QString())) : -1);
     proxyHostEdit_->setText(optStr(cfg_.network.proxyHost));
     proxyPortEdit_->setText(optInt(cfg_.network.proxyPort));
     roEdit_->setText(cfg_.advanced.roOverrides.join(QStringLiteral(", ")));
@@ -3683,9 +3685,11 @@ void MainWindow::applyToConfig() {
     // denylist_packages is written by the per-app toggle (setEntryDenylisted), which edits
     // ONE entry at a time — see the note there for why it must not be rebuilt from the table.
     cfg_.network.dns = splitList(dnsEdit_->text());
-    const QString proxyType = proxyTypeCombo_->currentData().toString();
-    cfg_.network.proxyType =
-        proxyType.isEmpty() ? std::nullopt : std::optional<QString>(proxyType);
+    if (proxyTypeCombo_->currentIndex() >= 0) {
+        const QString proxyType = proxyTypeCombo_->currentData().toString();
+        cfg_.network.proxyType =
+            proxyType.isEmpty() ? std::nullopt : std::optional<QString>(proxyType);
+    }
     cfg_.network.proxyHost = readStr(proxyHostEdit_);
     cfg_.network.proxyPort = readInt(proxyPortEdit_);
     cfg_.advanced.roOverrides = splitList(roEdit_->text());

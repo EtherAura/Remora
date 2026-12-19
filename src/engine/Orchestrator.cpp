@@ -1,5 +1,6 @@
 #include "engine/Engine.h"
 #include "engine/GuestVm.h"
+#include "engine/SourceBuild.h"  // shellQuote
 #include "core/ManagedHost.h"
 #include "core/Resolver.h"
 
@@ -141,6 +142,13 @@ void startSplash(Spawner &sp, RunContext &ctx) {
     centerSplashWindow(sp, ctx);
 }
 
+// Both entry points can start the guest, build overlays or stop a conflicting container
+// before the deployer's own preflight. Report an invalid profile before any of that work.
+bool failProxyPreflight(const QString &refusal, LogSink &sink) {
+    return runChain({{"preflight", "Check proxy type",
+                      [refusal](LogSink &) { return StepResult::fail(refusal); }}}, sink);
+}
+
 // Step titles keyed by step name, for StatusSink's Running lines.
 QHash<QString, QString> stepTitles(const QVector<Step> &steps) {
     QHash<QString, QString> titles;
@@ -174,6 +182,8 @@ static bool guestUp(Spawner &sp, const RunContext &ctx, LogSink &sink) {
 bool connectRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &sp,
                 const std::optional<HostCapabilities> &caps, const QString &windowTitle,
                 const ConflictFn &onConflict, bool fullscreenDisplay) {
+    if (const QString bad = proxyTypeRefusal(cfg.network.proxyType); !bad.isEmpty())
+        return failProxyPreflight(bad, sink);
     backend = effectiveBackend(backend);
     RunContext ctx = makeContext(cfg, backend, caps, windowTitle, fullscreenDisplay);
     const bool managed = managedHost(ctx.guest).has_value();
@@ -361,9 +371,22 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
               const std::optional<HostCapabilities> &caps, const QString &windowTitle,
               const ConflictFn &onConflict, bool fullscreenDisplay) {
     backend = effectiveBackend(backend);
-    if (const RunContext g = makeContext(profile, backend, caps, windowTitle, fullscreenDisplay);
-        managedHost(g.guest) && !guestUp(sp, g, sink))
-        return false;
+    const RunContext g = makeContext(profile, backend, caps, windowTitle, fullscreenDisplay);
+    if (const QString bad = proxyTypeRefusal(profile.network.proxyType); !bad.isEmpty()) {
+        // A separate window may still attach to an existing device. Check only its running
+        // state here, before starting a guest or building layers for an invalid deployment.
+        if (g.extraWindow() && (backend == Backend::Bare || !g.guest.isEmpty())) {
+            const QString &name = g.rc.containerName;
+            const ProcResult state = backend == Backend::Bare
+                ? sp.run({"docker", "inspect", "-f", "{{.State.Running}}", name})
+                : sp.run(Spawner::sshArgv(g.guest,
+                      QStringLiteral("docker inspect -f '{{.State.Running}}' ") + shellQuote(name)));
+            if (state.rc == 0 && state.out.trimmed() == QLatin1String("true"))
+                return reconnectRun(backend, profile, sink, sp, caps, windowTitle, fullscreenDisplay);
+        }
+        return failProxyPreflight(bad, sink);
+    }
+    if (managedHost(g.guest) && !guestUp(sp, g, sink)) return false;
     // Before the layers below, which ask what the image already carries (bd remora-3czv).
     learnImageRoot(sp, resolve(profile, backend, caps));
     // GOOGLE PLAY FIRST (bd remora-6laf.8). Everything below asks whether the running container is
