@@ -9,6 +9,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- `remora check --ssh-host` now checks CPU compatibility and the data directory on the
+  same remote host you selected for readiness checks.
 - A dropped SSH connection, failed image inspection or failed CPU check no longer causes
   Remora to refuse deployment because of a false CPU mismatch.
 - App exports and transfers now stop with an error if Remora cannot list apps on the source

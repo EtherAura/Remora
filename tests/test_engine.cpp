@@ -1272,6 +1272,98 @@ static RemoraConfig withDataDir(const QString &dataDir,
 class TestEngine : public QObject {
     Q_OBJECT
 private slots:
+    void checkSshOverrideAppliesToEveryTargetProbe_data() {
+        QTest::addColumn<QString>("configured");
+        QTest::addColumn<QStringList>("options");
+        QTest::addColumn<QString>("expected");
+        const QString saved = QStringLiteral("192.0.2.1");
+        const QString other = QStringLiteral("192.0.2.10");
+        const QString offline = QStringLiteral("192.0.2.100");
+        const QStringList overrideArgs{"--ssh-host", other};
+        QTest::newRow("override") << saved << overrideArgs << other;
+        QTest::newRow("configured") << saved << QStringList{} << saved;
+        QTest::newRow("empty-host") << QStringLiteral("") << overrideArgs << other;
+        QTest::newRow("unset-host") << QString() << overrideArgs << other;
+        QTest::newRow("multiline-host") << (saved + '\n' + other) << overrideArgs << other;
+        QTest::newRow("empty-override") << saved << QStringList{"--ssh-host", ""} << saved;
+        QTest::newRow("missing-value") << saved << QStringList{"--ssh-host"} << saved;
+        QTest::newRow("failed-override") << saved << QStringList{"--ssh-host", offline} << offline;
+    }
+
+    void checkSshOverrideAppliesToEveryTargetProbe() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QFETCH(QString, configured);
+        QFETCH(QStringList, options);
+        QFETCH(QString, expected);
+
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir home(QDir(cache).filePath("check-XXXXXX"));
+        QVERIFY(home.isValid());
+        RemoraConfig cfg;
+        cfg.backend.backend = Backend::Remote;
+        if (!configured.isNull()) cfg.backend.sshHost = configured;
+        cfg.backend.dataDir = QStringLiteral("/diff");
+        cfg.backend.dataBaseDir = QStringLiteral("/base");
+        cfg.advanced.useOverlayfs = true;
+        cfg.image.imageTag = QStringLiteral("fixture:check");
+        saveInstance(home.filePath("remorarc"), QStringLiteral("probe"), cfg);
+
+        // Only the stubs are on PATH. Answer the local adb lookup and record the destination
+        // of every ssh call, including capability scans that have no row in this profile.
+        writeExec(home.filePath("sh"), "#!/bin/sh\n[ \"$2\" = 'command -v adb >/dev/null 2>&1' ]\n");
+        writeExec(home.filePath("ssh"), R"sh(#!/bin/sh
+printf '%s\n' "$3" >> "$HOME/hosts" || exit 1
+case "$3" in
+    192.0.2.1)  driver=overlay2; variant=sandybridge; diff=empty; base=empty ;;
+    192.0.2.10) driver=btrfs; variant=ivybridge; diff=layered; base=flat ;;
+    192.0.2.100) echo ok; exit 255 ;;
+    *) exit 255 ;;
+esac
+case "$6" in
+    *"echo ok"*) echo ok ;;
+    *"docker info --format"*) printf '{"Driver":"%s"}\n' "$driver" ;;
+    *"D=/diff;"*) echo "$diff" ;;
+    *"D=/base;"*) echo "$base" ;;
+    *"remora.arch_variant"*) printf 'arch_variant=%s\nflags : avx f16c\n' "$variant" ;;
+esac
+)sh");
+        QProcessEnvironment env;
+        env.insert(QStringLiteral("HOME"), home.path());
+        env.insert(QStringLiteral("XDG_CONFIG_HOME"), home.path());
+        env.insert(QStringLiteral("PATH"), home.path());
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.start(QCoreApplication::applicationDirPath() + QStringLiteral("/remora"),
+                QStringList{"check", "probe"} + options);
+        QVERIFY2(p.waitForFinished(10000), qPrintable(p.errorString()));
+        QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+        QFile hosts(home.filePath("hosts"));
+        QVERIFY(hosts.open(QIODevice::ReadOnly));
+        QVERIFY(!hosts.atEnd());
+        while (!hosts.atEnd()) QCOMPARE(hosts.readLine(), expected.toUtf8() + '\n');
+
+        const QString out = QString::fromUtf8(p.readAllStandardOutput());
+        if (expected == QLatin1String("192.0.2.100")) {
+            QCOMPARE(p.exitCode(), 1);
+            QVERIFY(out.contains(QStringLiteral("[MISSING] remote host reachable over ssh")));
+            QVERIFY(!out.contains(QStringLiteral("can execute it")));
+            return;
+        }
+        QCOMPARE(p.exitCode(), 0);
+        const bool overridden = expected != configured;
+        const QString store = overridden ? QStringLiteral("Docker image store: btrfs graph driver")
+                                         : QStringLiteral("Docker image store: overlay2 graph driver");
+        const QString shape = overridden
+            ? QStringLiteral("diff /diff (layered, upper/ present); lower /base (a flat /data tree)")
+            : QStringLiteral("diff /diff (empty); lower /base (EMPTY");
+        const QString cpu = QStringLiteral("CPU tuning: fixture:check was built for %1 — %2 can execute it")
+                                .arg(overridden ? "ivybridge" : "sandybridge", expected);
+        QVERIFY2(out.contains(store), qPrintable(out));
+        QVERIFY2(out.contains(shape), qPrintable(out));
+        QVERIFY2(out.contains(cpu), qPrintable(out));
+    }
+
     void remoteReadinessProbeRequiresSuccessAndMarker_data() {
         QTest::addColumn<bool>("testSsh");
         QTest::addColumn<int>("rc");

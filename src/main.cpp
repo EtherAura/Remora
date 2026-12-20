@@ -469,9 +469,6 @@ static int cmdCertify(const QStringList &a, QTextStream &out) {
 
 static int cmdCheck(const QStringList &a, QTextStream &out) {
     RealSpawner sp;
-    // Take the ssh host from the ACTIVE instance unless --ssh-host overrides. It has no baked
-    // default any more (bd remora-4ei.12): before this, check() probed a hardcoded host and
-    // happened to be right only on the machine it was written for.
     QString inst;
     Backend b;
     // Honour the profile positional, like plan/status/up/reconnect. This used to be loadActive()
@@ -481,12 +478,13 @@ static int cmdCheck(const QStringList &a, QTextStream &out) {
     // report looks authoritative and is about a different machine
     // (bd remora-4ei.70). configAndBackend keeps --backend working on top, and with no positional
     // it still falls back to the active profile, so the old invocation is unchanged.
-    const RemoraConfig cfg = configAndBackend(a, inst, b);
-    const ResolvedConfig rcc = resolve(cfg, b);
+    RemoraConfig cfg = configAndBackend(a, inst, b);
+    // Resolve one host for readiness, the data directories and the image's CPU tuning.
     const QString sshOverride = strArg(a, "--ssh-host");
+    if (!sshOverride.isEmpty()) cfg.backend.sshHost = sshOverride;
+    const ResolvedConfig rcc = resolve(cfg, b);
     const HostCapabilities caps =
-        probeCapabilities(b, sshOverride.isEmpty() ? rcc.sshHost.value_or(QString()) : sshOverride,
-                          sp, ImageStoreQuery::Ask);
+        probeCapabilities(b, rcc.sshHost.value_or(QString()), sp, ImageStoreQuery::Ask);
     // Ask the RESOLVED config, not the backend. This was once `b == Vm`, a proxy for "vm defaults to
     // host mode", which silently made the GPU checks unreachable on bare/remote however the profile
     // was configured — so the NVIDIA Venus lines could never appear there. The explicit flag still
