@@ -2415,6 +2415,114 @@ private slots:
         for (const QString &t : a6) QVERIFY(!t.startsWith("--video-encoder"));
     }
 
+    void tunedPublicImageKeepsEncoderCapabilities_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("codec");
+        QTest::addColumn<QString>("encoder");
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "h265")
+                << backend << QStringLiteral("h265")
+                << QStringLiteral("--video-encoder=c2.remora.vaapi.hevc.encoder");
+            QTest::newRow(prefix + "h264")
+                << backend << QStringLiteral("h264")
+                << QStringLiteral("--video-encoder=c2.android.avc.encoder");
+        }
+    }
+
+    void tunedPublicImageKeepsEncoderCapabilities() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, codec);
+        QFETCH(QString, encoder);
+        RemoraConfig cfg;
+        cfg.image.androidVersion = 17;
+        cfg.image.features = QStringList{QStringLiteral("public_release")};
+        cfg.image.archVariant = QStringLiteral("broadwell");
+        cfg.gpu.mode = GpuMode::Host;
+        cfg.mirror.videoCodec = codec;
+        const QString base = QStringLiteral("remora24:x86_64-public");
+        const QString tuned = QStringLiteral("remora24:x86_64-public-broadwell");
+        const auto check = [&](const ResolvedConfig &r, const QString &deployed) {
+            QCOMPARE(r.imageTag, deployed);
+            QVERIFY(buildDockerRunArgv(r).contains(deployed));
+            QVERIFY(r.unregisteredImage.isEmpty());
+            QVERIFY(r.agentBaked);
+            QVERIFY(!r.updaterDir.isEmpty());
+            QCOMPARE(r.capabilityTag(), base);
+            QVERIFY(imageCarriesC2Va(r.capabilityTag()));
+            QCOMPARE(r.videoCodec, codec);
+            const auto argv = buildMirrorArgv(r, r.target).second;
+            QCOMPARE(argv.contains(QStringLiteral("--video-codec=h265")),
+                     codec == QLatin1String("h265"));
+            QCOMPARE(argv.filter(QStringLiteral("--video-encoder=")), QStringList{encoder});
+        };
+        check(resolve(cfg, backend), tuned);
+        cfg.image.imageTag = tuned;
+        check(resolve(cfg, backend), tuned);
+        cfg.image.imageTag.reset();
+
+        cfg.image.googlePlay = true;
+        cfg.image.playOverlay = QStringLiteral("remora-local:play-tuned");
+        auto r = resolve(cfg, backend);
+        QCOMPARE(r.playBaseTag, tuned);
+        check(r, *cfg.image.playOverlay);
+
+        cfg.image.addons = QStringList{QStringLiteral("arm_translate")};
+        cfg.image.addonOverlay = QStringLiteral("remora-local:addons-tuned");
+        r = resolve(cfg, backend);
+        QCOMPARE(r.playBaseTag, tuned);
+        QCOMPARE(r.addonBaseTag, *cfg.image.playOverlay);
+        check(r, *cfg.image.addonOverlay);
+
+        cfg.image.googlePlay = false;
+        r = resolve(cfg, backend);
+        QCOMPARE(r.addonBaseTag, tuned);
+        check(r, *cfg.image.addonOverlay);
+    }
+
+    void unrelatedImagePinDoesNotInheritTunedCapabilities_data() {
+        QTest::addColumn<QString>("pin");
+        QTest::addColumn<QString>("variant");
+        const QString variant = QStringLiteral("broadwell");
+        const QString tuned = QStringLiteral("remora24:x86_64-public-broadwell");
+        QTest::newRow("local") << QStringLiteral("remora-local:custom") << variant;
+        QTest::newRow("same-suffix") << QStringLiteral("remora-local:custom-broadwell") << variant;
+        QTest::newRow("other-build") << QStringLiteral("remora24:x86_64-broadwell") << variant;
+        QTest::newRow("empty-pin") << QStringLiteral("") << variant;
+        QTest::newRow("longer") << tuned + QStringLiteral("-src") << variant;
+        QTest::newRow("newline") << tuned + QStringLiteral("\nextra") << variant;
+        QTest::newRow("different-variant") << tuned << QStringLiteral("alderlake");
+        QTest::newRow("longer-variant") << tuned << QStringLiteral("broadwell-extra");
+        QTest::newRow("newline-variant") << tuned << QStringLiteral("broadwell\nextra");
+        QTest::newRow("empty-variant") << tuned << QStringLiteral("");
+        QTest::newRow("unset-variant") << tuned << QString();
+    }
+
+    void unrelatedImagePinDoesNotInheritTunedCapabilities() {
+        QFETCH(QString, pin);
+        QFETCH(QString, variant);
+        RemoraConfig cfg;
+        cfg.image.androidVersion = 17;
+        cfg.image.features = QStringList{QStringLiteral("public_release")};
+        cfg.image.imageTag = pin;
+        if (!variant.isNull()) cfg.image.archVariant = variant;
+        cfg.gpu.mode = GpuMode::Host;
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            for (const QString &codec : {QStringLiteral("h265"), QStringLiteral("h264")}) {
+                cfg.mirror.videoCodec = codec;
+                const auto r = resolve(cfg, backend);
+                QCOMPARE(r.imageTag, pin);
+                QCOMPARE(r.unregisteredImage, pin);
+                QVERIFY(!r.agentBaked);
+                QVERIFY(r.updaterDir.isEmpty());
+                QCOMPARE(r.capabilityTag(), pin);
+                QVERIFY(!imageCarriesC2Va(r.capabilityTag()));
+                const auto argv = buildMirrorArgv(r, r.target).second;
+                QVERIFY(argv.filter(QStringLiteral("--video-encoder=")).isEmpty());
+            }
+        }
+    }
+
     // bd remora-6laf.8 — with the google_play option the container runs a remora-local: overlay,
     // and every question about what the image can do is still answered by its base: the resolver
     // swaps the overlay in LAST, and the encoder pins read capabilityTag(). The overlay's own name

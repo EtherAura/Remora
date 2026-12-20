@@ -72,25 +72,29 @@ QVector<PrereqResult> blockers(const QVector<PrereqResult> &results);
 QStringList archVariantRequiredFlags(const QString &variant);
 
 // The subset of archVariantRequiredFlags(variant) that `flagsLine` — one raw "flags : ..." line
-// from /proc/cpuinfo — does NOT contain. Empty means the host can execute the build. An empty or
-// unreadable flagsLine also returns empty: failing to READ the CPU is not evidence the CPU is
-// wrong, and refusing on a failed probe is the same false-refusal trap as above.
+// from /proc/cpuinfo — does NOT contain. An empty result means no mismatch was found. It also
+// covers unknown requirements and missing CPU flags, including a label with an empty body.
 QStringList missingArchVariantFlags(const QString &variant, const QString &flagsLine);
 
 // The deploy refusal for that mismatch, or empty when there is nothing to refuse — the same
 // empty-means-proceed contract as dataShapeRefusal(), and for the same reason: one definition, so
 // what the CLI prints and what the chain refuses with cannot drift.
 //
-// EVERY FORM OF NOT-KNOWING PASSES, which is a rule and not an oversight. An image with no
-// remora.arch_variant label predates the bake (or was assembled where the BoardConfig could not be
-// read); a variant this table has never been taught asks for no flags; an unreadable /proc/cpuinfo
-// says nothing about the CPU. missingArchVariantFlags() already answers empty to all three, and this
-// adds no judgement of its own — refusing on ignorance is what earned bd remora-4ei.19's preflight
-// its deletion after three false refusals and zero catches.
+// EVERY FORM OF NOT-KNOWING PASSES. A missing stamp, a variant without known requirements or
+// an unreadable or empty flags line lets deployment proceed with compatibility still unchecked.
 //
 // `where` names the machine that would have executed it, for the message only ("this host", or the
 // ssh target).
 QString archVariantRefusal(const QString &variant, const QString &flagsLine,
                            const QString &imageTag, const QString &where);
+
+struct ArchVariantDiagnostic {
+    QString report;           // Full CPU tuning line for plan and check, including any refusal.
+    QString preflightDetail;  // Short assessment or the exact deploy refusal.
+    bool refused = false;
+};
+
+ArchVariantDiagnostic archVariantDiagnostic(const QString &variant, const QString &flagsLine,
+                                             const QString &imageTag, const QString &where);
 
 }  // namespace remora

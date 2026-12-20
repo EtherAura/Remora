@@ -9,10 +9,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- `remora plan`, `remora check` and deployment now explain when CPU compatibility could not be checked.
+- Mirroring a CPU-tuned build of the public Android 17 image now uses the same hardware
+  H.265 and software H.264 encoders as the portable build, including with Google Play or add-ons.
 - `remora check --ssh-host` now checks CPU compatibility and the data directory on the
   same remote host you selected for readiness checks.
 - A dropped SSH connection, failed image inspection or failed CPU check no longer causes
   Remora to refuse deployment because of a false CPU mismatch.
+- Malformed CPU `flags` fields no longer cause Remora to reject a compatible image during deployment.
 - App exports and transfers now stop with an error if Remora cannot list apps on the source
   device, even if it received a partial list.
 - App transfers, previews and exports now reject partial APK lists when a lookup fails or times out.

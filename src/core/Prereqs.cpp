@@ -340,30 +340,25 @@ QStringList archVariantRequiredFlags(const QString &variant) {
     return {};
 }
 
+static QString cpuFlagsBody(const QString &flagsLine) {
+    // Accept a bare token list too, but never count a truncated cpuinfo label as a flag.
+    const QString line = flagsLine.trimmed();
+    const qsizetype colon = line.indexOf(QLatin1Char(':'));
+    if (colon < 0) return line.startsWith(QLatin1String("flags")) ? QString() : line;
+    if (line.left(colon).trimmed() != QLatin1String("flags")) return {};
+    return line.mid(colon + 1).trimmed();
+}
+
 QStringList missingArchVariantFlags(const QString &variant, const QString &flagsLine) {
     const QStringList want = archVariantRequiredFlags(variant);
     if (want.isEmpty()) return {};
-    // A cpuinfo line we could not read tells us nothing about the CPU. Refusing here would turn
-    // "the probe failed" into "your hardware is wrong", which is the false refusal this whole
-    // mechanism is written to avoid.
-    if (flagsLine.trimmed().isEmpty()) return {};
+    const QString body = cpuFlagsBody(flagsLine);
+    if (body.isEmpty()) return {};
     // Split on whitespace and match WHOLE tokens: "avx" is a prefix of "avx2" and of "avx512f", so
     // a contains() test would silently pass a CPU that has neither.
-    // A line with a label takes its tokens from after the colon only; a bare token list has none.
-    // Falling back to the whole line when the body is empty made "flags\t:" two tokens, neither a
-    // flag, and refused every requirement.
-    const QSet<QString> have = [&] {
-        QSet<QString> s;
-        const QString body = flagsLine.contains(QLatin1Char(':'))
-                                 ? flagsLine.section(QLatin1Char(':'), 1)
-                                 : flagsLine;
-        for (const QString &t :
-             body.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts))
-            s.insert(t);
-        return s;
-    }();
-    // A label with nothing after it is the same not-knowing as a blank line.
-    if (have.isEmpty()) return {};
+    const QStringList tokens =
+        body.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    const QSet<QString> have(tokens.cbegin(), tokens.cend());
     QStringList missing;
     for (const QString &f : want)
         if (!have.contains(f)) missing << f;
@@ -390,6 +385,28 @@ QString archVariantRefusal(const QString &variant, const QString &flagsLine,
                "own tag so the two do not overwrite each other\n"
                "  run the image where it belongs: %1 is correct on a host that has %4")
         .arg(imageTag, variant, where, missing.join(QStringLiteral(", ")));
+}
+
+ArchVariantDiagnostic archVariantDiagnostic(const QString &variant, const QString &flagsLine,
+                                             const QString &imageTag, const QString &where) {
+    QString line = QStringLiteral("CPU tuning: ") + imageTag;
+    const auto unchecked = [&](const QString &reason) -> ArchVariantDiagnostic {
+        const QString detail = QStringLiteral("CPU compatibility not checked (%1)").arg(reason);
+        return {line + QStringLiteral(" — ") + detail, detail};
+    };
+    if (variant.isEmpty()) return unchecked(QStringLiteral("arch-variant stamp unavailable"));
+    if (archVariantRequiredFlags(variant).isEmpty())
+        return unchecked(QStringLiteral("no known flag requirements for %1").arg(variant));
+
+    line += QStringLiteral(" was built for %1").arg(variant);
+    if (cpuFlagsBody(flagsLine).isEmpty())
+        return unchecked(QStringLiteral("no CPU flags available from %1").arg(where));
+
+    const QString refusal = archVariantRefusal(variant, flagsLine, imageTag, where);
+    if (!refusal.isEmpty())
+        return {line + QStringLiteral("\nDEPLOY WILL REFUSE: ") + refusal, refusal, true};
+    return {line + QStringLiteral(" — %1 can execute it").arg(where),
+            QStringLiteral("CPU compatibility verified")};
 }
 
 }  // namespace remora

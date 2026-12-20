@@ -2852,6 +2852,7 @@ exit "$CPU_RC"
                 const StepResult result = makeDeployer(b, sp)->steps(ctx).first().run(sink);
                 QCOMPARE(result.ok, !refuse);
                 if (refuse) QVERIFY(result.detail.contains(QStringLiteral("avx_vnni")));
+                else QVERIFY(result.detail.contains(QStringLiteral("CPU compatibility not checked")));
             };
             sp.reply = {0, complete, {}};
             probeArchVariant(sp, b, {}, ctx.guest);
@@ -2865,6 +2866,11 @@ exit "$CPU_RC"
             check({}, {});
             sp.reply = {124, complete, {}};
             check({}, {});
+            const QString match = QStringLiteral("arch_variant=broadwell\n") + flags;
+            for (const int rc : {255, 124}) {
+                sp.reply = {rc, match, {}};
+                check({}, {});
+            }
 
 #ifndef Q_OS_WIN
             const auto run = [&](int inspectRc, const QString &inspectOut, int cpuRc,
@@ -2891,6 +2897,70 @@ exit "$CPU_RC"
             ctx.rc.imageTag += QStringLiteral("'\n$TAG");
             run(0, stamp, 1, {}, variant, {});
 #endif
+        }
+    }
+
+    void archVariantDiagnosticsRequireEvidence_data() {
+        QTest::addColumn<QString>("variant");
+        QTest::addColumn<QString>("flags");
+        QTest::addColumn<QString>("uncheckedReason");
+        QTest::addColumn<bool>("mismatch");
+
+        const QString alder = QStringLiteral("alderlake");
+        const QString noFlags = QStringLiteral("no CPU flags available");
+        QTest::newRow("unknown-variant") << QStringLiteral("alderlake-extra") << zen1Flags()
+            << QStringLiteral("no known flag requirements for alderlake-extra") << false;
+        QTest::newRow("baseline") << QStringLiteral("x86_64") << zen1Flags()
+            << QStringLiteral("no known flag requirements for x86_64") << false;
+        QTest::newRow("absent-stamp") << QString() << zen1Flags()
+            << QStringLiteral("arch-variant stamp unavailable") << false;
+        QTest::newRow("missing-flags") << alder << QString() << noFlags << false;
+        QTest::newRow("empty-body") << alder << QStringLiteral("flags\t\t:") << noFlags << false;
+        QTest::newRow("blank-body") << alder << QStringLiteral("flags : \t ") << noFlags << false;
+        QTest::newRow("truncated-label") << alder << QStringLiteral("flags") << noFlags << false;
+        QTest::newRow("longer-label") << alder << QStringLiteral("flags_extra : avx")
+                                      << noFlags << false;
+        QTest::newRow("match") << QStringLiteral("broadwell") << zen1Flags() << QString() << false;
+        QTest::newRow("mismatch") << alder << zen1Flags() << QString() << true;
+    }
+
+    void archVariantDiagnosticsRequireEvidence() {
+        QFETCH(QString, variant);
+        QFETCH(QString, flags);
+        QFETCH(QString, uncheckedReason);
+        QFETCH(bool, mismatch);
+
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            FakeSpawner sp;
+            sp.imageArchVariant = variant;
+            sp.hostCpuFlags = flags;
+            const RunContext ctx = makeContext(withGuest(), b);
+            const QString where = b == Backend::Bare ? QStringLiteral("this host") : ctx.guest;
+            const QString report = archVariantDiagnostic(variant, flags, ctx.rc.imageTag, where).report;
+            RecordingSink sink;
+            const StepResult result = makeDeployer(b, sp)->steps(ctx).first().run(sink);
+            QCOMPARE(result.ok, !mismatch);
+            QVERIFY(report.startsWith(QStringLiteral("CPU tuning: ") + ctx.rc.imageTag));
+            QCOMPARE(report.contains(QStringLiteral("DEPLOY WILL REFUSE: ")), mismatch);
+            if (!uncheckedReason.isEmpty()) {
+                for (const QString &text : {report, result.detail}) {
+                    QVERIFY2(text.contains(QStringLiteral("CPU compatibility not checked")), qPrintable(text));
+                    QVERIFY2(text.contains(uncheckedReason), qPrintable(text));
+                    QVERIFY(!text.contains(QStringLiteral("can execute it")));
+                    QVERIFY(!text.contains(QStringLiteral("image runs on")));
+                    QVERIFY(!text.contains(QStringLiteral("verified")));
+                }
+            } else if (mismatch) {
+                const QString refusal = archVariantRefusal(variant, flags, ctx.rc.imageTag, where);
+                QVERIFY(refusal.contains(QStringLiteral("missing avx_vnni")));
+                QVERIFY(refusal.contains(QStringLiteral("deploy a portable image")));
+                QCOMPARE(result.detail, refusal);
+                QVERIFY(report.endsWith(QStringLiteral("\nDEPLOY WILL REFUSE: ") + refusal));
+            } else {
+                QCOMPARE(report, QStringLiteral("CPU tuning: %1 was built for %2 — %3 can execute it")
+                                     .arg(ctx.rc.imageTag, variant, where));
+                QVERIFY(result.detail.endsWith(QStringLiteral("CPU compatibility verified")));
+            }
         }
     }
 

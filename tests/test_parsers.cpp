@@ -2060,6 +2060,42 @@ private slots:
                  QStringLiteral("broadwell"));
     }
 
+    void archVariantProbeRequiresExactFlagsField_data() {
+        QTest::addColumn<QString>("output");
+        QTest::addColumn<QString>("expectedFlags");
+
+        const QString image = QStringLiteral("arch_variant=sandybridge\r\n");
+        const QString spaces = QStringLiteral("flags  : fpu  avx");
+        const QString tabs = QStringLiteral("flags\t\t: fpu avx");
+        const QString crlf = QStringLiteral("\r\n");
+        QTest::newRow("longer-key") << image + QStringLiteral("flags_extra: fpu") << QString();
+        QTest::newRow("truncated") << image + QStringLiteral("flags") << QString();
+        QTest::newRow("missing-colon") << image + QStringLiteral("flags fpu") << QString();
+        QTest::newRow("equals") << image + QStringLiteral("flags=avx") << QString();
+        QTest::newRow("extra-word") << image + QStringLiteral("flags extra: fpu") << QString();
+        QTest::newRow("vertical-tab") << image + QStringLiteral("flags\v: fpu") << QString();
+        QTest::newRow("embedded-cr") << image + QStringLiteral("flags\r: fpu") << QString();
+        QTest::newRow("split-field") << image + QStringLiteral("flags\n: fpu") << QString();
+        QTest::newRow("malformed-after-valid")
+            << image + tabs + QStringLiteral("\r\nflags_extra: fpu\r\nflags\r\nflags=avx\r\n")
+            << tabs;
+        QTest::newRow("spaces") << image + spaces + crlf << spaces;
+        QTest::newRow("spaces-first") << spaces + crlf + image << spaces;
+        QTest::newRow("tabs") << image + tabs + crlf << tabs;
+        QTest::newRow("tabs-first") << tabs + crlf + image << tabs;
+        QTest::newRow("no-padding")
+            << image + QStringLiteral("flags: avx") << QStringLiteral("flags: avx");
+        QTest::newRow("empty-body") << image + QStringLiteral("flags:") << QStringLiteral("flags:");
+    }
+
+    void archVariantProbeRequiresExactFlagsField() {
+        QFETCH(QString, output);
+        QFETCH(QString, expectedFlags);
+        const ArchVariantProbe probe = parseArchVariantProbe(output);
+        QCOMPARE(probe.variant, QStringLiteral("sandybridge"));
+        QCOMPARE(probe.flagsLine, expectedFlags);
+    }
+
     // The host encoder's published shape (bd remora-e5x.18.3): the line the encoder writes at
     // <frame socket>.status must round-trip, and the note must speak only when something is
     // actually reduced — a false "degraded" would send the user chasing the note instead of

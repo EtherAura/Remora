@@ -171,23 +171,7 @@ static QString archVariantReport(Spawner &sp, Backend b, const ResolvedConfig &r
     const QString host = rc.sshHost.value_or(QString());
     const QString where = b == Backend::Bare ? QStringLiteral("this host") : host;
     const ArchVariantProbe av = probeArchVariant(sp, b, rc.imageTag, host);
-    if (av.variant.isEmpty())
-        return QStringLiteral(
-                   "CPU tuning: %1 carries no arch-variant stamp — built before assemble started "
-                   "writing one, so nothing can be checked against %2")
-            .arg(rc.imageTag, where);
-    QString line = QStringLiteral("CPU tuning: %1 was built for %2").arg(rc.imageTag, av.variant);
-    if (av.flagsLine.isEmpty()) {
-        // Said out loud rather than reported as a pass: "could not read the CPU" and "the CPU is
-        // fine" are the same silence otherwise, and only one of them means the guard is working.
-        return line + QStringLiteral("; %1's /proc/cpuinfo could not be read, so the deploy will "
-                                     "not judge it either way")
-                          .arg(where);
-    }
-    const QString refusal = archVariantRefusal(av.variant, av.flagsLine, rc.imageTag, where);
-    if (refusal.isEmpty())
-        return line + QStringLiteral(" — %1 can execute it").arg(where);
-    return line + QStringLiteral("\nDEPLOY WILL REFUSE: ") + refusal;
+    return archVariantDiagnostic(av.variant, av.flagsLine, rc.imageTag, where).report;
 }
 
 static int cmdPlan(const QStringList &a, QTextStream &out) {

@@ -15,8 +15,7 @@
 #include "core/Gating.h"
 #include "core/ManagedHost.h"
 #include "core/Parsers.h"
-#include "core/Prereqs.h"  // archVariantRefusal: the deploy refusal and the flag table are one
-                           // definition, so what preflight says and what `check` says cannot drift.
+#include "core/Prereqs.h"
 #include "engine/PublicImages.h"
 #include "engine/SourceBuild.h"  // shellQuote
 
@@ -969,14 +968,15 @@ static std::optional<StepResult> dataShapeMismatch(Spawner &sp, const RunContext
 // In preflight rather than in ensure-image, so nothing has been created when it refuses — and so a
 // missing image is still ensure-image's story to tell: the probe answers "unknown" for one, which
 // passes here, and the very next step fails it by name.
-static std::optional<StepResult> archVariantMismatch(Spawner &sp, const RunContext &ctx) {
+static StepResult archVariantPreflight(Spawner &sp, const RunContext &ctx,
+                                       const QString &passedChecks) {
     const ArchVariantProbe av =
         probeArchVariant(sp, ctx.backend, ctx.rc.imageTag, ctx.guest);
-    const QString refusal = archVariantRefusal(
+    const auto diagnostic = archVariantDiagnostic(
         av.variant, av.flagsLine, ctx.rc.imageTag,
         ctx.backend == Backend::Bare ? QStringLiteral("this host") : ctx.guest);
-    if (refusal.isEmpty()) return std::nullopt;
-    return StepResult::fail(refusal);
+    if (diagnostic.refused) return StepResult::fail(diagnostic.preflightDetail);
+    return StepResult::good(passedChecks + QStringLiteral(", ") + diagnostic.preflightDetail);
 }
 
 // ─────────────────────────────── BARE (local docker) ───────────────────────────────
@@ -1057,10 +1057,8 @@ private:
                 "ashmem_linux.ko not loaded — an Android %1 image needs the IBT-fixed ashmem "
                 "module (Android 17 does not)").arg(ctx.rc.androidVersion));
         if (auto shape = dataShapeMismatch(sp_, ctx)) return *shape;
-        if (auto arch = archVariantMismatch(sp_, ctx)) return *arch;
-        return StepResult::good(
-            QStringLiteral("adb present, docker group ok, %1, /data shape matches, image runs on "
-                           "this CPU")
+        return archVariantPreflight(
+            sp_, ctx, QStringLiteral("adb present, docker group ok, %1, /data shape matches")
                 .arg(needsAshmem ? QStringLiteral("ashmem loaded")
                                  : QStringLiteral("no ashmem needed (memfd)")));
     }
@@ -1482,10 +1480,8 @@ private:
         // the cpuinfo live on the far side, so an unreachable host answers nothing to each — which
         // reads as "unknown" and passes, exactly as it should, but only once the ssh failure has
         // already been reported as an ssh failure.
-        if (auto arch = archVariantMismatch(sp_, ctx)) return *arch;
-        return StepResult::good(
-            QStringLiteral("%1 reachable, docker ok, /data shape matches, image runs on its CPU")
-                .arg(ctx.guest));
+        return archVariantPreflight(
+            sp_, ctx, QStringLiteral("%1 reachable, docker ok, /data shape matches").arg(ctx.guest));
     }
     StepResult ensureImage(const RunContext &ctx, LogSink &sink) {
         return ensureImageOn(sp_, ctx.guest, QStringLiteral("remote"), ctx.rc.imageTag, sink);

@@ -16,7 +16,7 @@ struct ResolvedConfig {
     // Google Play as a local overlay (bd remora-6laf.8). googlePlay and playTerms are the
     // profile's request; playIncluded says the registered base already carries Google apps or
     // microG, so there is nothing to add. playBaseTag is set only once the engine has materialized
-    // the overlay: it names the registered image underneath, and imageTag is then the overlay the
+    // the overlay: it names the image underneath, and imageTag is then the overlay the
     // container runs.
     bool googlePlay = false, playIncluded = false;
     QString playTerms, playBaseTag;
@@ -25,22 +25,18 @@ struct ResolvedConfig {
     // registry, which would otherwise answer "nothing".
     //
     // The add-on layer (bd remora-6laf.10) goes over whatever Play left in imageTag, so with both
-    // on, playBaseTag is still the registered image and addonBaseTag is the Play layer.
+    // on, playBaseTag is still the original image and addonBaseTag is the Play layer.
     //
-    // A profile pinned to a local layer the registry does not know (bd remora-3czv) answers
-    // through the registered image it was built on, once the engine has asked the docker host:
-    // imageRootTag.
-    // It is the bottom of the whole stack, so it wins over the two above, which with such a pin
-    // can only name the pin or a layer over it.
+    // A CPU-tuned build and a local layer with known ancestry (bd remora-3czv) answer through
+    // their registered root. It takes precedence over both overlay bases, which can still name
+    // the tuned image or the local layer.
     QString capabilityTag() const {
         if (!imageRootTag.isEmpty()) return imageRootTag;
         if (!playBaseTag.isEmpty()) return playBaseTag;
         return addonBaseTag.isEmpty() ? imageTag : addonBaseTag;
     }
-    // The image the profile names when the registry does not know it — what the engine asks the
-    // docker host about — and the registered root learned for it (ImageLineage.h). Both empty for
-    // a registered image.
-    QString unregisteredImage, imageRootTag;
+    QString unregisteredImage;  // An unknown pin for the engine to ask the docker host about.
+    QString imageRootTag;       // Registered base known from CPU tuning or learned via ImageLineage.
     // Add-ons (bd remora-6laf.10): the profile's addons=, valid names only and sorted; the ones
     // the registered base already carries, which there is nothing to add for; and, once the
     // engine has built the layer, the tag it went over.

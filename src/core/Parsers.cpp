@@ -158,13 +158,14 @@ QString dataShapeRefusal(bool useOverlayfs, DataDirShape shape, const QString &d
 }
 
 ArchVariantProbe parseArchVariantProbe(const QString &probeOut) {
+    static const QRegularExpression flagsField(QStringLiteral("\\Aflags[ \\t]*:"));
     ArchVariantProbe p;
     for (const QString &raw : probeOut.split(QLatin1Char('\n'))) {
         const QString line = stripCr(raw);
         if (line.startsWith(QLatin1String("arch_variant="))) {
             const QString v = line.mid(sizeof("arch_variant=") - 1).trimmed();
             if (v != QLatin1String("<no value>")) p.variant = v;
-        } else if (line.startsWith(QLatin1String("flags"))) {
+        } else if (flagsField.match(raw).hasMatch()) {
             p.flagsLine = line;
         }
     }

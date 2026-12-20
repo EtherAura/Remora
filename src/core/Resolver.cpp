@@ -459,10 +459,16 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
                                        ? QStringLiteral("~")
                                        : QDir::homePath());
 
-    // Image tag: explicit override wins; else the requested features (or a non-A16 version)
-    // select a tag via gating; else the per-backend A16 default.
+    // Select the build's registered name before applying CPU tuning or an explicit pin.
     const int androidVersion = im.androidVersion.value_or(16);
     r.androidVersion = androidVersion;
+    QString buildBase = QStringLiteral("remora23:x86_64-gapps");
+    if (!im.features.isEmpty())
+        buildBase = selectImage(QSet<QString>(im.features.begin(), im.features.end()),
+                                androidVersion).tag;
+    else if (androidVersion != 16)
+        buildBase = selectImage(defaultBuildSet(androidVersion), androidVersion).tag;
+
     // A CPU-tuned source build lands under a variant-suffixed tag — sourceBuiltTag() appends
     // "-<variant>" before "-src", and Promote drops only the "-src". The deploy side has to follow
     // it there or the tuned image is built and then never run: `up` silently keeps the portable
@@ -475,19 +481,9 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // the opt-in — only a source-building profile can set it meaningfully, and for a source family
     // the gated tag is exactly sourceBuiltTag()'s promoted form, so appending reproduces it.
     const QString archVariant = im.archVariant.value_or(QString());
-    const auto withVariant = [&archVariant](const QString &tag) -> QString {
-        return archVariant.isEmpty() ? tag : tag + QLatin1Char('-') + archVariant;
-    };
-    const auto imageTag = [&](const QString &def) -> QString {
-        if (im.imageTag.has_value()) return *im.imageTag;
-        if (!im.features.isEmpty())
-            return withVariant(selectImage(QSet<QString>(im.features.begin(), im.features.end()),
-                                           androidVersion)
-                                   .tag);
-        if (androidVersion != 16)
-            return withVariant(selectImage(defaultBuildSet(androidVersion), androidVersion).tag);
-        return withVariant(def);
-    };
+    const QString buildTag =
+        archVariant.isEmpty() ? buildBase : buildBase + QLatin1Char('-') + archVariant;
+    r.imageTag = im.imageTag.value_or(buildTag);
     const QString home = QDir::homePath();
 
     r.gpuMode = pick(g.mode, GpuMode::Guest);
@@ -495,7 +491,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     applyHostGpu(r, hostGpu);
 
     if (backend == Backend::Bare) {
-        r.imageTag = imageTag(QStringLiteral("remora23:x86_64-gapps"));
         r.containerName = pick(bk.containerName, QStringLiteral("remora-bm"));
         r.dataDir = pick(bk.dataDir, home + "/.remora-bm-data");
         // static default → naturally shared by every bare profile on this host
@@ -520,7 +515,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         r.adbBindAddress = pick(bk.adbBindAddress, QStringLiteral("127.0.0.1"));
         r.target = QStringLiteral("localhost:%1").arg(r.hostAdbPort);
     } else {  // Backend::Remote — generic docker host over ssh, bare-style bringup
-        r.imageTag = imageTag(QStringLiteral("remora23:x86_64-gapps"));
         r.containerName = pick(bk.containerName, QStringLiteral("remora-remote"));
         r.dataDir = pick(bk.dataDir, QStringLiteral("~/remora-data"));  // remote shell expands ~
         r.dataBaseDir = pick(bk.dataBaseDir, QStringLiteral("~/remora-data-base"));
@@ -579,12 +573,14 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // window — or when the resolved tag is registered as providing it, the post-cutover shape
     // where the default set carries the feature and profiles leave features= unset. Builders
     // reads this to DROP the dev rc/dex bind mounts (see the transition note in the baked
-    // remora-agent.rc). A variant-suffixed tag is looked up under its registered name — the
-    // suffix marks a CPU tuning of the same build, not a different feature set.
-    QString registryTag = r.imageTag;
-    if (!archVariant.isEmpty() && registryTag.endsWith(QLatin1Char('-') + archVariant))
-        registryTag.chop(archVariant.size() + 1);
-    const ImageTag *taggedImage = findImageTag(registryTag);
+    // remora-agent.rc).
+    const ImageTag *taggedImage = findImageTag(r.imageTag);
+    // CPU tuning preserves the build's capabilities through any overlays. A pin must match
+    // the whole tuned name, since unrelated images can share the same variant suffix.
+    if (!taggedImage && !archVariant.isEmpty() && r.imageTag == buildTag) {
+        taggedImage = findImageTag(buildBase);
+        if (taggedImage) r.imageRootTag = buildBase;
+    }
     // A pin the registry does not know is asked about through the registered image it was built
     // on, once the engine has asked the docker host (bd remora-3czv) — for everything below and
     // for capabilityTag(), the same way a Play or add-on layer Remora built answers through its
