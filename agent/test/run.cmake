@@ -15,13 +15,17 @@ function(check_jdk_tool executable version_pattern)
             message(FATAL_ERROR "No version reported by ${executable}: ${version}")
         endif()
     else()
-        string(TOLOWER "${version}" diagnostic)
-        # An installed launcher can point at an absent JDK. Match the OpenJDK diagnostic
-        # down to the filename, and never treat a timeout or an unrelated failure as a skip.
+        string(STRIP "${version}" diagnostic)
+        string(TOLOWER "${diagnostic}" diagnostic)
+        # The launcher may echo options inherited from the environment before loading the VM.
+        string(REGEX REPLACE "^((note: )?picked up (jdk_java_options|java_tool_options|_java_options):[^\r\n]*[\r\n]+)+"
+            "" diagnostic "${diagnostic}")
+        # A missing JDK must explain the whole failure. A matching line alongside an
+        # unrelated error, or a launcher that timed out, is still a failed probe.
         if(result MATCHES "^[0-9]+$" AND (diagnostic MATCHES
-                "(^|[\r\n])error: could not open [`'\"]?([^\r\n]+/)?jvm[.]cfg['\"]?([\r\n]|$)"
-                OR diagnostic MATCHES "(^|[\r\n])[*] invalid (system|user) vm: [^\r\n]+([\r\n]|$)"
-                OR diagnostic MATCHES "error while loading shared libraries: lib(jli|jvm)[.]so: cannot open shared object file: no such file or directory([\r\n]|$)"))
+                "^error: could not open [`'\"]?([^\r\n]+/)?jvm[.]cfg['\"]?$"
+                OR diagnostic MATCHES "^([*] home for vm [^\r\n]+ does not exist: [^\r\n]+[\r\n]+)?[*] invalid (system|user) vm: [^\r\n]+$"
+                OR diagnostic MATCHES "^(([^\r\n]+/)?javac?: )?error while loading shared libraries: lib(jli|jvm)[.]so: cannot open shared object file: no such file or directory$"))
             set(jdk_unavailable TRUE PARENT_SCOPE)
         else()
             message(FATAL_ERROR "Version probe failed for ${executable} (${result}): ${version}")
@@ -33,8 +37,10 @@ if(NOT JAVA OR NOT JAVAC)
     message("REMORA_AGENT_WATCHDOG_JDK_UNAVAILABLE")
     return()
 endif()
-set(jdk_version "[0-9]+([.][0-9]+)*([-+_][0-9A-Za-z.+_-]+)?")
-check_jdk_tool("${JAVA}" "(^|[\r\n])(openjdk|java) version \"${jdk_version}\"([ \r\n]|$)")
+set(jdk_version "[1-9][0-9]*([.][0-9]+)*([-+_][0-9A-Za-z]+([.+_-][0-9A-Za-z]+)*)?")
+# The runtime can append the release date and LTS designation on the version line.
+set(release_date "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]")
+check_jdk_tool("${JAVA}" "(^|[\r\n])(openjdk|java) version \"${jdk_version}\"( ${release_date})?( LTS)?([\r\n]|$)")
 check_jdk_tool("${JAVAC}" "(^|[\r\n])javac ${jdk_version}([\r\n]|$)")
 if(jdk_unavailable)
     message("REMORA_AGENT_WATCHDOG_JDK_UNAVAILABLE")
