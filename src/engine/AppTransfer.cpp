@@ -14,9 +14,10 @@ static void say(const LineSink &log, const QString &text) {
     if (log) log(QStringLiteral("stdout"), text);
 }
 
-QStringList listThirdPartyPackages(Spawner &sp, const QString &target) {
-    return parsePmPackages(
-        sp.run({"adb", "-s", target, "shell", "pm list packages -3"}, {}, {}).out);
+std::optional<QStringList> listThirdPartyPackages(Spawner &sp, const QString &target) {
+    const ProcResult r = sp.run({"adb", "-s", target, "shell", "pm list packages -3"}, {}, {});
+    if (r.rc != 0) return std::nullopt;
+    return parsePmPackages(r.out);
 }
 
 QStringList pullApks(Spawner &sp, const QString &target, const QString &pkg,

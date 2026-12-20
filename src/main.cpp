@@ -2095,7 +2095,12 @@ static int cmdExportApks(const QStringList &a, QTextStream &out) {
         pkgs = only.split(QLatin1Char(','), Qt::SkipEmptyParts);
         for (QString &p : pkgs) p = p.trimmed();
     } else {
-        pkgs = listThirdPartyPackages(sp, src);
+        const auto listed = listThirdPartyPackages(sp, src);
+        if (!listed) {
+            QTextStream(stderr) << "remora export-apks: could not list apps on '" << from << "'\n";
+            return 1;
+        }
+        pkgs = *listed;
     }
     if (pkgs.isEmpty()) {
         out << "no third-party apps on " << from << " — nothing to export\n";
@@ -2191,7 +2196,12 @@ static int cmdTransferApps(const QStringList &a, QTextStream &out) {
         pkgs = only.split(QLatin1Char(','), Qt::SkipEmptyParts);
         for (QString &p : pkgs) p = p.trimmed();
     } else {
-        pkgs = listThirdPartyPackages(sp, src);
+        const auto listed = listThirdPartyPackages(sp, src);
+        if (!listed) {
+            QTextStream(stderr) << "remora transfer-apps: could not list apps on '" << from << "'\n";
+            return 1;
+        }
+        pkgs = *listed;
     }
     if (pkgs.isEmpty()) {
         out << "no third-party apps on " << from << " — nothing to transfer\n";

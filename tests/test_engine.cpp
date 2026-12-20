@@ -260,7 +260,7 @@ public:
     QString mirrorEndpoints;
     QStringList counterReads;
     // app-transfer (engine/AppTransfer.cpp): canned pm output + pull/install switches
-    QString pmPackages;              // `pm list packages -3` payload
+    ProcResult pmPackages;           // `pm list packages -3` result
     QMap<QString, QString> pmPaths;  // per-package `pm path` payload
     bool pullOk = true, installOk = true;
     // the data carry's rooted halves (bd remora-4ei.73): the source tar pack, adb push, and the
@@ -486,7 +486,7 @@ public:
         if (argv.value(0) == "sh" && cmd.contains("echo \"$r $drv")) return R(0, renderNodes);
         if (cmd.contains("dumpsys SurfaceFlinger")) return R(0, glesDump);
         if (argv.mid(0, 2) == QStringList{"adb", "connect"}) return R(0);
-        if (argv.value(0) == "adb" && cmd.contains("pm list packages -3")) return R(0, pmPackages);
+        if (argv.value(0) == "adb" && cmd.contains("pm list packages -3")) return pmPackages;
         if (argv.value(0) == "adb" && cmd.contains("pm path "))
             return R(0, pmPaths.value(cmd.section(QLatin1String("pm path "), 1).trimmed()));
         if (argv.value(0) == "adb" && argv.value(3) == "pull") return R(pullOk ? 0 : 1);
@@ -8857,6 +8857,39 @@ esac
     }
 
     // ── app transfer (bd remora-4ei.75) — engine-level so the GUI worker runs tested code ──
+
+    void thirdPartyPackageListing_data() {
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("out");
+        QTest::addColumn<QStringList>("expected");
+
+        const QString one = QStringLiteral("package:com.example.a\n");
+        const QString two = one + QStringLiteral("package:com.example.b\n");
+        QTest::newRow("error-empty") << 1 << QString() << QStringList{};
+        QTest::newRow("timeout-empty") << 124 << QString() << QStringList{};
+        QTest::newRow("error-partial") << 1 << one << QStringList{};
+        QTest::newRow("timeout-partial") << 124 << one << QStringList{};
+        QTest::newRow("other-error-multiple") << 2 << two << QStringList{};
+        QTest::newRow("success-empty") << 0 << QString() << QStringList{};
+        QTest::newRow("success-multiple")
+            << 0 << two << QStringList{QStringLiteral("com.example.a"), QStringLiteral("com.example.b")};
+        QTest::newRow("success-mixed-rows")
+            << 0 << QStringLiteral("package:\r\npackage:com.example.a\r\n\n"
+                                   "package:/data/app/base.apk=com.example.a.extra")
+            << QStringList{QStringLiteral("com.example.a"), QStringLiteral("com.example.a.extra")};
+    }
+
+    void thirdPartyPackageListing() {
+        QFETCH(int, rc);
+        QFETCH(QString, out);
+        QFETCH(QStringList, expected);
+        FakeSpawner sp;
+        sp.pmPackages = {rc, out, {}};
+        const auto listed = listThirdPartyPackages(sp, QStringLiteral("S"));
+        QCOMPARE(sp.calls, QStringList{QStringLiteral("adb -s S shell pm list packages -3")});
+        QCOMPARE(listed.has_value(), rc == 0);
+        if (listed) QCOMPARE(*listed, expected);
+    }
 
     void transferAppsDryRunPullsNothing() {
         FakeSpawner sp;

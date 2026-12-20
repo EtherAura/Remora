@@ -8333,20 +8333,23 @@ void MainWindow::onTransferApps() {
             QString err;
             QString target = resolveAdbTarget(sp, ctx, &err);
             if (!target.isEmpty()) target = assertAdbEndpoint(sp, target);
-            const QStringList pkgs =
-                target.isEmpty() ? QStringList() : listThirdPartyPackages(sp, target);
             const bool reachable = !target.isEmpty();
+            const auto pkgs = reachable ? listThirdPartyPackages(sp, target) : std::nullopt;
             QMetaObject::invokeMethod(qApp, [list, btn, pkgs, reachable, name] {
                 if (btn) {
                     btn->setEnabled(true);
-                    btn->setText(reachable
-                                     ? QStringLiteral("List apps on the source")
-                                     : QStringLiteral("'%1' is not reachable — is it running?")
-                                           .arg(name));
+                    if (!reachable)
+                        btn->setText(QStringLiteral("'%1' is not reachable — is it running?")
+                                         .arg(name));
+                    else if (!pkgs)
+                        btn->setText(QStringLiteral("Could not list apps on '%1' — retry").arg(name));
+                    else
+                        btn->setText(QStringLiteral("List apps on the source"));
                 }
                 if (!list) return;
                 list->clear();
-                for (const QString &p : pkgs) {
+                if (!pkgs) return;
+                for (const QString &p : *pkgs) {
                     auto *item = new QListWidgetItem(p, list);
                     item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
                     item->setCheckState(Qt::Unchecked);

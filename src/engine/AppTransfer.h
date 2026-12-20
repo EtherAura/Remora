@@ -53,7 +53,8 @@ struct AppOpCounts {
 using ApkJob = QPair<QString, QStringList>;
 
 // `pm list packages -3` — third-party only, so exactly the set a user installed.
-QStringList listThirdPartyPackages(Spawner &sp, const QString &target);
+// A successful listing can be empty. A failed listing returns nullopt even if it printed rows.
+std::optional<QStringList> listThirdPartyPackages(Spawner &sp, const QString &target);
 
 // Pull one package's APKs into <destDir>/<pkg>/. One directory PER PACKAGE because splits are all
 // called base.apk / split_config.*.apk — a flat dump would have packages overwrite each other —

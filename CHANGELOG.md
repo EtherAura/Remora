@@ -7,6 +7,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Fixed
+
+- App exports and transfers now stop with an error if Remora cannot list apps on the source
+  device, even if it received a partial list.
+
 ## [2026.12.6] - 2026-12-19
 
 ### Added

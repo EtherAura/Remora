@@ -257,7 +257,14 @@ void TransferAppsWorker::run() {
     }
 
     QStringList pkgs = packages_;
-    if (pkgs.isEmpty() && op_ != Op::Import) pkgs = listThirdPartyPackages(sp, src);
+    if (pkgs.isEmpty() && needSrc) {
+        const auto listed = listThirdPartyPackages(sp, src);
+        if (!listed) {
+            emit sigDone(false, QStringLiteral("could not list apps on '%1'").arg(srcName_));
+            return;
+        }
+        pkgs = *listed;
+    }
 
     if (op_ == Op::Transfer) {
         if (pkgs.isEmpty()) {
