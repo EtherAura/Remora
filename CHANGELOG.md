@@ -9,8 +9,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- A dropped SSH connection, failed image inspection or failed CPU check no longer causes
+  Remora to refuse deployment because of a false CPU mismatch.
 - App exports and transfers now stop with an error if Remora cannot list apps on the source
   device, even if it received a partial list.
+- App transfers, previews and exports now reject partial APK lists when a lookup fails or times out.
 
 ## [2026.12.6] - 2026-12-19
 
@@ -32,8 +35,6 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   Configure with `-DREMORA_WEBENGINE=OFF` or use `USE=-webengine` on Gentoo, then sign in with
   `remora reddit-login --user <username> --cookie -`. The [default build](https://github.com/EtherAura/Remora/blob/v2026.12.6/docs/user/Requirements.md#to-build-remora-itself)
   still includes WebEngine.
-
-### Fixed
 
 #### Android and mirroring
 

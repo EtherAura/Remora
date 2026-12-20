@@ -20,18 +20,29 @@ std::optional<QStringList> listThirdPartyPackages(Spawner &sp, const QString &ta
     return parsePmPackages(r.out);
 }
 
+// A failed lookup may have printed base.apk before reaching the splits.
+static std::optional<QStringList> lookupApkPaths(Spawner &sp, const QString &target,
+                                                const QString &pkg, QString *err) {
+    const ProcResult r = sp.run({"adb", "-s", target, "shell", "pm path " + pkg}, {}, {});
+    if (r.rc != 0) {
+        if (err) *err = QStringLiteral("pm path failed (exit %1)").arg(r.rc);
+        return std::nullopt;
+    }
+    return parsePmPaths(r.out);
+}
+
 QStringList pullApks(Spawner &sp, const QString &target, const QString &pkg,
                      const QString &destDir, QString *err) {
-    const QStringList apks =
-        parsePmPaths(sp.run({"adb", "-s", target, "shell", "pm path " + pkg}, {}, {}).out);
-    if (apks.isEmpty()) {
+    const auto apks = lookupApkPaths(sp, target, pkg, err);
+    if (!apks) return {};
+    if (apks->isEmpty()) {
         if (err) *err = QStringLiteral("no APK path (not installed?)");
         return {};
     }
     const QString dir = destDir + QLatin1Char('/') + pkg;
     QDir().mkpath(dir);
     QStringList local;
-    for (const QString &apk : apks) {
+    for (const QString &apk : *apks) {
         const QString lp = dir + QLatin1Char('/') + apk.section(QLatin1Char('/'), -1);
         if (sp.run({"adb", "-s", target, "pull", apk, lp}, {}, {}).rc != 0) {
             if (err) *err = QStringLiteral("could not pull %1").arg(apk);
@@ -188,11 +199,16 @@ AppOpCounts transferApps(Spawner &sp, const QString &src, const QString &dst,
         return c;
     }
     for (const QString &pkg : pkgs) {
+        QString err;
         if (dryRun) {
             // Report the split count without pulling anything, so a dry run stays read-only.
-            const int n =
-                parsePmPaths(sp.run({"adb", "-s", src, "shell", "pm path " + pkg}, {}, {}).out)
-                    .size();
+            const auto apks = lookupApkPaths(sp, src, pkg, &err);
+            if (!apks) {
+                say(log, QStringLiteral("  FAIL %1 — %2").arg(pkg, err));
+                ++c.failed;
+                continue;
+            }
+            const int n = apks->size();
             if (n == 0) {
                 say(log, QStringLiteral("  skip %1 — no APK path (not installed?)").arg(pkg));
                 ++c.skipped;
@@ -207,7 +223,6 @@ AppOpCounts transferApps(Spawner &sp, const QString &src, const QString &dst,
             if (withData) ++c.dataDone;
             continue;
         }
-        QString err;
         const QStringList local = pullApks(sp, src, pkg, stage.path(), &err);
         if (local.isEmpty()) {
             say(log, QStringLiteral("  FAIL %1 — %2").arg(pkg, err));

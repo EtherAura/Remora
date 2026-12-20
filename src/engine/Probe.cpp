@@ -383,21 +383,23 @@ ArchVariantProbe probeArchVariant(Spawner &sp, Backend backend, const QString &i
                                   const QString &sshHost) {
     if (imageTag.isEmpty() || isPlaceholderImageTag(imageTag)) return {};
     if (backend != Backend::Bare && sshHost.isEmpty()) return {};
-    // The `arch_variant=` prefix is part of the FORMAT STRING rather than an echo around the
-    // substitution, so the two answers stay tellable apart without nesting quotes inside quotes
-    // through ssh's own single-quoting — and an inspect that fails outright (no such image) simply
-    // prints no such line, which parses as "unknown" instead of shifting the cpuinfo line into the
-    // variant slot.
+    // A command can print a plausible answer before failing. Check each assignment's status
+    // while we still know which command produced it, then send both facts in one round trip.
+    // A multiline image label must never supply a second record in place of the CPU lookup.
     const QString script =
-        QStringLiteral("docker image inspect --format "
-                       "'arch_variant={{index .Config.Labels \"remora.arch_variant\"}}' '%1' "
-                       "2>/dev/null; grep -m1 '^flags' /proc/cpuinfo 2>/dev/null")
-            .arg(imageTag);
+        QStringLiteral("stamp=$(docker image inspect --format "
+                       "'arch_variant={{index .Config.Labels \"remora.arch_variant\"}}' %1 "
+                       "2>/dev/null) || stamp=; "
+                       "case \"$stamp\" in *'\n'*) stamp= ;; esac; "
+                       "flags=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null) || flags=; "
+                       "printf '%s\\n' \"$stamp\" \"$flags\"")
+            .arg(shellQuote(imageTag));
     // Same two transports as every other pre-container host probe: bare runs the shell locally,
     // remote gets there over ssh. Deliberately NOT `docker exec` — nothing has been created yet, and
     // the point is to refuse before anything is.
     const auto r = backend == Backend::Bare ? sp.run({"sh", "-c", script}, {}, {})
                                             : sp.run(Spawner::sshArgv(sshHost, script), {}, {});
+    if (r.rc != 0) return {};  // A dropped connection can leave even a complete-looking reply.
     return parseArchVariantProbe(r.out);
 }
 

@@ -262,6 +262,7 @@ public:
     // app-transfer (engine/AppTransfer.cpp): canned pm output + pull/install switches
     ProcResult pmPackages;           // `pm list packages -3` result
     QMap<QString, QString> pmPaths;  // per-package `pm path` payload
+    QMap<QString, int> pmPathRc;
     bool pullOk = true, installOk = true;
     // the data carry's rooted halves (bd remora-4ei.73): the source tar pack, adb push, and the
     // target's stat/untar/chown/restorecon script, each failable on its own
@@ -487,8 +488,10 @@ public:
         if (cmd.contains("dumpsys SurfaceFlinger")) return R(0, glesDump);
         if (argv.mid(0, 2) == QStringList{"adb", "connect"}) return R(0);
         if (argv.value(0) == "adb" && cmd.contains("pm list packages -3")) return pmPackages;
-        if (argv.value(0) == "adb" && cmd.contains("pm path "))
-            return R(0, pmPaths.value(cmd.section(QLatin1String("pm path "), 1).trimmed()));
+        if (argv.value(0) == "adb" && cmd.contains("pm path ")) {
+            const QString pkg = cmd.section(QLatin1String("pm path "), 1).trimmed();
+            return R(pmPathRc.value(pkg), pmPaths.value(pkg));
+        }
         if (argv.value(0) == "adb" && argv.value(3) == "pull") return R(pullOk ? 0 : 1);
         if (argv.value(0) == "adb" && argv.value(3) == "push") return R(pushOk ? 0 : 1);
         // The data carry's rooted halves (bd remora-4ei.73), matched on the staged tar's name so
@@ -2695,6 +2698,107 @@ private slots:
             QVERIFY(said.contains(QStringLiteral("avx_vnni")));  // names WHY, not "unsupported"
             QVERIFY(!hasCall(sp, "docker run"));
             QVERIFY(!hasCall(sp, "docker start"));
+        }
+    }
+
+    void archVariantProbeRequiresSuccessfulEvidence() {
+        struct ArchSpawner : FakeSpawner {
+            QString program;
+            ProcResult reply;
+            QMap<QString, QString> stubEnv;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (!argv.last().contains(QLatin1String("remora.arch_variant")))
+                    return FakeSpawner::run(argv, env, log);
+                program = argv.first();
+                if (!stubEnv.isEmpty()) {
+                    // Join ssh's command arguments as the login shell receives them, including
+                    // the outer quoting. Only the two stubs are on the shell's PATH.
+                    const QString script = program == QLatin1String("ssh")
+                        ? argv.mid(argv.size() - 3).join(QLatin1Char(' ')) : argv.last();
+                    reply = RealSpawner().run({"/bin/sh", "-c", script}, stubEnv, {});
+                }
+                return reply;
+            }
+        };
+        const QString variant = QStringLiteral("alderlake");
+        const QString stamp = QStringLiteral("arch_variant=alderlake\n");
+        const QString flags = zen1Flags();
+        const QString complete = stamp + flags + QLatin1Char('\n');
+
+#ifndef Q_OS_WIN
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir bin(QDir(cache).filePath("arch-probe-XXXXXX"));
+        QVERIFY(bin.isValid());
+        writeExec(bin.filePath("docker"), R"sh(#!/bin/sh
+[ "$1" = image ] && [ "$2" = inspect ] && [ "$3" = --format ] && [ "$5" = "$TAG" ] || exit 2
+[ "$4" = 'arch_variant={{index .Config.Labels "remora.arch_variant"}}' ] || exit 2
+printf '%s' "$STAMP"
+exit "$INSPECT_RC"
+)sh");
+        writeExec(bin.filePath("grep"), R"sh(#!/bin/sh
+[ "$1" = -m1 ] && [ "$3" = /proc/cpuinfo ] || exit 2
+printf '%s' "$CPU"
+exit "$CPU_RC"
+)sh");
+#endif
+
+        for (const Backend b : deployTargets()) {
+            ArchSpawner sp;
+            RunContext ctx = makeContext(withGuest(), b);
+            const auto check = [&](const QString &wantVariant, const QString &wantFlags,
+                                   bool refuse = false) {
+                sp.program.clear();
+                const auto av = probeArchVariant(sp, b, ctx.rc.imageTag, ctx.guest);
+                QCOMPARE(sp.program, b == Backend::Bare ? QStringLiteral("sh") : QStringLiteral("ssh"));
+                if (!sp.stubEnv.isEmpty()) QCOMPARE(sp.reply.rc, 0);
+                QCOMPARE(av.variant, wantVariant);
+                QCOMPARE(av.flagsLine, wantFlags);
+                RecordingSink sink;
+                const StepResult result = makeDeployer(b, sp)->steps(ctx).first().run(sink);
+                QCOMPARE(result.ok, !refuse);
+                if (refuse) QVERIFY(result.detail.contains(QStringLiteral("avx_vnni")));
+            };
+            sp.reply = {0, complete, {}};
+            probeArchVariant(sp, b, {}, ctx.guest);
+            probeArchVariant(sp, b, QStringLiteral("(no pre-built image)"), ctx.guest);
+            if (b == Backend::Remote) probeArchVariant(sp, b, ctx.rc.imageTag, {});
+            QVERIFY(sp.program.isEmpty() && sp.calls.isEmpty());
+            check(variant, flags, true);
+            sp.reply = {255, stamp + QStringLiteral("flags\t: fpu av"), {}};
+            check({}, {});
+            sp.reply = {255, complete, {}};
+            check({}, {});
+            sp.reply = {124, complete, {}};
+            check({}, {});
+
+#ifndef Q_OS_WIN
+            const auto run = [&](int inspectRc, const QString &inspectOut, int cpuRc,
+                                 const QString &cpuOut, const QString &wantVariant,
+                                 const QString &wantFlags, bool refuse = false) {
+                sp.stubEnv = {{"PATH", bin.path()}, {"TAG", ctx.rc.imageTag},
+                              {"STAMP", inspectOut}, {"INSPECT_RC", QString::number(inspectRc)},
+                              {"CPU", cpuOut}, {"CPU_RC", QString::number(cpuRc)},
+                              {"stamp", stamp}, {"flags", flags}};
+                check(wantVariant, wantFlags, refuse);
+            };
+            run(1, stamp, 0, flags, {}, flags);
+            run(0, stamp, 2, flags, variant, {});
+            run(1, stamp, 2, flags, {}, {});
+            run(0, {}, 0, flags, {}, flags);
+            run(0, QStringLiteral("arch_variant=\n"), 0, flags, {}, flags);
+            run(0, QStringLiteral("arch_variant=<no value>\n"), 0, flags, {}, flags);
+            run(0, stamp, 0, {}, variant, {});
+            run(0, QStringLiteral("arch_variant=alderlake-extra\n"), 0, flags,
+                QStringLiteral("alderlake-extra"), flags);
+            run(0, stamp + flags, 1, {}, {}, {});
+            run(0, stamp, 0, flags, variant, flags, true);
+            // Even an invalid tag must reach inspect as one literal argument.
+            ctx.rc.imageTag += QStringLiteral("'\n$TAG");
+            run(0, stamp, 1, {}, variant, {});
+#endif
         }
     }
 
@@ -8889,6 +8993,111 @@ esac
         QCOMPARE(sp.calls, QStringList{QStringLiteral("adb -s S shell pm list packages -3")});
         QCOMPARE(listed.has_value(), rc == 0);
         if (listed) QCOMPARE(*listed, expected);
+    }
+
+    void failedApkPathLookup_data() {
+        QTest::addColumn<QString>("operation");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("out");
+
+        const QString base = QStringLiteral("package:/data/app/x/base.apk\n");
+        const QString split = QStringLiteral("package:/data/app/x/split_config.en.apk\n");
+        for (const char *op : {"preview", "transfer", "export"}) {
+            const QString operation = QString::fromLatin1(op);
+            QTest::addRow("%s-error-partial", op) << operation << 1 << base;
+            QTest::addRow("%s-timeout-empty", op) << operation << 124 << QString();
+            QTest::addRow("%s-error-empty", op) << operation << 1 << QString();
+            QTest::addRow("%s-timeout-partial", op) << operation << 124 << base;
+            QTest::addRow("%s-error-multiple", op) << operation << 2 << (base + split);
+        }
+    }
+
+    void failedApkPathLookup() {
+        QFETCH(QString, operation);
+        QFETCH(int, rc);
+        QFETCH(QString, out);
+        FakeSpawner sp;
+        const QString pkg = QStringLiteral("com.a");
+        sp.pmPathRc[pkg] = rc;
+        sp.pmPaths[pkg] = out;
+        QStringList lines;
+        const LineSink sink = [&lines](const QString &, const QString &t) { lines << t; };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const AppOpCounts c = operation == QLatin1String("export")
+            ? exportApks(sp, QStringLiteral("S"), {pkg}, dir.path(), sink)
+            : transferApps(sp, QStringLiteral("S"), QStringLiteral("D"), {pkg},
+                           operation == QLatin1String("preview"), false, {}, {}, sink);
+        QCOMPARE(c.failed, 1);
+        QCOMPARE(c.done, 0);
+        QCOMPARE(c.skipped, 0);
+        QVERIFY(c.transferred.isEmpty());
+        QCOMPARE(lines,
+                 QStringList{QStringLiteral("  FAIL com.a — pm path failed (exit %1)").arg(rc)});
+        // The lookup must be the only call, even if it printed a plausible APK set.
+        QCOMPARE(sp.calls, QStringList{QStringLiteral("adb -s S shell pm path com.a")});
+    }
+
+    void failedApkPathLookupDoesNotStopTransfer() {
+        FakeSpawner sp;
+        const QString bad = QStringLiteral("com.a");
+        const QString good = QStringLiteral("com.a.extra");
+        sp.pmPathRc[bad] = 1;
+        sp.pmPaths[bad] = QStringLiteral("package:/data/app/x/base.apk");
+        sp.pmPaths[good] = QStringLiteral("package:/data/app/y/base.apk\n");
+        const AppOpCounts c = transferApps(sp, QStringLiteral("S"), QStringLiteral("D"),
+                                           {bad, good}, false);
+        QCOMPARE(c.failed, 1);
+        QCOMPARE(c.done, 1);
+        QCOMPARE(c.skipped, 0);
+        QCOMPARE(c.transferred, QStringList{good});
+        QCOMPARE(sp.calls.size(), 4);
+        QVERIFY(sp.calls.at(2).startsWith(QLatin1String("adb -s S pull /data/app/y/base.apk ")));
+        QVERIFY(sp.calls.at(3).startsWith(QLatin1String("adb -s D install-multiple ")));
+    }
+
+    void emptyApkPathPreviewSkips() {
+        FakeSpawner sp;
+        QStringList lines;
+        const LineSink sink = [&lines](const QString &, const QString &t) { lines << t; };
+        const AppOpCounts c = transferApps(sp, QStringLiteral("S"), {}, {QStringLiteral("com.a")},
+                                           true, false, {}, {}, sink);
+        QCOMPARE(c.skipped, 1);
+        QCOMPARE(c.failed, 0);
+        QCOMPARE(c.done, 0);
+        QCOMPARE(lines, QStringList{QStringLiteral("  skip com.a — no APK path (not installed?)")});
+        QCOMPARE(sp.calls, QStringList{QStringLiteral("adb -s S shell pm path com.a")});
+    }
+
+    void splitApkPathsPreviewAndExport() {
+        FakeSpawner sp;
+        const QString pkg = QStringLiteral("com.a");
+        sp.pmPaths[pkg] = QStringLiteral("package:/data/app/x/base.apk\r\n"
+                                         "package:/data/app/x/split_config.en.apk");
+        QStringList lines;
+        const LineSink sink = [&lines](const QString &, const QString &t) { lines << t; };
+        const AppOpCounts preview = transferApps(sp, QStringLiteral("S"), {}, {pkg}, true,
+                                                  false, {}, {}, sink);
+        QCOMPARE(preview.done, 1);
+        QCOMPARE(preview.failed, 0);
+        QCOMPARE(preview.skipped, 0);
+        QCOMPARE(lines, QStringList{QStringLiteral("  would transfer com.a  (2 apks, split)")});
+        QCOMPARE(sp.calls, QStringList{QStringLiteral("adb -s S shell pm path com.a")});
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        lines.clear();
+        sp.calls.clear();
+        const AppOpCounts exported = exportApks(sp, QStringLiteral("S"), {pkg}, dir.path(), sink);
+        QCOMPARE(exported.done, 1);
+        QCOMPARE(exported.failed, 0);
+        QCOMPARE(exported.skipped, 0);
+        QCOMPARE(lines, QStringList{QStringLiteral("  ok   com.a  (2 apks, split)")});
+        QCOMPARE(sp.calls, (QStringList{
+            QStringLiteral("adb -s S shell pm path com.a"),
+            QStringLiteral("adb -s S pull /data/app/x/base.apk %1/com.a/base.apk").arg(dir.path()),
+            QStringLiteral("adb -s S pull /data/app/x/split_config.en.apk %1/com.a/split_config.en.apk")
+                .arg(dir.path())}));
     }
 
     void transferAppsDryRunPullsNothing() {
