@@ -71,10 +71,9 @@ QStringList apksIn(const QString &dir) {
 QString assertAdbEndpoint(Spawner &sp, const QString &target) {
     if (target.isEmpty()) return {};
     sp.run({"adb", "connect", target}, {}, {});
-    return sp.run({"adb", "-s", target, "get-state"}, {}, {}).out.trimmed() ==
-                   QLatin1String("device")
-               ? target
-               : QString();
+    const ProcResult state = sp.run({"adb", "-s", target, "get-state"}, {}, {});
+    if (state.rc != 0 || state.out.trimmed() != QLatin1String("device")) return {};
+    return target;
 }
 
 QList<ApkJob> importJobs(const QString &dir) {

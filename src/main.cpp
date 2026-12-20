@@ -1562,14 +1562,12 @@ static QString adbLink(const QString &inst, Spawner &sp) {
         QTextStream(stderr) << "remora: " << err << "\n";
         return {};
     }
-    sp.run({"adb", "connect", target}, {}, {});
-    if (sp.run({"adb", "-s", target, "get-state"}, {}, {}).out.trimmed()
-        != QLatin1String("device")) {
+    const QString endpoint = assertAdbEndpoint(sp, target);
+    if (endpoint.isEmpty()) {
         QTextStream(stderr) << "remora: " << target << " is not answering adb — is '" << inst
                             << "' running? (try `remora up`)\n";
-        return {};
     }
-    return target;
+    return endpoint;
 }
 
 // exec adb against a linked target — remora is REPLACED, fds 0/1/2 stay on the terminal, so

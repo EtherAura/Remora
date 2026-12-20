@@ -73,7 +73,8 @@ bool installApks(Spawner &sp, const QString &target, const QStringList &apks,
 QStringList apksIn(const QString &dir);
 
 // adb connect + get-state gate for an explicit target (a resolveAdbTarget() result or a raw
-// host:port). Returns the target once it answers as `device`, else empty.
+// host:port). Returns the target only if get-state succeeds and its trimmed output is exactly
+// `device`. An empty target skips both calls.
 QString assertAdbEndpoint(Spawner &sp, const QString &target);
 
 // The import half of the directory layout pullApks() writes: each subdirectory is one app

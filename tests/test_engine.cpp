@@ -130,6 +130,7 @@ public:
     // exit code ("exited 129"). Empty = it is running, and `docker exec` reaches it.
     QString containerExit;
     QStringList adbStates{"device"};
+    int adbStateRc = 0;
     bool detachedDead = false;   // legacy: every launched detached process reports dead
     int detachedDiesFirst = 0;   // the first N spawnDetached()s report dead, then alive (retry sim)
     int detachedDiesOnCall = 0;  // detachedAlive returns dead on exactly this Nth call (alive-then-
@@ -508,7 +509,8 @@ public:
         }
         if (argv.value(0) == "adb" && argv.contains(QStringLiteral("install-multiple")))
             return installOk ? R(0) : R(1, {}, "INSTALL_FAILED_TEST");
-        if (argv.value(0) == "adb" && cmd.contains("get-state")) return R(0, pop(adbStates, "device"));
+        if (argv.value(0) == "adb" && cmd.contains("get-state"))
+            return R(adbStateRc, pop(adbStates, "device"));
         if (argv.value(0) == "adb" && cmd.contains("getprop")) return R(0, pop(bootStates, "1"));
         // waitLit gate: `adb … screencap`, bounded by runTimed (bd remora-7oih.2).
         // litProbeTimesOut reproduces a wedged screencap: rc 124 is what the deadline returns when
@@ -9966,14 +9968,47 @@ esac
         }
     }
 
+    void assertAdbEndpointGatesOnDeviceState_data() {
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("out");
+        QTest::addColumn<bool>("ready");
+
+        QTest::newRow("device") << 0 << QStringLiteral("device") << true;
+        QTest::newRow("offline") << 0 << QStringLiteral("offline") << false;
+        QTest::newRow("error") << 1 << QStringLiteral("device") << false;
+        QTest::newRow("timeout") << 124 << QStringLiteral("device") << false;
+        QTest::newRow("other-error-crlf") << 2 << QStringLiteral("device\r\n") << false;
+        QTest::newRow("crlf") << 0 << QStringLiteral("device\r\n") << true;
+        QTest::newRow("padded") << 0 << QStringLiteral(" \tdevice \n") << true;
+        QTest::newRow("empty-output") << 0 << QString() << false;
+        QTest::newRow("whitespace-only") << 0 << QStringLiteral(" \r\n") << false;
+        QTest::newRow("partial") << 0 << QStringLiteral("dev") << false;
+        QTest::newRow("suffix") << 0 << QStringLiteral("device-extra") << false;
+        QTest::newRow("second-line") << 0 << QStringLiteral("device\nsomething") << false;
+    }
+
     void assertAdbEndpointGatesOnDeviceState() {
+        QFETCH(int, rc);
+        QFETCH(QString, out);
+        QFETCH(bool, ready);
         FakeSpawner sp;
-        QCOMPARE(assertAdbEndpoint(sp, QStringLiteral("10.0.0.5:5555")),
-                 QStringLiteral("10.0.0.5:5555"));
-        FakeSpawner off;
-        off.adbStates = QStringList{QStringLiteral("offline")};
-        QVERIFY(assertAdbEndpoint(off, QStringLiteral("10.0.0.5:5555")).isEmpty());
+        sp.adbStateRc = rc;
+        sp.adbStates = QStringList{out};
+        const QString target = QStringLiteral("10.0.0.5:5555");
+        const QString result = assertAdbEndpoint(sp, target);
+        if (ready)
+            QCOMPARE(result, target);
+        else
+            QVERIFY(result.isEmpty());
+        const QStringList expected{QStringLiteral("adb connect %1").arg(target),
+                                   QStringLiteral("adb -s %1 get-state").arg(target)};
+        QCOMPARE(sp.calls, expected);
+    }
+
+    void assertAdbEndpointSkipsEmptyTarget() {
+        FakeSpawner sp;
         QVERIFY(assertAdbEndpoint(sp, QString()).isEmpty());  // no target resolved upstream
+        QVERIFY(sp.calls.isEmpty());
     }
 
     // ─────────── the flow probe's gate (bd remora-d3t) ───────────
