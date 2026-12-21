@@ -326,7 +326,7 @@ public:
         if (cmd.contains("lsmod | grep -q ashmem")) return R(ashmem ? 0 : 1);
         // The /data shape probe (bd remora-4ei.89). Matched on its discriminator so one rule
         // answers both backends — bare runs it as a local `sh -c`, remote as an ssh payload.
-        if (cmd.contains("-d $D/upper")) return R(0, dataDirShape);
+        if (cmd.contains("-d \"$D/upper\"")) return R(0, dataDirShape);
         // The arch-variant probe (bd remora-bm7.13), matched on the label key for the same reason:
         // one rule answers bare (a local `sh -c`) and remote (the same script as an ssh payload),
         // and it must sit AHEAD of the generic `docker image inspect` rules below, which would
@@ -1358,8 +1358,8 @@ esac
 case "$6" in
     *"echo ok"*) echo ok ;;
     *"docker info --format"*) printf '{"Driver":"%s"}\n' "$driver" ;;
-    *"D=/diff;"*) echo "$diff" ;;
-    *"D=/base;"*) echo "$base" ;;
+    *"D='\''/diff'\'';"*) echo "$diff" ;;
+    *"D='\''/base'\'';"*) echo "$base" ;;
     *"remora.arch_variant"*) printf 'arch_variant=%s\nflags : avx f16c\n' "$variant" ;;
 esac
 )sh");
@@ -2760,6 +2760,120 @@ esac
         const RemoraConfig hostCfg = loadInstance(path, QStringLiteral("Host"));
         QVERIFY(!hostCfg.gpu.unrecognisedMode.has_value());
         QCOMPARE(hostCfg.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
+    }
+
+    void dataShapeScanPreservesPaths_data() {
+        QTest::addColumn<QString>("path");
+        QTest::newRow("spaces") << QStringLiteral("Phone Data");
+        QTest::newRow("apostrophe") << QStringLiteral("Phone's");
+        QTest::newRow("glob") << QStringLiteral("Phone[0-9]?*");
+        QTest::newRow("newline") << QStringLiteral("Phone\nData");
+        QTest::newRow("shell-expansions") << QStringLiteral("$HOME;$(printf x)`printf y`\\\"");
+        QTest::newRow("option") << QStringLiteral("-l");
+        QTest::newRow("literal-tilde") << QStringLiteral("~other");
+        QTest::newRow("home") << QStringLiteral("~");
+        QTest::newRow("default") << QStringLiteral("~/remora-data");
+        QTest::newRow("home-special") << QStringLiteral("~/Phone's Data [1]*?\n$HOME");
+    }
+
+    void dataShapeScanPreservesPaths() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, path);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir cwd(tmp.path());
+        const QDir home(tmp.filePath(QStringLiteral("Home's [1]")));
+        const bool inHome = path == "~" || path.startsWith("~/");
+        const QString target = inHome ? home.path() + path.mid(1) : cwd.filePath(path);
+        // A split at the space finds a flat Phone, a glob finds a layered Phone42, and
+        // falling back to the working directory finds a nonempty directory.
+        QVERIFY(cwd.mkpath("Phone/files"));
+        QVERIFY(cwd.mkpath("Phone42/upper"));
+
+        struct ShapeSpawner : FakeSpawner {
+            QProcess shell;
+            QString program;
+            ProcResult reply;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (!argv.last().contains("echo layered")) return FakeSpawner::run(argv, env, log);
+                program = argv.first();
+                // ssh joins the command arguments for the login shell. Let sh parse the
+                // wrapper too, so the test exercises both layers of quoting.
+                const QStringList args = program == "ssh"
+                    ? QStringList{"-c", argv.mid(argv.size() - 3).join(QLatin1Char(' '))}
+                    : argv.mid(1);
+                shell.start(QStringLiteral("sh"), args);
+                const bool finished = shell.waitForFinished(5000);
+                const int rc = finished && shell.exitStatus() == QProcess::NormalExit
+                                   ? shell.exitCode() : -1;
+                reply = {rc, QString::fromUtf8(shell.readAllStandardOutput()),
+                         QString::fromUtf8(shell.readAllStandardError())};
+                return reply;
+            }
+        } sp;
+        QProcessEnvironment env;
+        env.insert("HOME", home.path());
+        env.insert("D", cwd.filePath("Phone42"));
+        env.insert("PATH", "/bin:/usr/bin");
+        sp.shell.setProcessEnvironment(env);
+        sp.shell.setWorkingDirectory(cwd.path());
+
+        const auto check = [&](DataDirShape expected, const QString &word) {
+            for (const Backend b : deployTargets()) {
+                for (const QString &dir : {path, target}) {
+                    RunContext ctx = makeContext(withGuest(withDataDir(dir)), b);
+                    sp.program.clear();
+                    const auto shape = probeDataDirShape(sp, b, dir, ctx.guest);
+                    QCOMPARE(sp.program, b == Backend::Bare ? QStringLiteral("sh")
+                                                            : QStringLiteral("ssh"));
+                    QVERIFY2(sp.reply.rc == 0, qPrintable(sp.reply.stderrTail));
+                    QVERIFY2(sp.reply.stderrTail.isEmpty(), qPrintable(sp.reply.stderrTail));
+                    QCOMPARE(sp.reply.out, word + QLatin1Char('\n'));
+                    QCOMPARE(shape, expected);
+                    if (shape != DataDirShape::Flat && shape != DataDirShape::Layered) continue;
+                    ctx.rc.useOverlayfs = shape == DataDirShape::Flat;
+                    RecordingSink sink;
+                    const auto result = makeDeployer(b, sp)->steps(ctx).first().run(sink);
+                    QVERIFY(!result.ok);
+                    QVERIFY(result.detail.contains(dir));
+                    QVERIFY(result.detail.contains(ctx.rc.useOverlayfs ? "use_overlayfs=false"
+                                                                        : "use_overlayfs=true"));
+                }
+            }
+        };
+        check(DataDirShape::Missing, QStringLiteral("missing"));
+        QVERIFY(cwd.mkpath(QFileInfo(target).absolutePath()));
+        QFile file(target);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        file.close();
+        check(DataDirShape::Missing, QStringLiteral("missing"));
+        QVERIFY(file.remove());
+        QVERIFY(QFile::link(cwd.filePath("Phone42"), target));
+        check(DataDirShape::Layered, QStringLiteral("layered"));
+        QVERIFY(QFile::remove(target));
+        QVERIFY(cwd.mkpath(target));
+        check(DataDirShape::Empty, QStringLiteral("empty"));
+        QVERIFY(cwd.mkdir(target + "/.hidden"));
+        check(DataDirShape::Flat, QStringLiteral("flat"));
+        QVERIFY(cwd.mkdir(target + "/upper"));
+        check(DataDirShape::Layered, QStringLiteral("layered"));
+
+        // An unavailable HOME must not redirect a ~/ probe to the filesystem root.
+        if (inHome) {
+            for (const bool unset : {false, true}) {
+                if (unset) env.remove("HOME");
+                else env.insert("HOME", QStringLiteral(""));
+                sp.shell.setProcessEnvironment(env);
+                for (const Backend b : deployTargets()) {
+                    const auto shape = probeDataDirShape(sp, b, path, *withGuest().backend.sshHost);
+                    QCOMPARE(shape, DataDirShape::Missing);
+                    QVERIFY(sp.reply.rc > 0);
+                    QVERIFY(sp.reply.out.isEmpty());
+                }
+            }
+        }
     }
 
     // bd remora-4ei.89. A data dir holding an UNLAYERED /data must not be deployed as an overlay
@@ -4720,7 +4834,7 @@ exit "$CPU_RC"
         QVERIFY(smartRun(Backend::Bare, RemoraConfig{}, sink, sp));
         int shape = -1, rm = -1, run = -1;
         for (int i = 0; i < sp.calls.size(); ++i) {
-            if (shape < 0 && sp.calls[i].contains("-d $D/upper")) shape = i;  // preflight
+            if (shape < 0 && sp.calls[i].contains("-d \"$D/upper\"")) shape = i;  // preflight
             if (rm < 0 && sp.calls[i].startsWith("docker rm -f remora-bm")) rm = i;
             if (run < 0 && sp.calls[i].startsWith("docker run -d")) run = i;
         }

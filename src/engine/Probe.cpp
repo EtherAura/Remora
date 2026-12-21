@@ -353,16 +353,19 @@ CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QStrin
 // nothing: init creates both together, and a dir with one and not the other is broken in a way this
 // check cannot repair anyway.
 //
-// $D is deliberately UNQUOTED so a remote ~ expands — the remote defaults are literally
-// "~/remora-data" and the remote shell is what resolves them (Resolver.cpp). The script contains
-// no single quotes, so it survives being wrapped in them on the ssh path.
+// Resolve only ~ and ~/... against the probing shell's HOME (remote defaults use ~/remora-data).
+// Require a nonempty HOME so ~/... cannot turn into an absolute path at the filesystem root.
+// Quote the literal suffix and every use of D. sshArgv quotes the entire script separately.
 static QString dataShapeScan(const QString &dataDir) {
+    const bool useHome = dataDir == QLatin1String("~") || dataDir.startsWith(QLatin1String("~/"));
+    const QString path = useHome ? QStringLiteral("\"${HOME:?}\"") + shellQuote(dataDir.mid(1))
+                                 : shellQuote(dataDir);
     return QStringLiteral(
-               "D=%1; if [ ! -d $D ]; then echo missing; "
-               "elif [ -d $D/upper ]; then echo layered; "
-               "elif [ -n \"$(ls -A $D 2>/dev/null | head -1)\" ]; then echo flat; "
+               "D=%1; if [ ! -d \"$D\" ]; then echo missing; "
+               "elif [ -d \"$D/upper\" ]; then echo layered; "
+               "elif [ -n \"$(ls -A -- \"$D\" 2>/dev/null | head -1)\" ]; then echo flat; "
                "else echo empty; fi")
-        .arg(dataDir);
+        .arg(path);
 }
 
 DataDirShape probeDataDirShape(Spawner &sp, Backend backend, const QString &dataDir,

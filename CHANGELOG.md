@@ -9,6 +9,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora now checks the data directory layout correctly when the path contains spaces or other shell characters.
 - `remora plan`, `remora check` and deployment now explain when CPU compatibility could not be checked.
 - Mirroring a CPU-tuned build of the public Android 17 image now uses the same hardware
   H.265 and software H.264 encoders as the portable build, including with Google Play or add-ons.
