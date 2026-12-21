@@ -920,6 +920,74 @@ private slots:
         QVERIFY(!resolve(guest, Backend::Bare, caps).vaDriver.has_value());
     }
 
+    // bd remora-ggzt — an unset A16 tag that resolves to the gapps or gapps-wv image is bumped to
+    // the -hwc2 image (the one carrying the VAAPI HEVC encoder) when the mirror codec is not h264.
+    // It decides which image a default A16 profile pulls, so every arm is pinned: the default
+    // codec, a gated widevine tag, h264, an explicit tag, and an A17 profile.
+    void resolverBumpsUnsetA16TagToHwc2ForHevc() {
+        const QString hwc2 = QStringLiteral("remora23:x86_64-gapps-wv-hwc2");
+        RemoraConfig c;
+        c.gpu.mode = GpuMode::Host;
+        HostCapabilities caps;
+        caps.hostRenderNode = QStringLiteral("/dev/dri/renderD129");
+        caps.hostRenderDriver = QStringLiteral("xe");  // has a VA-API encode entrypoint
+
+        // (a) unset features, unset codec (the h265 default) and explicit h265 alike
+        {
+            const auto r = resolve(c, Backend::Bare, caps);
+            QCOMPARE(r.videoCodec, QStringLiteral("h265"));  // the capability gate kept h265
+            QCOMPARE(r.imageTag, hwc2);
+        }
+        c.mirror.videoCodec = QStringLiteral("h265");
+        {
+            const auto r = resolve(c, Backend::Bare, caps);
+            QCOMPARE(r.videoCodec, QStringLiteral("h265"));
+            QCOMPARE(r.imageTag, hwc2);
+        }
+
+        // (b) features={widevine_l3} gates to gapps-wv, which the bump then moves to -hwc2
+        RemoraConfig wv = c;
+        wv.image.features = {QStringLiteral("widevine_l3")};
+        QCOMPARE(resolve(wv, Backend::Bare, caps).imageTag, hwc2);
+        wv.mirror.videoCodec = QStringLiteral("h264");
+        QCOMPARE(resolve(wv, Backend::Bare, caps).imageTag,
+                 QStringLiteral("remora23:x86_64-gapps-wv"));
+
+        // (c) h264 needs no HEVC encoder: the default A16 tag stays as resolved
+        RemoraConfig avc = c;
+        avc.mirror.videoCodec = QStringLiteral("h264");
+        {
+            const auto r = resolve(avc, Backend::Bare, caps);
+            QCOMPARE(r.videoCodec, QStringLiteral("h264"));
+            QCOMPARE(r.imageTag, QStringLiteral("remora23:x86_64-gapps"));
+        }
+
+        // (d) an explicit tag is a literal the user typed: never bumped, even with h265
+        RemoraConfig pinned = c;
+        pinned.image.imageTag = QStringLiteral("remora23:x86_64-gapps");
+        {
+            const auto r = resolve(pinned, Backend::Bare, caps);
+            QCOMPARE(r.videoCodec, QStringLiteral("h265"));
+            QCOMPARE(r.imageTag, QStringLiteral("remora23:x86_64-gapps"));
+        }
+        pinned.image.imageTag = QStringLiteral("remora23:x86_64-gapps-wv");
+        QCOMPARE(resolve(pinned, Backend::Bare, caps).imageTag,
+                 QStringLiteral("remora23:x86_64-gapps-wv"));
+
+        // (e) an unset A17 profile keeps its own family's tag: the bump is A16 only
+        RemoraConfig a17 = c;
+        a17.image.androidVersion = 17;
+        {
+            const auto r = resolve(a17, Backend::Bare, caps);
+            QCOMPARE(r.videoCodec, QStringLiteral("h265"));
+            QVERIFY2(!r.imageTag.isEmpty(), "an A17 profile resolves a tag");
+            QVERIFY2(!r.imageTag.startsWith(QStringLiteral("remora23:")), qPrintable(r.imageTag));
+        }
+        a17.mirror.videoCodec.reset();  // and with the codec left at its default
+        QVERIFY2(!resolve(a17, Backend::Bare, caps).imageTag.startsWith(QStringLiteral("remora23:")),
+                 qPrintable(resolve(a17, Backend::Bare, caps).imageTag));
+    }
+
     // bd remora-e5x.1 — the multi-GPU selector. gpu_driver= picks the LIVE node with that driver
     // (node numbers rotate across boots, drivers do not), and every per-driver rule follows the
     // SELECTION: picking amdgpu on a mixed box gets amdgpu's node, the cros gralloc (the image
@@ -2898,6 +2966,53 @@ private slots:
         QVERIFY(a2.contains("--fullscreen"));
     }
 
+    // Window position: emitted on the windowed path whenever it is set, including 0 (the left or
+    // top edge, so the check is has_value, not truthiness) and negative values (a monitor left of
+    // or above the primary) verbatim. Neither fullscreen mode carries a position: the mirrored
+    // --fullscreen path drops all geometry and --new-display keeps width/height only.
+    void mirrorWindowPositionWindowedOnly() {
+        const auto noPosition = [](const QStringList &argv) {
+            for (const QString &t : argv)
+                if (t.startsWith("--window-x") || t.startsWith("--window-y")) return false;
+            return true;
+        };
+        ResolvedConfig c = bareCfg();
+        c.windowX = 0;
+        c.windowY = -1080;
+        const auto [e0, a0] = buildMirrorArgv(c, "localhost:5555");
+        QVERIFY(a0.contains("--window-x=0"));
+        QVERIFY(a0.contains("--window-y=-1080"));
+        c.windowX = -1920;
+        const auto [e1, a1] = buildMirrorArgv(c, "localhost:5555");
+        QVERIFY(a1.contains("--window-x=-1920"));
+        QVERIFY(a1.contains("--window-y=-1080"));
+        // Only one of the pair set: the other stays absent.
+        ResolvedConfig onlyY = bareCfg();
+        onlyY.windowY = 0;
+        const auto [e2, a2] = buildMirrorArgv(onlyY, "localhost:5555");
+        QVERIFY(a2.contains("--window-y=0"));
+        for (const QString &t : a2) QVERIFY(!t.startsWith("--window-x"));
+
+        // Mirrored fullscreen: --fullscreen, no position (nor size).
+        c.windowWidth = 1880;
+        c.windowHeight = 996;
+        const auto [e3, a3] = buildMirrorArgv(c, "localhost:5555", true);
+        QVERIFY(a3.contains("--fullscreen"));
+        QVERIFY(noPosition(a3));
+        for (const QString &t : a3) QVERIFY(!t.startsWith("--new-display"));
+
+        // Separate display: a --new-display session, windowed at the size, no position.
+        c.fullscreenSeparateDisplay = true;
+        const auto [e4, a4] = buildMirrorArgv(c, "localhost:5555", true);
+        bool hasNewDisplay = false;
+        for (const QString &t : a4) hasNewDisplay = hasNewDisplay || t.startsWith("--new-display");
+        QVERIFY(hasNewDisplay);
+        QVERIFY(!a4.contains("--fullscreen"));
+        QVERIFY(a4.contains("--window-width=1880"));
+        QVERIFY(a4.contains("--window-height=996"));
+        QVERIFY(noPosition(a4));
+    }
+
     // Companion apps (bd remora-fgj.1/.2): a Remora-built APK directory bound read-only at
     // /system/system_ext/app/<Name> so PackageManager scans it off a system partition and the app
     // gets FLAG_SYSTEM — the precondition SettingsLib's TileUtils enforces before showing a
@@ -3578,16 +3693,14 @@ private slots:
         QVERIFY(!addedLinesCarry(QString(), m));
     }
 
-    // ADR-0003: one system.img boots both the container and an installed PC only while every
-    // container-only patch tests the container at run time (or, for the split-init routing, is
-    // compiled under REMORA_CONTAINER). The list is the container-patches README's, named in full
-    // so a refreshed patch that lost its gate, or a renamed one, fails here instead of compiling
-    // SELinux-off, seccomp-off or a secure bypass into every real boot.
-    void containerOnlyPatchesStillTestTheMarker() {
+    // The container-only patches, relative to vendor/, each with the marker its added lines must
+    // carry. The list is the container-patches README's. Both tests below read it: one pins every
+    // entry's gate, the other fails a marker-carrying patch nobody listed, which nothing pins.
+    static QList<QPair<QString, QString>> gatedPatches() {
         const QString marker = QStringLiteral("/dev/.remora-container");
         const QString define = QStringLiteral("REMORA_CONTAINER");
         const QString cp = QStringLiteral("source-build/container-patches/android-17.0.0/");
-        const QList<QPair<QString, QString>> gated{
+        return {
             {cp + QStringLiteral("system/core/0001-A17-container-compat-split-init-routing-cgroup-"
                                  "ns-to.patch"),
              define},
@@ -3599,6 +3712,15 @@ private slots:
              marker},
             {cp + QStringLiteral("external/minijail/0002-minijail-skip-the-seccomp-filter-only-in-"
                                  "a-Remora-co.patch"),
+             marker},
+            {cp + QStringLiteral("external/swiftshader/0001-marl-shorten-idle-spins-in-"
+                                 "software-containers.patch"),
+             marker},
+            {cp + QStringLiteral("external/swiftshader/0002-Expose-two-queues-for-software-"
+                                 "HWUI.patch"),
+             marker},
+            {cp + QStringLiteral("frameworks/base/0002-HWUI-direct-Skia-for-Remora-software-"
+                                 "apps.patch"),
              marker},
             {cp + QStringLiteral("system/libvintf/0003-libvintf-a-kernel-that-fails-the-framework-"
                                  "matrix-is.patch"),
@@ -3621,6 +3743,9 @@ private slots:
             {cp + QStringLiteral("frameworks/native/0008-SurfaceFlinger-mark-the-mirror-displays-"
                                  "secure-only-.patch"),
              marker},
+            {cp + QStringLiteral("frameworks/native/0009-SurfaceFlinger-copy-opaque-software-"
+                                 "display-frames.patch"),
+             marker},
             {cp + QStringLiteral("lineage-sdk/0004-A17-LineageOS-SDK-Trust-warnings-are-off-until-"
                                  "the-u.patch"),
              marker},
@@ -3631,8 +3756,111 @@ private slots:
                             "secure.patch"),
              marker},
         };
+    }
+
+    // The directories, relative to vendor/, that the reverse check walks. They are named here
+    // rather than taken from the list, so dropping an entry cannot also drop its directory from
+    // the walk; the reverse check fails an entry that lies under none of them.
+    static QStringList gatedPatchRoots() {
+        return {QStringLiteral("source-build/container-patches/android-17.0.0/"),
+                QStringLiteral("source-patches/frameworks-base-a17/")};
+    }
+
+    // Every *.patch under each root (`vendor` ends in '/'), paired with each marker one of its
+    // added lines names, by its path relative to `vendor`. A root that is not a directory, or
+    // holds no patch, lands in `problems`, so a walk that found nothing cannot read as clean.
+    static QList<QPair<QString, QString>> markerCarryingPatches(const QString &vendor,
+                                                                const QStringList &roots,
+                                                                QStringList *problems) {
+        const QDir base(vendor);
+        QList<QPair<QString, QString>> found;
+        for (const QString &root : roots) {
+            const QString dir = QDir::cleanPath(vendor + root);
+            if (!QFileInfo(dir).isDir()) {
+                *problems << QStringLiteral("gated-patch root is not a directory: ") + dir;
+                continue;
+            }
+            int patches = 0;
+            QDirIterator it(dir, {QStringLiteral("*.patch")}, QDir::Files,
+                            QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
+            while (it.hasNext()) {
+                QFile f(it.next());
+                ++patches;
+                if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                    *problems << QStringLiteral("cannot read ") + f.fileName();
+                    continue;
+                }
+                const QString text = QString::fromUtf8(f.readAll());
+                for (const QString &m : {QStringLiteral("/dev/.remora-container"),
+                                         QStringLiteral("REMORA_CONTAINER")})
+                    if (addedLinesCarry(text, m))
+                        found.append({base.relativeFilePath(f.fileName()), m});
+            }
+            if (patches == 0) *problems << QStringLiteral("no *.patch under ") + dir;
+        }
+        std::sort(found.begin(), found.end());
+        return found;
+    }
+
+    // The walk must reach nested and symlinked directories, count only added lines, and report
+    // a root it could not walk rather than return an empty, clean-looking result.
+    void markerCarryingPatchesWalksEveryPatch() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString vendor = tmp.path() + QLatin1Char('/');
+        auto write = [&](const QString &rel, const QByteArray &body) {
+            QVERIFY(QDir().mkpath(QFileInfo(vendor + rel).path()));
+            QFile f(vendor + rel);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QVERIFY(f.write(body) == body.size());
+        };
+        write(QStringLiteral("r/gated.patch"),
+              "+++ b/x\n@@\n+if (access(\"/dev/.remora-container\"))\n");
+        write(QStringLiteral("r/sub/deep/define.patch"), "@@\r\n+#ifdef REMORA_CONTAINER\r\n");
+        write(QStringLiteral("r/echo.patch"),
+              "Subject: gate on /dev/.remora-container\n+++ b/REMORA_CONTAINER\n@@\n"
+              "-if (access(\"/dev/.remora-container\"))\n REMORA_CONTAINER\n+if (1)\n");
+        write(QStringLiteral("r/both.patch"), "@@\n+REMORA_CONTAINER /dev/.remora-container\n");
+        write(QStringLiteral("r/stale.patch.orig"), "@@\n+/dev/.remora-container\n");
+        write(QStringLiteral("outside/linked.patch"), "@@\n+  /dev/.remora-container\n");
+        write(QStringLiteral("plain/clean.patch"), "@@\n+nothing here\n");
+        write(QStringLiteral("afile"), "not a directory");
+        QVERIFY(QDir().mkpath(vendor + QStringLiteral("empty/sub")));
+        QVERIFY(QFile::link(vendor + QStringLiteral("outside"), vendor + QStringLiteral("r/link")));
+
+        QStringList problems;
+        const QList<QPair<QString, QString>> want{
+            {QStringLiteral("r/both.patch"), QStringLiteral("/dev/.remora-container")},
+            {QStringLiteral("r/both.patch"), QStringLiteral("REMORA_CONTAINER")},
+            {QStringLiteral("r/gated.patch"), QStringLiteral("/dev/.remora-container")},
+            {QStringLiteral("r/link/linked.patch"), QStringLiteral("/dev/.remora-container")},
+            {QStringLiteral("r/sub/deep/define.patch"), QStringLiteral("REMORA_CONTAINER")},
+        };
+        QCOMPARE(markerCarryingPatches(vendor, {QStringLiteral("r/"), QStringLiteral("plain")},
+                                       &problems),
+                 want);
+        QCOMPARE(problems, QStringList());
+
+        const QList<QPair<QString, QString>> none = markerCarryingPatches(
+            vendor, {QStringLiteral("empty/"), QStringLiteral("afile/"), QStringLiteral("gone/")},
+            &problems);
+        QVERIFY(none.isEmpty());
+        QCOMPARE(problems.size(), 3);
+        QVERIFY2(problems[0].startsWith(QStringLiteral("no *.patch under ")),
+                 qPrintable(problems[0]));
+        for (int i : {1, 2})
+            QVERIFY2(problems[i].startsWith(QStringLiteral("gated-patch root is not a directory: ")),
+                     qPrintable(problems[i]));
+    }
+
+    // ADR-0003: one system.img boots both the container and an installed PC only while every
+    // container-only patch tests the container at run time (or, for the split-init routing, is
+    // compiled under REMORA_CONTAINER). The list is named in full so a refreshed patch that lost
+    // its gate, or a renamed one, fails here instead of compiling SELinux-off, seccomp-off or a
+    // secure bypass into every real boot.
+    void containerOnlyPatchesStillTestTheMarker() {
         const QString vendor = sourcePath(QStringLiteral("vendor")) + QLatin1Char('/');
-        for (const auto &[rel, want] : gated) {
+        for (const auto &[rel, want] : gatedPatches()) {
             QFile f(vendor + rel);
             QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text),
                      qPrintable(QStringLiteral("container-only patch missing: ") + f.fileName()));
@@ -3641,6 +3869,35 @@ private slots:
                                                "change would run on a real boot (ADR-0003)")
                                     .arg(f.fileName(), want)));
         }
+    }
+
+    // The reverse: a patch newly gated on either marker that nobody adds to the list is never
+    // pinned, so the next refresh could drop its gate and still pass, and its container-only
+    // change would compile into the installed target's boot. Every patch under the roots whose
+    // added lines name a marker must be listed, and every entry must lie under a root.
+    void everyMarkerCarryingPatchIsInTheGatedList() {
+        const QStringList roots = gatedPatchRoots();
+        QSet<QString> listed;
+        for (const auto &[rel, want] : gatedPatches()) {
+            listed.insert(rel);
+            bool walked = false;
+            for (const QString &root : roots) walked |= rel.startsWith(root);
+            QVERIFY2(walked, qPrintable(QStringLiteral("%1 lies under no root the reverse check "
+                                                       "walks: add its directory to "
+                                                       "gatedPatchRoots()")
+                                            .arg(rel)));
+        }
+        QStringList problems;
+        const QList<QPair<QString, QString>> found = markerCarryingPatches(
+            sourcePath(QStringLiteral("vendor")) + QLatin1Char('/'), roots, &problems);
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QStringLiteral("; "))));
+        for (const auto &[rel, marker] : found)
+            QVERIFY2(listed.contains(rel),
+                     qPrintable(QStringLiteral("%1 adds a line naming %2 but is not in the gated "
+                                               "list: nothing pins its gate, so a refresh could "
+                                               "drop it and compile a container-only change into "
+                                               "the installed target (ADR-0003)")
+                                    .arg(rel, marker)));
     }
 
     // The source-patches README records the two sets ADR-0003's review found and how each one
@@ -3704,6 +3961,95 @@ private slots:
                                     .arg(m)));
         QVERIFY2(!sepolicy.contains(QStringLiteral("sepolicy.mk.orig")),
                  "no-lineage-sepolicy.patch names sepolicy.mk.orig, which nothing creates");
+    }
+
+    // The text from the line that starts with `lead` to the next blank line (or the end), with
+    // whitespace folded; empty when no line starts with `lead`. A lead in mid-line does not count.
+    static QString blockFrom(const QString &text, const QString &lead) {
+        static const QRegularExpression kBlank(QStringLiteral("\\n[ \\t]*\\n"));
+        const qsizetype from =
+            text.startsWith(lead) ? 0 : text.indexOf(QLatin1Char('\n') + lead);
+        if (from < 0) return QString();
+        const QRegularExpressionMatch end = kBlank.match(text, from + 1);
+        return text.mid(from, end.hasMatch() ? end.capturedStart() - from : -1).simplified();
+    }
+
+    void blockFromFoldsOneBlockFromItsLeadLine() {
+        const QString lead = QStringLiteral("Tolerant:");
+        QCOMPARE(blockFrom(QStringLiteral("Tolerant: a\n  b\n \t\nnext"), lead),
+                 QStringLiteral("Tolerant: a b"));
+        // Starts at its own line inside a shared block, and runs to the end without a blank line.
+        QCOMPARE(blockFrom(QStringLiteral("x\n- y\nTolerant: a\nb"), lead),
+                 QStringLiteral("Tolerant: a b"));
+        QCOMPARE(blockFrom(QStringLiteral("x\n\nTolerant: a\n\nTolerant: b"), lead),
+                 QStringLiteral("Tolerant: a"));
+        QCOMPARE(blockFrom(QStringLiteral("see Tolerant: a\n"), lead), QString());
+        QCOMPARE(blockFrom(QString(), lead), QString());
+    }
+
+    // ADR-0003 classes four container patches as tolerant: each only tolerates an error a real
+    // boot does not meet, so none tests a marker and each applies on every boot. The
+    // container-patches README names them, and its marker bullet must not list the BPF loader's
+    // tolerance as gated: the gated one is NetBpfLoad's, in the Connectivity patch. A README that
+    // drops one of the four, a patch that gains a marker line (it then belongs in gatedPatches()),
+    // or a bullet that again calls the BPF loader gated fails here.
+    void ungatedTolerantPatchesAreNamedAndUngated() {
+        const QString cp = sourcePath(QStringLiteral("vendor")) +
+                           QStringLiteral("/source-build/container-patches/android-17.0.0/");
+        auto read = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(f.readAll())
+                                                                 : QString();
+        };
+        const QString readme = read(cp + QStringLiteral("README.md"));
+        QVERIFY2(!readme.isEmpty(), qPrintable(QStringLiteral("no README in ") + cp));
+
+        const QString tolerant = blockFrom(readme, QStringLiteral("Tolerant, so not gated:"));
+        QVERIFY2(!tolerant.isEmpty(),
+                 "container-patches README lost its 'Tolerant, so not gated:' paragraph");
+        const QString gated = blockFrom(readme, QStringLiteral("- **`/dev/.remora-container`**"));
+        QVERIFY2(!gated.isEmpty(), "container-patches README lost its /dev/.remora-container bullet");
+        QVERIFY2(gated.contains(QStringLiteral("NetBpfLoad")),
+                 qPrintable(QStringLiteral("the marker bullet no longer names NetBpfLoad: ") + gated));
+        static const QRegularExpression kBpfLoader(QStringLiteral("\\bbpf[\\s-]*loader"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+        QVERIFY2(!gated.contains(kBpfLoader),
+                 qPrintable(QStringLiteral("the marker bullet calls the BPF loader's tolerance "
+                                           "gated, but system/bpf tests no marker: ") +
+                            gated));
+
+        struct Tolerant {
+            QString project, file;
+        };
+        const QList<Tolerant> patches{
+            {QStringLiteral("system/apex"),
+             QStringLiteral("0001-A17-container-compat-apexd-loop-device-creation-mkdi.patch")},
+            {QStringLiteral("system/bpf"),
+             QStringLiteral("0001-A17-container-compat-bpf-loader-non-fatal.patch")},
+            {QStringLiteral("system/vold"),
+             QStringLiteral("0001-A17-container-compat-ignore-project-quota-error.patch")},
+            {QStringLiteral("frameworks/base"),
+             QStringLiteral("0001-A17-container-compat-ProcessList-cgroup-tolerance.patch")},
+        };
+        for (const Tolerant &t : patches) {
+            const QString path = cp + t.project + QLatin1Char('/') + t.file;
+            const QString text = read(path);
+            // A missing or truncated patch would add no marker line and pass the check below.
+            QVERIFY2(text.contains(QStringLiteral("\n@@ ")),
+                     qPrintable(QStringLiteral("tolerant patch missing or holds no hunk: ") + path));
+            for (const QString &m : {QStringLiteral("/dev/.remora-container"),
+                                     QStringLiteral("REMORA_CONTAINER")})
+                QVERIFY2(!addedLinesCarry(text, m),
+                         qPrintable(QStringLiteral("%1 now adds a line naming %2: list it in "
+                                                   "gatedPatches() and take it out of the "
+                                                   "README's tolerant paragraph")
+                                        .arg(path, m)));
+            const QString named =
+                QLatin1Char('`') + t.project + QStringLiteral("` ") + t.file.left(4);
+            QVERIFY2(tolerant.contains(named),
+                     qPrintable(QStringLiteral("the README's tolerant paragraph does not name %1")
+                                    .arg(named)));
+        }
     }
 
     // Every emitted command must be a BALANCED shell compound. The guards here nest several
@@ -5535,6 +5881,44 @@ printf '%s\n' abc123
         }
     }
 
+    // The remote arm's baked defaults, each one pinned: changing any of them silently moves an
+    // unpinned remote profile's /data or resizes its guest. A local docker that is not the guest,
+    // so a blank ssh_host is this machine and the target is localhost.
+    void remoteBackendDefaultsArePinned() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        const ResolvedConfig r = resolve(RemoraConfig{}, Backend::Remote);
+        QCOMPARE(r.containerName, QStringLiteral("remora-remote"));
+        QCOMPARE(r.dataDir, QStringLiteral("~/remora-data"));
+        QCOMPARE(r.dataBaseDir, QStringLiteral("~/remora-data-base"));
+        QCOMPARE(r.dataSyncDir, QString());
+        QVERIFY(!r.rezmodsDir.has_value());
+        QCOMPARE(r.gpuMode, GpuMode::Guest);
+        QCOMPARE(r.networkMode, QStringLiteral("bridge"));
+        QCOMPARE(r.hostAdbPort, 5555);
+        QCOMPARE(r.containerAdbPort, 5556);
+        // empty, not loopback: docker publishes on every interface
+        QCOMPARE(r.adbBindAddress, QString());
+        QCOMPARE(r.guestAccel, QStringLiteral("auto"));
+        QCOMPARE(r.guestMemoryMb, 6144);
+        QCOMPARE(r.guestCpus, 0);
+        QCOMPARE(r.sshHost.value_or(QStringLiteral("unset")), QString());
+        QCOMPARE(r.target, QStringLiteral("localhost:5555"));
+    }
+
+    // A padded ssh_host is trimmed once, and the adb target is the host part after the user.
+    void remoteBackendTrimsSshHostIntoTarget() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        RemoraConfig rc;
+        rc.backend.sshHost = QStringLiteral(" me@nas ");
+        const ResolvedConfig r = resolve(rc, Backend::Remote);
+        QCOMPARE(r.sshHost.value_or(QString()), QStringLiteral("me@nas"));
+        QCOMPARE(r.target, QStringLiteral("nas:5555"));
+        // the rest of the remote defaults do not depend on the host being named
+        QCOMPARE(r.dataDir, QStringLiteral("~/remora-data"));
+        QCOMPARE(r.adbBindAddress, QString());
+        QCOMPARE(r.containerAdbPort, 5556);
+    }
+
     // …bare's own, which an unpinned local profile has had all along.
     void bareBackendDefaultsAreRemoraNamed() {
         SKIP_ON_WINDOWS("bare's defaults, and Windows has no bare");
@@ -5912,8 +6296,9 @@ printf '%s\n' abc123
         g.hostKey = QStringLiteral("C:/state,guest/ssh_host_ed25519_key");
         g.consoleLog = QStringLiteral("C:/state/console.log");
         const QStringList want{
-            "qemu-system-x86_64", "-name", "remora-guest", "-accel", "whpx,kernel-irqchip=off",
-            "-machine", "q35", "-cpu", "max", "-smp", "4", "-m", "6144", "-nodefaults",
+            "qemu-system-x86_64", "-name", "remora-guest", "-accel", "whpx",
+            "-machine", "q35", "-cpu", "max,vmx=off,svm=off", "-smp", "4", "-m", "6144",
+            "-nodefaults",
             "-no-user-config", "-display", "none", "-L", "C:/Remora/qemu/share",
             "-kernel", "C:/Remora/guest/vmlinuz", "-append", "root=/dev/vda rw",
             "-drive", "file=C:/state/system-overlay.qcow2,if=virtio,format=qcow2",
@@ -5927,15 +6312,33 @@ printf '%s\n' abc123
             "-serial", "file:C:/state/console.log", "-monitor", "none",
             "-qmp", "tcp:127.0.0.1:47021,server=on,wait=off"};
         QCOMPARE(buildGuestQemuArgv(g), want);
+        // The retry for a guest WHPX's own interrupt controller does not boot: QEMU's, and the
+        // CPU model as it was before, with nothing else changed.
+        g.qemuIrqchip = true;
+        QStringList fallback = want;
+        fallback[fallback.indexOf(QStringLiteral("-accel")) + 1] = "whpx,kernel-irqchip=off";
+        fallback[fallback.indexOf(QStringLiteral("-cpu")) + 1] = "max";
+        QCOMPARE(buildGuestQemuArgv(g), fallback);
         // KVM passes the CPU through; an initramfs, when an image ships one, is handed over.
+        // The retry is WHPX's alone.
         g.accel = QStringLiteral("kvm");
         g.initrd = QStringLiteral("/img/initramfs");
         const QStringList kvm = buildGuestQemuArgv(g);
         QVERIFY(kvm.join(' ').contains(QStringLiteral("-accel kvm -machine q35 -cpu host")));
         QVERIFY(kvm.join(' ').contains(QStringLiteral("-initrd /img/initramfs -append")));
 
+        g.accel = QStringLiteral("tcg");
+        const QStringList emulated = buildGuestQemuArgv(g);
+        QVERIFY(emulated.join(' ').contains(
+            QStringLiteral("-accel tcg,thread=multi -machine q35 -cpu max -smp")));
+
+        // The video prototype's QEMU keeps its own interrupt controller and CPU either way.
         g.accel = QStringLiteral("whpx");
         g.videoDisplay = QStringLiteral("sdl,gl=on");
+        const QStringList videoFallback = buildGuestQemuArgv(g);
+        QCOMPARE(videoFallback.value(videoFallback.indexOf(QStringLiteral("-accel")) + 1), "whpx");
+        QCOMPARE(videoFallback.value(videoFallback.indexOf(QStringLiteral("-cpu")) + 1), "host");
+        g.qemuIrqchip = false;
         const QStringList video = buildGuestQemuArgv(g);
         QCOMPARE(video.value(video.indexOf(QStringLiteral("-name")) + 1), "remora-guest-video");
         QCOMPARE(video.value(video.indexOf(QStringLiteral("-display")) + 1), "sdl,gl=on");
@@ -5977,6 +6380,11 @@ printf '%s\n' abc123
     // remote, reached by its reserved name, with adb on the loopback port QEMU forwards to the
     // one the profile publishes in the guest. Nowhere else does any of that change.
     void blankHostIsTheGuestWhereLocalDockerIsTheGuest() {
+        const std::optional<ManagedHost> before = managedHost(guestAlias());
+        const auto restore = qScopeGuard([&] {
+            forgetManagedHost(guestAlias());
+            if (before) registerManagedHost(*before);
+        });
         ManagedHost h;
         h.alias = guestAlias();
         h.user = QStringLiteral("remora");

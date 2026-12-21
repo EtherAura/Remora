@@ -56,6 +56,9 @@ struct State {
     int adbCount = kAdbCount;
     QString accel;
     QString imageSha;  // system.qcow2's, from the manifest the overlay was made against
+    // The imageSha that WHPX's own interrupt controller did not boot here and QEMU's did. A start
+    // of that image goes straight to QEMU's; another image, or a system reset, tries again.
+    QString qemuIrqchipFor;
     QString imageDir;
     QString qemuLog;
 };
@@ -74,6 +77,7 @@ State readState() {
     s.adbCount = o.value(QStringLiteral("adbCount")).toInt(kAdbCount);
     s.accel = o.value(QStringLiteral("accel")).toString();
     s.imageSha = o.value(QStringLiteral("imageSha")).toString();
+    s.qemuIrqchipFor = o.value(QStringLiteral("qemuIrqchipFor")).toString();
     s.imageDir = o.value(QStringLiteral("imageDir")).toString();
     s.qemuLog = o.value(QStringLiteral("qemuLog")).toString();
     return s;
@@ -88,6 +92,8 @@ bool writeState(const State &s) {
     o.insert(QStringLiteral("adbCount"), s.adbCount);
     o.insert(QStringLiteral("accel"), s.accel);
     o.insert(QStringLiteral("imageSha"), s.imageSha);
+    if (!s.qemuIrqchipFor.isEmpty())
+        o.insert(QStringLiteral("qemuIrqchipFor"), s.qemuIrqchipFor);
     o.insert(QStringLiteral("imageDir"), s.imageDir);
     o.insert(QStringLiteral("qemuLog"), s.qemuLog);
     QSaveFile f(path(QStringLiteral("state.json")));
@@ -173,6 +179,13 @@ QString missingGuestFile(const QString &img) {
 bool whpxUnavailable(const QString &qemuOutput) {
     return qemuOutput.contains(QLatin1String("No accelerator found")) ||
            qemuOutput.contains(QLatin1String("failed to initialize whpx"));
+}
+
+// The hypervisor itself is missing, which no choice of interrupt controller changes. QEMU reports
+// ENOSPC for it.
+bool whpxAbsent(const QString &qemuOutput) {
+    return qemuOutput.contains(QLatin1String("No accelerator found")) ||
+           qemuOutput.contains(QLatin1String("No space left on device"));
 }
 
 void say(const LineSink &log, const QString &text) {
@@ -379,7 +392,7 @@ bool GuestVm::isReady() {
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log) {
     // A failure records itself where it is made (failedAt); a start that gets through forgets
     // the last one.
-    const StepResult r = ensureRunning(rc, log, false);
+    const StepResult r = ensureRunning(rc, log, Retry{});
     if (r.ok) clearStartFailure();
     return r;
 }
@@ -440,7 +453,7 @@ QString guestStatusText(const GuestVm::Status &st, const QString &imageDir, cons
     return text;
 }
 
-StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave) {
+StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, Retry retry) {
     if (sp_.localOs() == LocalOs::Windows) {
         if (sp_.findExecutable(QStringLiteral("ssh")).isEmpty())
             return failedAt(kStepOpenSsh, QStringLiteral(
@@ -450,6 +463,10 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
     }
     State s = readState();
     Detached qemuProcess{s.pid, s.qemuLog};
+    // Set by the start below, and only for WHPX's own interrupt controller: how long that guest
+    // has to answer SSH before QEMU's is tried instead.
+    QDeadlineTimer hypervisorIrqchip(QDeadlineTimer::Forever);
+    bool onHypervisorIrqchip = false;
     if (qmp(s.qmpPort, nullptr, 1000)) {
         registerEndpoint(s);
         stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
@@ -601,7 +618,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         g.qemu = qemuProgram();
         g.firmwareDir = firmwareDir();
         g.accel = accel;
-        g.disableXsave = disableXsave;
+        g.disableXsave = retry.disableXsave;
+        if (!s.qemuIrqchipFor.isEmpty() && s.qemuIrqchipFor == s.imageSha) retry.qemuIrqchip = true;
+        g.qemuIrqchip = retry.qemuIrqchip;
         QMap<QString, QString> qemuEnv;
         if (videoPrototype()) {
 #ifdef Q_OS_WIN
@@ -630,8 +649,12 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         g.hostKey = QDir::toNativeSeparators(path(QStringLiteral("ssh_host_ed25519_key")));
         g.consoleLog = QDir::toNativeSeparators(path(QStringLiteral("console.log")));
 
+        onHypervisorIrqchip =
+            accel == QLatin1String("whpx") && !retry.qemuIrqchip && g.videoDisplay.isEmpty();
         say(log, QStringLiteral("starting Remora's Linux guest (%1, %2 MB, %3 CPUs)")
-                     .arg(accel)
+                     .arg(accel == QLatin1String("whpx") && retry.qemuIrqchip
+                              ? QStringLiteral("whpx with QEMU's interrupt controller")
+                              : accel)
                      .arg(g.memoryMb)
                      .arg(g.cpus));
         qemuProcess = sp_.spawnDetached(buildGuestQemuArgv(g), qemuEnv);
@@ -649,6 +672,13 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         sp_.waitMs(3000);
         if (!sp_.detachedAlive(qemuProcess)) {
             const QString why = sp_.readTail(qemuProcess.log, 6).trimmed();
+            // Its own interrupt controller is one more thing WHPX can refuse to set up.
+            if (onHypervisorIrqchip && !whpxAbsent(why)) {
+                say(log, QStringLiteral("QEMU could not start with the Windows hypervisor's "
+                                        "interrupt controller. Retrying with QEMU's."));
+                retry.qemuIrqchip = true;
+                return ensureRunning(rc, log, retry);
+            }
             if (whpxUnavailable(why)) return failedAt(kStepQemu, kWhpxMissing, why);
             if (why.contains(QLatin1String("failed to initialize kvm")))
                 return failedAt(kStepQemu,
@@ -689,6 +719,9 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
     const int budgetMs = startBudgetMs_ > 0 ? startBudgetMs_
                                             : (s.accel == QLatin1String("tcg") ? 900 : 180) * 1000;
     QDeadlineTimer deadline(budgetMs, Qt::PreciseTimer);
+    // Half the budget: boot to SSH is a small part of it, and a guest given up on too early
+    // runs on the slow interrupt controller for as long as this image is installed.
+    if (onHypervisorIrqchip) hypervisorIrqchip.setRemainingTime(budgetMs / 2, Qt::PreciseTimer);
     // The step a failure names: SSH until a probe has once reached a shell in the guest, Docker
     // after that.
     bool sshReached = false;
@@ -702,11 +735,15 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         }
         if (probe.rc == 0) {
             stepDone(log, kStepDocker);
+            if (retry.qemuIrqchip && s.qemuIrqchipFor != s.imageSha) {
+                s.qemuIrqchipFor = s.imageSha;
+                writeState(s);
+            }
             return StepResult::good(QStringLiteral("guest running (%1)").arg(s.accel));
         }
         if (s.accel == QLatin1String("whpx") &&
             guestXsaveInitPanicked(sp_.readTail(path(QStringLiteral("console.log")), 120))) {
-            if (disableXsave)
+            if (retry.disableXsave)
                 return failedAt(waiting(),
                                 QStringLiteral("the Linux guest still panicked during CPU "
                                                "initialization with XSAVE disabled"),
@@ -716,10 +753,21 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             // This panic occurs before the guest mounts its disks or starts the ACPI service.
             const StepResult stopped = stop({}, 1000);
             if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
-            return ensureRunning(rc, log, true);
+            retry.disableXsave = true;
+            return ensureRunning(rc, log, retry);
         }
         // A live QEMU can take longer to open or answer its monitor during startup.
-        if (!sp_.detachedAlive(qemuProcess) && !qmp(s.qmpPort, nullptr, 1000))
+        const bool gone = !sp_.detachedAlive(qemuProcess) && !qmp(s.qmpPort, nullptr, 1000);
+        if (onHypervisorIrqchip && !sshReached && (gone || hypervisorIrqchip.hasExpired())) {
+            say(log, QStringLiteral("The Linux guest did not start with the Windows hypervisor's "
+                                    "interrupt controller. Retrying with QEMU's."));
+            // A guest that is only slow may have its disks mounted: give it time to power down.
+            const StepResult stopped = stop({}, 5000);
+            if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
+            retry.qemuIrqchip = true;
+            return ensureRunning(rc, log, retry);
+        }
+        if (gone)
             return failedAt(waiting(), QStringLiteral("the guest stopped while booting"),
                             bootLogs());
         sp_.waitMs(qMin(2000, int(deadline.remainingTime())));
@@ -819,6 +867,7 @@ StepResult GuestVm::resetSystem(const LineSink &log) {
     QFile::remove(path(QStringLiteral("system-overlay.qcow2")));
     State s = readState();
     s.imageSha.clear();
+    s.qemuIrqchipFor.clear();
     writeState(s);
     return StepResult::good(QStringLiteral("guest system reset; the next start boots the shipped "
                                            "image, and the data disk is kept"));

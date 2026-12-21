@@ -231,10 +231,12 @@ std::optional<QByteArray> amendSessionRequest(const QByteArray &afterHello,
     QStringList lines =
         QString::fromUtf8(afterHello.mid(4, optLen)).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     QString asked = QStringLiteral("h264");  // the agent's default
+    QString encoder;  // the agent keeps the last of each option, and reads an empty one as unset
     for (const QString &l : lines) {
-        if (l.startsWith(QLatin1String("video_encoder="))) return afterHello;  // the client chose
+        if (l.startsWith(QLatin1String("video_encoder="))) encoder = l.mid(14);
         if (l.startsWith(QLatin1String("video_codec="))) asked = l.mid(12);
     }
+    if (!encoder.isEmpty()) return afterHello;  // the client chose
     const auto video = choose ? choose(asked) : std::nullopt;
     if (!video) return afterHello;
     lines.removeIf([](const QString &l) { return l.startsWith(QLatin1String("video_codec=")); });

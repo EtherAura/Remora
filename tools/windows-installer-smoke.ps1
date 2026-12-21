@@ -494,6 +494,9 @@ Invoke-Stage 'guest-start' {
     $script:firstPid = Get-Field (Get-GuestState) 'pid'
     # Issue #7's recovery: the WHPX boot that panicked in XSAVE setup and was retried without it.
     $receipt.versions.xsaveFallback = [bool]($r.Err -match 'XSAVE disabled')
+    # The start WHPX's own interrupt controller did not boot and QEMU's did. Android runs on it
+    # and phone sessions are slow, so a host that takes it is one to look at.
+    $receipt.versions.qemuIrqchipFallback = [bool]($r.Err -match "Retrying with QEMU's")
     $receipt.versions.guestImage = ((Get-Content -LiteralPath (Join-Path $InstallDir 'guest\manifest.txt') -TotalCount 1)).Trim()
     "running ($Accel) in $($r.Seconds) s, QEMU pid $script:firstPid"
 }

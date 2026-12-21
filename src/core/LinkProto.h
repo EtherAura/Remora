@@ -9,9 +9,12 @@
 // The link: how a paired phone reaches this computer (docs/PHONE_APP.md §2,
 // docs/LINK_PROTOCOL.md). TLS with both certificates pinned by fingerprint; inside it, one short
 // request per connection — pair, list the sources, or connect to one — after which a connected
-// connection carries protocol v3 to the source's agent, byte for byte but for one amendment: the
-// video encoder of an Android session request (amendSessionRequest). Pure: bytes and strings in
-// and out; sockets and certificates live in the engine.
+// connection carries protocol v3 to the source's agent, byte for byte but for two amendments to an
+// Android session's control connection: the video encoder of its session request, and, when that
+// encoder has a largest side, the display fit — a new_display in the request and every later
+// RESIZE record asked past that side are scaled down to it (amendSessionRequest, fitDisplay,
+// fitResizeRecord). Pure: bytes and strings in and out; sockets and certificates live in the
+// engine.
 
 namespace remora::link {
 

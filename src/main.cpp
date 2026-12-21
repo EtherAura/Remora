@@ -32,6 +32,7 @@
 #include "core/Gating.h"
 #include "core/HostAgentAddress.h"
 #include "core/ImageBuild.h"
+#include "core/ManagedHost.h"
 #include "core/Parsers.h"
 #include "core/Prereqs.h"
 #include "core/QrCode.h"
@@ -1362,6 +1363,22 @@ static int cmdApp(const QStringList &a) {
 //   forget <name>      unpair one
 static QString hostAgentSocketPath() { return hostAgentAddress(); }
 
+// A CLI-only Windows install can have a running Android device before remorarc exists.
+// Check the starter container itself: an adb device on the same forwarded port could be
+// a different profile left on the guest disk. Never start or wake anything for discovery.
+static QStringList linkProfiles(Spawner &sp) {
+    return linkInstances(defaultRemorarcPath(), [&sp](const QString &container) {
+        if (!GuestVm(sp).status().running) return false;
+        // The guest may have picked new ports since the link service started.
+        GuestVm::registerFromState();
+        const QString inspect =
+            QStringLiteral("docker inspect -f '{{.State.Running}} {{.State.Paused}}' %1")
+                .arg(shellQuote(container));
+        const ProcResult state = sp.runTimed(Spawner::sshArgv(guestAlias(), inspect), 3000);
+        return state.rc == 0 && state.out.trimmed() == QLatin1String("true false");
+    });
+}
+
 // A profile's adb target with its device answering, as `connect` resolves it — or empty with the
 // reason. With `connect`, adb is linked to it first, as `remora shell` does.
 static QString linkAdbTarget(const QString &inst, Spawner &sp, bool connect, QString *err) {
@@ -1369,7 +1386,8 @@ static QString linkAdbTarget(const QString &inst, Spawner &sp, bool connect, QSt
     const QString target = resolveAdbTarget(sp, makeContext(cfg, inferBackend(cfg)), err);
     if (target.isEmpty()) return {};
     if (connect) sp.run({"adb", "connect", target}, {}, {});
-    if (sp.run({"adb", "-s", target, "get-state"}, {}, {}).out.trimmed() != QLatin1String("device")) {
+    const ProcResult state = sp.run({"adb", "-s", target, "get-state"}, {}, {});
+    if (state.rc != 0 || state.out.trimmed() != QLatin1String("device")) {
         *err = QStringLiteral("%1 is not running").arg(inst);
         return {};
     }
@@ -1423,7 +1441,7 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             if (link::connectHostAgent(&probe, socket, start))
                 list << link::Source{link::kComputerSourceId,
                                      QSysInfo::machineHostName(), QStringLiteral("computer")};
-            for (const QString &inst : listInstances(defaultRemorarcPath())) {
+            for (const QString &inst : linkProfiles(*sp)) {
                 QString e;
                 // Connecting, not just asking: adb forgets a device across its own restarts, and
                 // a running instance must not drop off a phone's list for that.
@@ -1433,7 +1451,7 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             return list;
         };
         sources.adbTarget = [sp](const QString &inst, QString *e) {
-            if (!listInstances(defaultRemorarcPath()).contains(inst)) {
+            if (!linkProfiles(*sp).contains(inst)) {
                 *e = QStringLiteral("no profile %1").arg(inst);
                 return QString();
             }
@@ -1447,11 +1465,11 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
             const QString key = inst + QLatin1Char('\n') + codec;
             if (const auto it = chosen->constFind(key); it != chosen->constEnd()) return *it;
             std::optional<link::SessionVideo> video;
-            if (listInstances(defaultRemorarcPath()).contains(inst)) {
+            if (linkProfiles(*sp).contains(inst)) {
                 RemoraConfig cfg = loadInstance(defaultRemorarcPath(), inst);
                 cfg.mirror.videoCodec = codec;
                 cfg.mirror.fullscreenSeparateDisplay = true;
-                const Backend b = effectiveBackend(inferBackend(cfg));
+                const Backend b = inferBackend(cfg);
                 RunContext ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
                 if (learnImageRoot(*sp, ctx.rc))  // a pin the registry does not know (remora-3czv)
                     ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
