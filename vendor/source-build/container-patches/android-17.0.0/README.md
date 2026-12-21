@@ -27,9 +27,10 @@ so a patch here must not change what a real boot does. Two mechanisms keep it th
 - **`/dev/.remora-container`**, a file the container's first stage creates in the container's own
   `/dev`. Everything else keys off it: libselinux's short-circuits, minijail's seccomp skip, the
   libvintf kernel-mismatch tolerance, the binder SID overrides in libbinder, libhwbinder and
-  hwservicemanager, netd's and the BPF loader's tolerances, clat's permission check, the
+  hwservicemanager, netd's and NetBpfLoad's tolerances, clat's permission check, the
   mirror-display secure upgrade, the SurfaceView secure-flag bypass (in `vendor/source-patches`),
-  the Trust warning defaults, and init's `/proc/self/cmdline` boot args. A file rather than an
+  the software display copy, SwiftShader worker tuning, the Trust warning defaults,
+  and init's `/proc/self/cmdline` boot args. A file rather than an
   environment variable, so a process `docker exec` starts sees it too. Nothing on a real boot
   creates it.
 
@@ -42,6 +43,13 @@ Not yet gated, because a file in `rootdir/` cannot test a marker: `init.rc`'s `r
 exec and missing `fusectl` mount, `ueventd.rc`'s removed `input` stanza, and the sysrq/modprobe
 writes `vendor/source-patches/system-core-a17` drops. The PC's vendor half restores what a real
 boot needs from its own rc files.
+
+Tolerant, so not gated: four patches only tolerate an error that does not occur on a real boot,
+so they test no marker. `system/apex` 0001 has apexd create a missing loop node (and
+`/dev/block`) itself instead of waiting for ueventd; `system/bpf` 0001 stops `vendorBpfLoader`
+from exiting the BPF loader after a failure it has already logged; `system/vold` 0001 ignores a
+failed project-quota `ioctl`; `frameworks/base` 0001 logs a failed `ProcessList` process-group
+(cgroup) creation instead of asserting `system_server` to death. They apply on every boot.
 
 ## What each patch does
 
@@ -59,10 +67,11 @@ boot needs from its own rc files.
 | `packages/modules/Connectivity` | `NetBpfLoad` proc-write / progId checks non-fatal; `ClatCoordinator::verifyClatPerms()` `abort()` → log (clat 464xlat BPF maps aren't pinned in the container, which has no NAT64) |
 | `packages/modules/Telephony` | `framework-telecom` `min_sdk_version` 37 → 36 so `derive_classpath` keeps it on the runtime BOOTCLASSPATH at device SDK 36, matching the build boot image (49 == 49) — otherwise `boot.art` component layout mismatches and zygote dies |
 | `frameworks/av` | bring back OMX; `SoftAVCEnc` build flags; the software-renderer colour-format workaround for Mesa video playback |
-| `frameworks/native` | (0) binder boot fixes in `libbinder`. (1) SurfaceFlinger skips an invalid HWC colour mode (`-22`) instead of failing on it. (2) SurfaceFlinger marks the mirror agent's capture displays — `remora-mirror` and `remora-display` — secure, so protected (Widevine/HDCP) layers composite into the capture instead of blanking to black; DRM video otherwise plays on the secure primary display and shows black in the mirror. The agent runs as `shell` and cannot request `VIRTUAL_DISPLAY_FLAG_SECURE` itself, and the container has no real external output to protect (bd remora-wes). (3)–(6) the mirror path in SurfaceFlinger. **0007** limits libbinder's SID overrides and **0008** the secure upgrade to the container |
-| `frameworks/base` | `ProcessList` cgroup write tolerance |
+| `frameworks/native` | (0) binder boot fixes in `libbinder`. (1) SurfaceFlinger skips an invalid HWC colour mode (`-22`) instead of failing on it. (2) SurfaceFlinger marks the mirror agent's capture displays — `remora-mirror` and `remora-display` — secure, so protected (Widevine/HDCP) layers composite into the capture instead of blanking to black; DRM video otherwise plays on the secure primary display and shows black in the mirror. The agent runs as `shell` and cannot request `VIRTUAL_DISPLAY_FLAG_SECURE` itself, and the container has no real external output to protect (bd remora-wes). (3)–(6) the mirror path in SurfaceFlinger. **0007** limits libbinder's SID overrides and **0008** the secure upgrade to the container. **0009** copies a single opaque, untransformed software layer directly to the phone display's CPU-readable buffer when both fences are ready. |
+| `frameworks/base` | `ProcessList` cgroup write tolerance. After boot, apps in software containers default to Skia Vulkan. HWUI lets the display queue replace pending frames and waits for the CPU renderer where Android would otherwise import or export a sync file. |
 | `build/make` | keep `framework-telecom` on the bootclasspath as a platform `/system` jar (`default_art_config.mk` `RELEASE_TELECOM_MAINLINE_MODULE` else-branch) — `SystemServiceRegistry` hard-references `TelecomManager`, which lives only in that jar |
 | `build/release` | cp2a: disable `require_gralloc4_or_newer`, so SurfaceFlinger keeps the gralloc 2 mapper the image's gralloc modules implement |
+| `external/swiftshader` | In software containers, expose the graphics and upload queues Android 17 HWUI needs. With at most eight logical CPUs, shorten idle worker spins to let the compositor and encoder run. A binary semaphore releases its lock while it waits: with two queues the signal can come from the other queue's thread after the wait began, and SurfaceFlinger stalled at boot. This one is not gated, because with one queue the wait never starts before its signal. |
 | `external/v4l2_codec2` | the Remora changes the `c2-va` VAAPI Codec2 component builds against: **0001** squashes the `VideoEncoder::handlesInputFormatConversion` hook for the HEVC encoder path (the compile blocker without it), decoder CPU_READ linear gralloc, `DecodeComponent` configUpdate picture-size and the `EncodeComponent` max-fps drop onto A17's 26Q2 base; **0002** declares AVC levels 5.2–6.2 so a full-resolution AVC encode configures; **0003** completes a skipped frame's work (`FLAG_DROP_FRAME` on `kAborted`) so it cannot stall the input pipeline |
 | `external/libchrome` | put `hardware/remora/c2-va` back on libchrome's visibility list (A16 had it, A17 dropped it) — without it the build fails before `c2-va` emits a module |
 | `lineage-sdk` | the LineageOS SDK against an AOSP 17 base: `LineageSettingsProvider` constants A17 removed, `LockSettings` visibility, and a `LineagePartsPreference` whose part is absent now removes its row instead of crashing the whole Settings screen |

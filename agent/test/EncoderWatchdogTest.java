@@ -166,7 +166,93 @@ public final class EncoderWatchdogTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void inputModes() {
+        String avc = "c2.android.avc.encoder", hardware = "c2.remora.vaapi.avc.encoder";
+        EncoderWatchdog w = new EncoderWatchdog(true);
+        assert EncoderInputMode.select(w, avc, true, 0) == EncoderInputMode.LATEST;
+        assert EncoderInputMode.LATEST.maxInFlight == 1;
+        assert EncoderInputMode.select(w, avc, false, 0) == EncoderInputMode.PROBE;
+        assert EncoderInputMode.select(w, avc, true, 30) == EncoderInputMode.PROBE;
+        assert EncoderInputMode.select(w, hardware, true, 0) == EncoderInputMode.PROBE;
+        w.start(0);
+        w.onInput(500);
+        w.onOutput();
+        // Reflow after a successful start, then a failure requiring a direct retry.
+        assert EncoderInputMode.select(w, avc, true, 0) == EncoderInputMode.LATEST;
+        assert EncoderInputMode.select(w, hardware, true, 0) == EncoderInputMode.DIRECT;
+        w.onRetry();
+        assert EncoderInputMode.select(w, avc, true, 0) == EncoderInputMode.DIRECT;
+        assert w.pending();
+    }
+
+    private static void cpuFrames() throws InterruptedException {
+        CpuFrameInput input = new CpuFrameInput();
+        assert input.next(100) == CpuFrameInput.NO_FRAME;
+        int first = input.writable();
+        input.publish(1);
+        assert input.next(100) == 1;
+        assert input.readable() == first;
+
+        // The consumer can be busy in x264 for many refreshes. Its picture stays
+        // untouched and only the last complete conversion survives the stall.
+        int latest = -1;
+        for (int i = 2; i <= 100; ++i) {
+            latest = input.writable();
+            assert latest != first;
+            input.publish(i);
+        }
+        int inProgress = input.writable();
+        assert input.next(100) == 100;
+        assert input.readable() == latest;
+        assert inProgress == input.writable() && inProgress != latest;
+        // An ImageReader notification with no image publishes nothing.
+        assert input.next(100) == CpuFrameInput.NO_FRAME;
+        input.publish(101);
+        assert input.next(100) == 101;
+        assert input.readable() == inProgress;
+        // A stopped display is encoded again from the picture the consumer still holds.
+        input.publish(102);
+        assert input.next(1) == 102;
+        int held = input.readable();
+        assert input.next(1) == CpuFrameInput.NO_FRAME;
+        assert input.readable() == held && input.writable() != held;
+
+        // Race producer and consumer without a lock around the simulated pixel access.
+        long[] pixels = new long[3];
+        Thread producer = new Thread(() -> {
+            for (int i = 1; i <= 20000; ++i) {
+                pixels[input.writable()] = i;
+                input.publish(i);
+            }
+        });
+        producer.start();
+        long last = 0;
+        while (last != 20000) {
+            long pts = input.next(100);
+            if (pts == CpuFrameInput.NO_FRAME) {
+                if (producer.isAlive()) continue;
+                pts = input.next(100);
+                if (pts == CpuFrameInput.NO_FRAME) throw new AssertionError("lost the last picture");
+            }
+            assert pts > last;
+            assert pixels[input.readable()] == pts;
+            last = pts;
+        }
+        producer.join();
+
+        RuntimeException failure = new IllegalStateException("conversion failed");
+        input.fail(failure);
+        try {
+            input.next(100);
+            throw new AssertionError("lost producer failure");
+        } catch (RuntimeException e) {
+            assert e == failure;
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        cpuFrames();
+        inputModes();
         coldStartAndSilentFallback();
         startupErrors();
         delayedAndWarmOutput();

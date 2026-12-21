@@ -1,0 +1,32 @@
+From: Remora <remora@localhost>
+Subject: [PATCH] SwiftShader: provide the upload queue for software HWUI
+
+diff --git a/src/Vulkan/VkPhysicalDevice.cpp b/src/Vulkan/VkPhysicalDevice.cpp
+--- a/src/Vulkan/VkPhysicalDevice.cpp
++++ b/src/Vulkan/VkPhysicalDevice.cpp
+@@ -24,6 +24,8 @@
+ 
+ #ifdef __ANDROID__
+ #	include <android/hardware_buffer.h>
++#	include <sys/system_properties.h>
++#	include <unistd.h>
+ #endif
+ 
+ namespace vk {
+@@ -2589,6 +2591,16 @@
+ 	properties.minImageTransferGranularity.height = 1;
+ 	properties.minImageTransferGranularity.depth = 1;
+ 	properties.queueCount = 1;
++#ifdef __ANDROID__
++	// Android 17 HWUI uses a second queue for hardware bitmap uploads.
++	// Device already allocates a worker for each queue the client requests.
++	char mode[PROP_VALUE_MAX] = {};
++	__system_property_get("ro.boot.remora_gpu_mode", mode);
++	if(std::strcmp(mode, "guest") == 0 && access("/dev/.remora-container", F_OK) == 0)
++	{
++		properties.queueCount = 2;
++	}
++#endif
+ 	properties.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+ 	properties.timestampValidBits = 64;
+ 

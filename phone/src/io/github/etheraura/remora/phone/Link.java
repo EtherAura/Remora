@@ -210,6 +210,8 @@ final class Link {
 
     /** TLS to the first of the host's addresses that answers, pinned to its fingerprint. */
     private static SSLSocket open(Context c, Host host) throws IOException {
+        // A background refresh or a new video connection can outlive the last UI check.
+        if (!NetworkActivity.allowed(c)) throw new IOException(NetworkActivity.EXPLANATION);
         IOException last = null;
         for (String address : host.addresses) {
             int colon = address.lastIndexOf(':');
