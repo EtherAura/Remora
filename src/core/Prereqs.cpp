@@ -68,7 +68,8 @@ static QString dockerImageStoreLabel(const DockerImageStore &s) {
 
 QVector<PrereqResult> checkReadiness(Backend target, const HostCapabilities &caps, bool gpuHost,
                                      bool macvlan, bool sharedInputs, bool needsAshmem,
-                                     const QStringList &bareOnlyRequested) {
+                                     const QStringList &bareOnlyRequested,
+                                     const QStringList &roOverrides) {
     QVector<PrereqResult> out;
     const auto add = [&](const QString &key, const QString &label, bool ok, const QString &remedy,
                          const QString &severity = QStringLiteral("required")) {
@@ -91,6 +92,11 @@ QVector<PrereqResult> checkReadiness(Backend target, const HostCapabilities &cap
     // No mirror-client prereq: the client lives inside the remora binary, and its device half is
     // the agent the image bakes — an image without it gets the client's own refusal at connect,
     // where the deployed image is known.
+
+    // A profile fact on every target, like bare_only_gpu below: `up` refuses it at preflight, so
+    // `check` says so first, with the same words.
+    if (const QString ro = roOverridesRefusal(roOverrides); !ro.isEmpty())
+        add("ro_overrides", "ro_overrides entries are name=value without a leading ro.", false, ro);
 
     if (target == Backend::Bare && caps.localOs != LocalOs::Unix) {
         // The probe did not scan a local Docker host on this client.

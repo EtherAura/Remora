@@ -74,7 +74,7 @@ Profiles created in the workspace get their own `container_name`, `data_dir`
 | `max_fps` | unset, or 60 when `fps` is above 60 | cap on the mirror encoder's frame rate |
 | `timezone` | the host's zone | IANA zone for Android |
 | `use_memfd` | true | use memfd for shared memory |
-| `ro_overrides` | none | `key=value` entries passed to Android as `androidboot.ro.<key>=<value>`, each of which sets `ro.<key>` over the image's own value. Applied when the container is created |
+| `ro_overrides` | none | `key=value` entries passed to Android as `androidboot.ro.<key>=<value>`, each of which sets `ro.<key>` over the image's own value. Applied when the container is created. Give the key without its `ro.`: write `secure=0`, not `ro.secure=0`. Android would ignore or misapply an entry with no `=`, an empty key, or a key that starts with `ro.`, so `remora up` refuses such a profile, and `remora plan` and `remora check` say which entry is wrong and how to write it |
 | `auto_sleep_minutes` | off | freeze the device after this long with no mirror attached. Enforced by `remora auto-sleep` |
 
 ## GPU

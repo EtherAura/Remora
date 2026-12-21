@@ -24,6 +24,13 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - A failed app export no longer leaves a partial set of APKs for import. Any previous backup
   of that app stays intact.
 - App transfers now stop if the ADB state check fails or times out, even if it printed `device`.
+- Remora now refuses malformed read-only property overrides (`ro_overrides`) instead of passing
+  on entries Android would silently ignore or misapply: an entry with no `=` (`secure`), with
+  no name (`=1`), or with the full property name (`ro.secure=0`). Deploying, `remora plan`,
+  `remora check` and the app's readiness panel name each such entry and how to write it.
+- The Image page's description of the `no_lineage_sepolicy` source patch no longer says the
+  LineageOS SELinux policy is unnecessary. SELinux is off only inside a container, so an
+  installed system still needs that policy.
 
 ## [2026.12.6] - 2026-12-19
 

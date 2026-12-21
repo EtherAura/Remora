@@ -679,7 +679,7 @@ QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
          checkReadiness(backend, caps, ctx.rc.gpuMode == GpuMode::Host,
                         ctx.rc.networkMode == QLatin1String("macvlan"),
                         !ctx.rc.sharedInputs.isEmpty(), releaseNeedsAshmem(ctx.rc.androidVersion),
-                        ctx.rc.bareOnlyRequested))
+                        ctx.rc.bareOnlyRequested, ctx.rc.roOverrides))
         ts << formatPrereqRow(r) << "\n";
 
     ts << "\n## versions\n"

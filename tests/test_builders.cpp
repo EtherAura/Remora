@@ -3643,6 +3643,69 @@ private slots:
         }
     }
 
+    // The source-patches README records the two sets ADR-0003's review found and how each one
+    // stands: surfaceview_secure tests the marker at run time, no_lineage_sepolicy empties a build
+    // input for every image, so it has no gate and the installed target is owed that policy. A
+    // README that drops either name, a surfaceview refresh that lost its gate, or a sepolicy
+    // patch that gains a marker line (and so reads as gated when nothing can gate it) fails here.
+    void reviewedSourcePatchSetsAreNamedWithTheirGates() {
+        const QString marker = QStringLiteral("/dev/.remora-container");
+        const QString define = QStringLiteral("REMORA_CONTAINER");
+        const QString sp = sourcePath(QStringLiteral("vendor")) + QStringLiteral("/source-patches/");
+        auto read = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(f.readAll())
+                                                                 : QString();
+        };
+
+        const QString readme = read(sp + QStringLiteral("README.md"));
+        QVERIFY2(!readme.isEmpty(), qPrintable(QStringLiteral("no README in ") + sp));
+        static const QRegularExpression kBlank(QStringLiteral("\\n[ \\t]*\\n"));
+        QString paragraph;
+        for (const QString &p : readme.split(kBlank))
+            if (p.simplified().startsWith(QStringLiteral("Reviewed for the installed target "
+                                                         "(ADR-0003)")))
+                paragraph = p.simplified();
+        QVERIFY2(!paragraph.isEmpty(), "source-patches README lost its ADR-0003 review paragraph");
+
+        struct Reviewed {
+            QString key, dir, file;
+        };
+        const QList<Reviewed> sets{
+            {QStringLiteral("surfaceview_secure"), QStringLiteral("frameworks-base"),
+             QStringLiteral("0001-surfaceview-ignore-secure.patch")},
+            {QStringLiteral("no_lineage_sepolicy"), QStringLiteral("device-lineage-sepolicy"),
+             QStringLiteral("no-lineage-sepolicy.patch")},
+        };
+        for (const Reviewed &r : sets) {
+            QVERIFY2(paragraph.contains(QLatin1Char('`') + r.key + QLatin1Char('`')),
+                     qPrintable(QStringLiteral("README review paragraph does not name `%1`")
+                                    .arg(r.key)));
+            bool registered = false;
+            for (const SourcePatch &p : sourcePatches())
+                registered |= p.key == r.key && p.dir == r.dir && p.patches.contains(r.file);
+            QVERIFY2(registered, qPrintable(QStringLiteral("no registry entry %1 applying %2/%3")
+                                                .arg(r.key, r.dir, r.file)));
+        }
+
+        const QString surface =
+            read(sp + QStringLiteral("frameworks-base-a17/0001-surfaceview-ignore-secure.patch"));
+        QVERIFY2(!surface.isEmpty(), "frameworks-base-a17 surfaceview patch missing or empty");
+        QVERIFY2(addedLinesCarry(surface, marker),
+                 "frameworks-base-a17 surfaceview patch lost its container gate (ADR-0003)");
+
+        const QString sepolicy =
+            read(sp + QStringLiteral("device-lineage-sepolicy/no-lineage-sepolicy.patch"));
+        QVERIFY2(!sepolicy.isEmpty(), "no-lineage-sepolicy.patch missing or empty");
+        for (const QString &m : {marker, define})
+            QVERIFY2(!addedLinesCarry(sepolicy, m),
+                     qPrintable(QStringLiteral("no-lineage-sepolicy.patch now adds a line naming "
+                                               "%1, but a build-time change cannot be gated")
+                                    .arg(m)));
+        QVERIFY2(!sepolicy.contains(QStringLiteral("sepolicy.mk.orig")),
+                 "no-lineage-sepolicy.patch names sepolicy.mk.orig, which nothing creates");
+    }
+
     // Every emitted command must be a BALANCED shell compound. The guards here nest several
     // brace groups deep, and a substring assertion happily passes while the shell is unparseable
     // — which shipped once: adding the SKIP guard left one '{' unclosed in both apply branches,

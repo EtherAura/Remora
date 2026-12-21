@@ -15,3 +15,11 @@ Each `<project-flat>/` holds patches for one repo project (path with `/`→`-`):
 A `<project-flat>-a<N>/` directory, when it has content, replaces the shared one for
 Android `<N>`. A `SKIP` file in it means that release needs nothing from the series
 (its changes are already in the base), and the patch is not offered there.
+
+Reviewed for the installed target (ADR-0003): two sets here change behaviour that a
+real boot must not inherit from the container. `surfaceview_secure`
+(`frameworks-base-a17/`) is gated: it ignores a SurfaceView's secure flag only when
+`/dev/.remora-container` exists. `no_lineage_sepolicy` is not gated and cannot be: it
+empties the LineageOS sepolicy at build time, so every image ships without it. Inside
+a container SELinux is off and nothing is lost; an installed boot enforces SELinux and
+is still owed that policy.

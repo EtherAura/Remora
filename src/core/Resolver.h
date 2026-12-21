@@ -42,6 +42,13 @@ void buildOnTheDockerHost(ResolvedConfig &r, const RemoraConfig &c);
 // bareOnlyRequested) is.
 QString bareOnlyFeaturesRefusal(const QStringList &requested);
 
+// The refusal for ro_overrides entries Android would not apply as written, worded once for
+// preflight, check and plan. Each entry becomes androidboot.ro.<entry>, and init sets ro.<key> only
+// from a "key=value" with a key: an entry with no '=' is skipped, an empty key sets "ro.", and a
+// key that already starts with "ro." sets ro.ro.<...>, which nothing reads — all without a word.
+// Names each such entry and how to write it; empty when `entries` is empty or all well-formed.
+QString roOverridesRefusal(const QStringList &entries);
+
 // The host-encoder socket pair for a container NAME. Shared by the resolver (which pins the
 // paths into the resolved config) and the teardown reap (which has only the name — a conflict
 // takeover stops a container whose profile it cannot resolve), so the two can never disagree

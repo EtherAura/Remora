@@ -763,6 +763,40 @@ QString bareOnlyFeaturesRefusal(const QStringList &requested) {
              }());
 }
 
+QString roOverridesRefusal(const QStringList &entries) {
+    static const QLatin1String ro("ro.");
+    QStringList bad;
+    for (const QString &entry : entries) {
+        const qsizetype eq = entry.indexOf(QLatin1Char('='));
+        const QString key = eq < 0 ? entry : entry.left(eq);
+        QString why;
+        if (eq < 0)
+            why = QStringLiteral("has no '=', so Android skips it");
+        else if (key.isEmpty())
+            why = QStringLiteral("names no property, so it would set one called just \"ro.\"");
+        else if (key.startsWith(ro))
+            why = QStringLiteral("already starts with ro., which Remora adds itself, so it would "
+                                 "set ro.%1, which nothing reads").arg(key);
+        else
+            continue;
+        // The entry as it should have been written: the name without any ro. prefix, then a value.
+        QString name = key;
+        while (name.startsWith(ro)) name.remove(0, ro.size());
+        const QString fixed =
+            (name.isEmpty() ? QStringLiteral("<name>") : name) + QLatin1Char('=') +
+            (eq < 0 ? QStringLiteral("<value>") : entry.mid(eq + 1));
+        // One multi-argument arg(): an entry holding "%2" must not be substituted into.
+        bad << QStringLiteral("'%1' %2: write %3").arg(entry, why, fixed);
+    }
+    if (bad.isEmpty()) return QString();
+    return QStringLiteral(
+               "ro_overrides has entries Android would not apply as written — each must be "
+               "name=value, with the property name given without its leading ro.: %1. Fix them in "
+               "the \"ro overrides\" field under System properties, or in ro_overrides= in the "
+               "profile's remorarc section.")
+        .arg(bad.join(QStringLiteral("; ")));
+}
+
 QString hostEncodeFrameSocketDirFor(const QString &containerName) {
     // A DIRECTORY, because the composer reaches this socket through a bind mount and the encoder
     // recreates the socket INODE every time it restarts (bd remora-emoe phase 2). Binding the file

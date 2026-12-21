@@ -1576,6 +1576,124 @@ private slots:
                      .key.isEmpty());
     }
 
+    // bd remora-9roj.6 — each ro_overrides entry becomes androidboot.ro.<entry>, and init sets
+    // ro.<key> only from "key=value" with a key. Every other shape is refused by name, with the
+    // entry as it should have been written.
+    void roOverridesRefusalNamesEachMalformedEntry_data() {
+        QTest::addColumn<QString>("entry");
+        QTest::addColumn<QString>("fix");
+        QTest::newRow("no '='") << QStringLiteral("secure") << QStringLiteral("write secure=<value>");
+        QTest::newRow("empty key") << QStringLiteral("=1") << QStringLiteral("write <name>=1");
+        QTest::newRow("full property name")
+            << QStringLiteral("ro.secure=0") << QStringLiteral("write secure=0");
+        // The shapes the three combine into: the fix never keeps a ro. prefix or drops a value.
+        QTest::newRow("full name, no '='")
+            << QStringLiteral("ro.secure") << QStringLiteral("write secure=<value>");
+        QTest::newRow("prefix twice")
+            << QStringLiteral("ro.ro.secure=0") << QStringLiteral("write secure=0");
+        QTest::newRow("prefix alone") << QStringLiteral("ro.=1") << QStringLiteral("write <name>=1");
+        QTest::newRow("empty entry") << QString() << QStringLiteral("write <name>=<value>");
+        QTest::newRow("bare '='") << QStringLiteral("=") << QStringLiteral("write <name>=");
+        // An entry that looks like a placeholder is quoted as written, never substituted into.
+        QTest::newRow("percent") << QStringLiteral("%2") << QStringLiteral("write %2=<value>");
+    }
+    void roOverridesRefusalNamesEachMalformedEntry() {
+        QFETCH(QString, entry);
+        QFETCH(QString, fix);
+        const QString said = roOverridesRefusal({entry});
+        QVERIFY2(said.contains(QLatin1Char('\'') + entry + QLatin1Char('\'')), qPrintable(said));
+        QVERIFY2(said.contains(fix), qPrintable(said));
+        QVERIFY2(said.contains(QStringLiteral("ro_overrides")), qPrintable(said));
+        // Alongside good entries it names only the bad one.
+        const QString mixed =
+            roOverridesRefusal({QStringLiteral("first_api_level=25"), entry, QStringLiteral("a=b")});
+        QVERIFY2(mixed.contains(QLatin1Char('\'') + entry + QLatin1Char('\'')), qPrintable(mixed));
+        QVERIFY2(!mixed.contains(QStringLiteral("'first_api_level=25'")), qPrintable(mixed));
+        QVERIFY2(!mixed.contains(QStringLiteral("'a=b'")), qPrintable(mixed));
+    }
+
+    void roOverridesRefusalNamesEveryBadEntryAtOnce() {
+        const QString said = roOverridesRefusal(
+            {QStringLiteral("secure"), QStringLiteral("=1"), QStringLiteral("ro.secure=0")});
+        QVERIFY2(said.contains(QStringLiteral("'secure'")), qPrintable(said));
+        QVERIFY2(said.contains(QStringLiteral("'=1'")), qPrintable(said));
+        QVERIFY2(said.contains(QStringLiteral("'ro.secure=0'")), qPrintable(said));
+        // …and says what the full-name one would have set.
+        QVERIFY2(said.contains(QStringLiteral("ro.ro.secure")), qPrintable(said));
+    }
+
+    void roOverridesRefusalPassesWellFormedEntries_data() {
+        QTest::addColumn<QStringList>("entries");
+        QTest::newRow("empty list") << QStringList();
+        QTest::newRow("secure=0") << QStringList{QStringLiteral("secure=0")};
+        // Only the FIRST '=' splits: the value may hold more.
+        QTest::newRow("a=b=c") << QStringList{QStringLiteral("a=b=c")};
+        QTest::newRow("dotted name") << QStringList{QStringLiteral("product.first_api_level=25")};
+        // Names that contain "ro" without starting with the "ro." prefix are their own names.
+        QTest::newRow("rosecure=0") << QStringList{QStringLiteral("rosecure=0")};
+        QTest::newRow("ro=1") << QStringList{QStringLiteral("ro=1")};
+        QTest::newRow("build.ro.x=1") << QStringList{QStringLiteral("build.ro.x=1")};
+        // An empty value is a value: init sets the property to "".
+        QTest::newRow("empty value") << QStringList{QStringLiteral("secure=")};
+        QTest::newRow("value with ro.") << QStringList{QStringLiteral("x=ro.secure")};
+        QTest::newRow("several")
+            << QStringList{QStringLiteral("secure=0"), QStringLiteral("debuggable=1")};
+    }
+    void roOverridesRefusalPassesWellFormedEntries() {
+        QFETCH(QStringList, entries);
+        QCOMPARE(roOverridesRefusal(entries), QString());
+    }
+
+    // What preflight refuses, check reports as a required failure in the same words — on both
+    // targets, since it is a profile fact and every target hands the args to the same init.
+    void malformedRoOverridesAreNotReadyOnEveryTarget() {
+        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
+            for (const PrereqResult &r : v)
+                if (r.key == key) return r;
+            return PrereqResult{};
+        };
+        HostCapabilities bare = linuxClient();
+        bare.inDockerGroup = true;
+        bare.dockerDaemonOk = true;
+        HostCapabilities remote = withTools();
+        remote.sshReachable = true;
+        remote.remoteDockerOk = true;
+        const QStringList bad{QStringLiteral("secure=0"), QStringLiteral("secure")};
+        for (const Backend target : {Backend::Bare, Backend::Remote}) {
+            const HostCapabilities caps = target == Backend::Bare ? bare : remote;
+            const QString name = backendToString(target);
+            const auto rows = [&](const QStringList &ro) {
+                return checkReadiness(target, caps, false, false, false, /*needsAshmem=*/false, {},
+                                      ro);
+            };
+            QVERIFY2(isReady(rows({})), qPrintable(name));
+            const QVector<PrereqResult> refused = rows(bad);
+            QVERIFY2(!isReady(refused), qPrintable(name));
+            const PrereqResult row = find(refused, QStringLiteral("ro_overrides"));
+            QCOMPARE(row.key, QStringLiteral("ro_overrides"));
+            QVERIFY(!row.ok);
+            QCOMPARE(row.severity, QStringLiteral("required"));
+            QCOMPARE(row.remedy, roOverridesRefusal(bad));
+            QCOMPARE(blockers(refused).size(), 1);  // the only thing short is the profile
+            QVERIFY(formatPrereqRow(row).contains(QStringLiteral("'secure'")));
+            // Good and empty lists add no row at all.
+            for (const QStringList &good : {QStringList{}, QStringList{QStringLiteral("secure=0"),
+                                                                       QStringLiteral("a=b=c")}}) {
+                const QVector<PrereqResult> fine = rows(good);
+                QVERIFY2(isReady(fine), qPrintable(name));
+                QVERIFY2(find(fine, QStringLiteral("ro_overrides")).key.isEmpty(), qPrintable(name));
+            }
+        }
+        // A Windows client asked for bare is refused for being Windows; the profile's fault is
+        // still named rather than hidden behind that.
+        HostCapabilities windows = withTools();
+        windows.localOs = LocalOs::Windows;
+        const auto onWindows =
+            checkReadiness(Backend::Bare, windows, false, false, false, true, {}, bad);
+        QVERIFY(!find(onWindows, QStringLiteral("ro_overrides")).key.isEmpty());
+        QVERIFY(!find(onWindows, QStringLiteral("bare_linux")).key.isEmpty());
+    }
+
     void remoteNoDocker() {
         HostCapabilities c = withTools();
         c.sshReachable = true;

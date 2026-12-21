@@ -68,9 +68,11 @@ PRODUCT_COPY_FILES += \
 
 # LineageOS branding. Inheriting vendor/lineage/config/version.mk (the canonical version props) pulls
 # in device/lineage/sepolicy via the LineageOS device-build path, which has an A17-undeclared attribute
-# (sdcard_posix_contextmount_type) — a sepolicy cascade not worth it while SELinux is neutered. So set
-# the ro.lineage.* version props directly with literals instead (empty $(LINEAGE_VERSION)&co would be
-# dropped by the build.prop generator, which is why the earlier var-based attempt left only .device).
+# (sdcard_posix_contextmount_type) — a sepolicy cascade not worth it inside a Remora container, the
+# only place SELinux is off. An installed boot (ADR-0003) enforces SELinux and is owed that policy.
+# So set the ro.lineage.* version props directly with literals instead (empty $(LINEAGE_VERSION)&co
+# would be dropped by the build.prop generator, which is why the earlier var-based attempt left only
+# .device).
 # These drive Settings > About phone ("LineageOS version") and LineageParts, so the image reads as
 # LineageOS 24 rather than bare Android 17. Bump the date stamp when cutting a new image.
 # LINEAGE_BUILD is normally derived by vendor/lineage/build/envsetup.sh from a `lineage_`-prefixed

@@ -95,7 +95,8 @@ void AppMenuWorker::run() {
 
 ReadinessWorker::ReadinessWorker(Backend backend, QString sshHost, bool gpuHost, bool macvlan,
                                  bool sharedInputs, bool needsAshmem,
-                                 QStringList bareOnlyRequested, QObject *parent)
+                                 QStringList bareOnlyRequested, QStringList roOverrides,
+                                 QObject *parent)
     : QThread(parent),
       backend_(backend),
       sshHost_(std::move(sshHost)),
@@ -103,13 +104,14 @@ ReadinessWorker::ReadinessWorker(Backend backend, QString sshHost, bool gpuHost,
       macvlan_(macvlan),
       sharedInputs_(sharedInputs),
       needsAshmem_(needsAshmem),
-      bareOnlyRequested_(std::move(bareOnlyRequested)) {}
+      bareOnlyRequested_(std::move(bareOnlyRequested)),
+      roOverrides_(std::move(roOverrides)) {}
 
 void ReadinessWorker::run() {
     RealSpawner sp;
     const HostCapabilities caps = probeCapabilities(backend_, sshHost_, sp, ImageStoreQuery::Ask);
     const auto results = checkReadiness(backend_, caps, gpuHost_, macvlan_, sharedInputs_,
-                                        needsAshmem_, bareOnlyRequested_);
+                                        needsAshmem_, bareOnlyRequested_, roOverrides_);
     QStringList lines;
     for (const PrereqResult &r : results) {
         QString line = (r.ok ? QStringLiteral("✓ ") : QStringLiteral("✗ ")) + r.label;

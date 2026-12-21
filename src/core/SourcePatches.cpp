@@ -348,9 +348,11 @@ const QVector<SourcePatch> &sourcePatches() {
          "attribute sdcard_posix_contextmount_type, which nothing here declares (upstream Lineage "
          "carries it in its own system/sepolicy fork; ours is AOSP's), and declaring it only exposes "
          "the next layer — libsepol reports 2 neverallow failures, i.e. Lineage's rules conflict "
-         "with AOSP 17's. Chasing that rule by rule is open-ended for zero benefit here: this tree "
-         "already applies the 'ignore selinux' patch, so the policy buys nothing. Emptied rather "
-         "than deleted so the wildcard still finds a file and the include is a clean no-op. "
+         "with AOSP 17's. Chasing that rule by rule is open-ended, and inside a Remora container, "
+         "the only place SELinux is off, the policy buys nothing. The patch applies at build time, "
+         "so every image ships without it: an installed boot (ADR-0003) enforces SELinux and is "
+         "still owed the LineageOS policy. Emptied rather than deleted so the wildcard still finds "
+         "a file and the include is a clean no-op. "
          "VERIFIED: selinux_policy failed before and builds after (181 steps, exit 0).",
          "device/lineage/sepolicy", "device-lineage-sepolicy",
          {"no-lineage-sepolicy.patch"}, false, true, "lineage", {17}, {.lineageTree = true}},

@@ -3,7 +3,7 @@ index 9a1620d..7213ac5 100644
 --- a/common/sepolicy.mk
 +++ b/common/sepolicy.mk
 @@ -1,31 +1,17 @@
-+# A17: intentionally a NO-OP. Upstream contents preserved in sepolicy.mk.orig.
++# A17: intentionally a NO-OP. The upstream contents are the lines this patch removes.
  #
 -# This policy configuration will be used by all products that
 -# inherit from Lineage
@@ -43,9 +43,9 @@ index 9a1620d..7213ac5 100644
 -ifeq ($(PRODUCT_IS_ATV), true)
 -include device/lineage/sepolicy/atv/sepolicy.mk
 -endif
-+# device/remora/lineage.mk already documents this as "a sepolicy cascade not worth it while
-+# SELinux is neutered", and it is neutered — this tree applies an "ignore selinux" patch. So the
-+# Lineage policy buys nothing here and costs the whole sepolicy build.
++# device/remora/lineage.mk skips the same cascade. SELinux is off only inside a Remora container,
++# where the Lineage policy buys nothing and costs the whole sepolicy build. An installed boot
++# (ADR-0003) enforces SELinux, gets no Lineage policy from this file, and is owed that policy.
 +#
 +# Emptied rather than deleted so the wildcard still finds a file and the include is a clean no-op;
 +# deleting the directory would be a larger, harder-to-review change with the same effect.

@@ -1044,6 +1044,9 @@ private:
         if (auto retired = retiredVmBackend(ctx)) return *retired;
         if (sp_.localOs() != LocalOs::Unix) return StepResult::fail(bareNeedsLinuxMessage());
         if (auto bad = unrecognisedGpuMode(ctx)) return *bad;
+        // Config shape, refused before any tool runs: init drops a malformed entry without a word.
+        if (const QString ro = roOverridesRefusal(ctx.rc.roOverrides); !ro.isEmpty())
+            return StepResult::fail(ro);
         if (auto miss = missingHostTools(sp_, log)) return *miss;
         if (!groups(sp_, log).contains("docker"))
             return StepResult::fail(
@@ -1466,6 +1469,9 @@ private:
         if (const QString bareOnly = bareOnlyFeaturesRefusal(ctx.rc.bareOnlyRequested);
             !bareOnly.isEmpty())
             return StepResult::fail(bareOnly);
+        // Also config shape: init drops a malformed ro_overrides entry without a word.
+        if (const QString ro = roOverridesRefusal(ctx.rc.roOverrides); !ro.isEmpty())
+            return StepResult::fail(ro);
         if (auto miss = missingHostTools(sp_, log)) return *miss;
         if (sp_.run(Spawner::sshArgv(ctx.guest, "echo ok"), {}, log).out.trimmed() !=
             QLatin1String("ok"))

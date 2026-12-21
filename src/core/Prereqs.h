@@ -21,11 +21,14 @@ struct PrereqResult {
 // RESOLVED config rather than the backend, because the mode is a per-profile choice everywhere.
 // needsAshmem adds the ashmem module row on bare — releaseNeedsAshmem() of the profile's release.
 // bareOnlyRequested is the resolved profile's list of the same name: on remote each entry is a
-// required failure, because preflight refuses it (bd remora-7oih.3).
+// required failure, because preflight refuses it (bd remora-7oih.3). roOverrides is the resolved
+// profile's ro_overrides: on every target a malformed entry adds one required, failing
+// "ro_overrides" row whose remedy is roOverridesRefusal(), because preflight refuses it too.
 QVector<PrereqResult> checkReadiness(Backend target, const HostCapabilities &caps,
                                      bool gpuHost = false, bool macvlan = false,
                                      bool sharedInputs = false, bool needsAshmem = true,
-                                     const QStringList &bareOnlyRequested = {});
+                                     const QStringList &bareOnlyRequested = {},
+                                     const QStringList &roOverrides = {});
 
 // Does an image of this Android release need the host's ashmem module (bd remora-oky7)? Android 17
 // does not: with every /dev/ashmem* removed before init it boots, renders WebView, decodes AVC and

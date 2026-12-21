@@ -5015,6 +5015,44 @@ exit "$CPU_RC"
         QCOMPARE(sink.of("preflight"), StepState::Ok);
     }
 
+    // bd remora-9roj.6 — init skips an ro_overrides entry with no '=' and misapplies a full
+    // property name, without a word either way. Both targets refuse it in preflight, as config
+    // shape: before any tool runs or ssh is dialled, naming the entry and how to write it.
+    void malformedRoOverridesRefuseInPreflight() {
+        for (const Backend b : deployTargets()) {
+            const QString name = backendToString(b);
+            for (const QString &bad : {QStringLiteral("secure"), QStringLiteral("=1"),
+                                       QStringLiteral("ro.secure=0")}) {
+                RemoraConfig cfg = withGuest();
+                cfg.image.androidVersion = 17;
+                cfg.advanced.roOverrides = {QStringLiteral("debuggable=1"), bad};
+                FakeSpawner sp;
+                RecordingSink sink;
+                QVERIFY2(!runChain(makeDeployer(b, sp, 24, 0)->steps(makeContext(cfg, b)), sink),
+                         qPrintable(name + QLatin1Char(' ') + bad));
+                QCOMPARE(sink.of("preflight"), StepState::Failed);
+                const QString said = sink.details.join(QLatin1Char(' '));
+                QVERIFY2(said.contains(roOverridesRefusal(cfg.advanced.roOverrides)),
+                         qPrintable(name + QStringLiteral(": ") + said));
+                QVERIFY2(said.contains(QLatin1Char('\'') + bad + QLatin1Char('\'')),
+                         qPrintable(name + QStringLiteral(": ") + said));
+                QVERIFY2(sp.calls.isEmpty(),  // nothing ran, nothing was dialled
+                         qPrintable(name + QStringLiteral(": ") + sp.calls.join(QLatin1Char('\n'))));
+            }
+            // Well-formed entries are no reason to refuse, and still reach the container's argv.
+            RemoraConfig good = withGuest();
+            good.image.androidVersion = 17;
+            good.advanced.roOverrides = {QStringLiteral("secure=0"), QStringLiteral("a=b=c")};
+            FakeSpawner sp;
+            RecordingSink sink;
+            runChain(makeDeployer(b, sp, 24, 0)->steps(makeContext(good, b)), sink);
+            QVERIFY2(sink.of("preflight") == StepState::Ok,
+                     qPrintable(name + QStringLiteral(": ") + sink.details.join(QLatin1Char(' '))));
+            QVERIFY2(hasCall(sp, "androidboot.ro.secure=0"), qPrintable(name));
+            QVERIFY2(hasCall(sp, "androidboot.ro.a=b=c"), qPrintable(name));
+        }
+    }
+
     // bd remora-82c.3 — the same applicability rule, but against the REAL vendor tree through the
     // engine's own readVendorPath, not a fake. The unit tests pin the logic; this pins the WIRING,
     // which is where a filter like this actually goes wrong (reading the wrong root, or a path

@@ -205,6 +205,9 @@ static int cmdPlan(const QStringList &a, QTextStream &out) {
     // for (bd remora-7oih.3).
     if (const QString bareOnly = bareOnlyFeaturesRefusal(rc.bareOnlyRequested); !bareOnly.isEmpty())
         out << "# DEPLOY WILL REFUSE: " << bareOnly << "\n";
+    // Likewise a malformed ro_overrides entry: the argv below carries it, and init drops it.
+    if (const QString ro = roOverridesRefusal(rc.roOverrides); !ro.isEmpty())
+        out << "# DEPLOY WILL REFUSE: " << ro << "\n";
     // The macvlan network is created BY the deploy, so the docker-run line below is only half the
     // story — show the create the chain would run (or say why it can't build one), the same way
     // the run argv is shown rather than described (bd remora-400).
@@ -477,7 +480,7 @@ static int cmdCheck(const QStringList &a, QTextStream &out) {
     const auto results =
         checkReadiness(b, caps, gpu, rcc.networkMode == QLatin1String("macvlan"),
                        !rcc.sharedInputs.isEmpty(), releaseNeedsAshmem(rcc.androidVersion),
-                       rcc.bareOnlyRequested);
+                       rcc.bareOnlyRequested, rcc.roOverrides);
     // Say WHICH profile this is about. A preflight that names no subject reads as a statement
     // about the machine, so when it did silently report on a different profile there was nothing
     // in the output to contradict that reading (bd remora-4ei.70).

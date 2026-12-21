@@ -655,7 +655,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
                                       rc.networkMode == QLatin1String("macvlan"),
                                       !rc.sharedInputs.isEmpty(),
                                       releaseNeedsAshmem(rc.androidVersion), rc.bareOnlyRequested,
-                                      nullptr);
+                                      rc.roOverrides, nullptr);
         connect(w, &ReadinessWorker::sigReady, this, [this](bool ready, QStringList lines) {
             appendLog(QStringLiteral("── deploy-target readiness ──"));
             for (const QString &l : lines) appendLog(l);
