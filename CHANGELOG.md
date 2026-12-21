@@ -20,6 +20,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - App exports and transfers now stop with an error if Remora cannot list apps on the source
   device, even if it received a partial list.
 - App transfers, previews and exports now reject partial APK lists when a lookup fails or times out.
+- A failed app export no longer leaves a partial set of APKs for import. Any previous backup
+  of that app stays intact.
 - App transfers now stop if the ADB state check fails or times out, even if it printed `device`.
 
 ## [2026.12.6] - 2026-12-19

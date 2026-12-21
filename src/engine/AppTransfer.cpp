@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include "core/Parsers.h"
@@ -33,22 +34,72 @@ static std::optional<QStringList> lookupApkPaths(Spawner &sp, const QString &tar
 
 QStringList pullApks(Spawner &sp, const QString &target, const QString &pkg,
                      const QString &destDir, QString *err) {
+    const auto fail = [err](const QString &reason) {
+        if (err) *err = reason;
+        return QStringList{};
+    };
+    // Publication replaces a whole directory. Keep it to a single package below the chosen root.
+    static const QRegularExpression packageName(
+        QStringLiteral("\\A[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*\\z"));
+    if (!packageName.match(pkg).hasMatch()) return fail(QStringLiteral("invalid package name"));
     const auto apks = lookupApkPaths(sp, target, pkg, err);
     if (!apks) return {};
-    if (apks->isEmpty()) {
-        if (err) *err = QStringLiteral("no APK path (not installed?)");
-        return {};
-    }
-    const QString dir = destDir + QLatin1Char('/') + pkg;
-    QDir().mkpath(dir);
-    QStringList local;
+    if (apks->isEmpty()) return fail(QStringLiteral("no APK path (not installed?)"));
+
+    QStringList names;
     for (const QString &apk : *apks) {
-        const QString lp = dir + QLatin1Char('/') + apk.section(QLatin1Char('/'), -1);
-        if (sp.run({"adb", "-s", target, "pull", apk, lp}, {}, {}).rc != 0) {
-            if (err) *err = QStringLiteral("could not pull %1").arg(apk);
-            return {};
+        const QString name = apk.section(QLatin1Char('/'), -1);
+        if (name.startsWith(QLatin1Char('.')) || name.contains(QLatin1Char('\\'))
+            || name.contains(QLatin1Char(':')) || name.contains(QChar::Null) || names.contains(name))
+            return fail(QStringLiteral("invalid or duplicate APK name"));
+        names << name;
+    }
+
+    // The user can choose a linked export root. Only the package directory is ours to replace.
+    if (destDir.isEmpty() || !QDir().mkpath(destDir) || !QFileInfo(destDir).isDir())
+        return fail(QStringLiteral("cannot create export directory"));
+    const QDir root(destDir);
+    const QString dir = root.filePath(pkg);
+    QFileInfo previous(dir);
+    const auto blocked = [&previous] {
+        return previous.isSymLink() || previous.isJunction()
+               || (previous.exists() && !previous.isDir());
+    };
+    if (blocked()) return fail(QStringLiteral("cannot replace package directory"));
+
+    // One level below a private directory keeps even the first APK out of importJobs().
+    // Staging beside the destination keeps both renames on the same filesystem.
+    QTemporaryDir stage(root.filePath(QStringLiteral(".remora-XXXXXX")));
+    if (!stage.isValid() || !QDir(stage.path()).mkdir(pkg))
+        return fail(QStringLiteral("cannot create APK staging directory"));
+    const QDir incoming(stage.filePath(pkg));
+    for (qsizetype i = 0; i < apks->size(); ++i) {
+        const QString &apk = apks->at(i);
+        const QString path = incoming.filePath(names.at(i));
+        if (sp.run({"adb", "-s", target, "pull", apk, path}, {}, {}).rc != 0)
+            return fail(QStringLiteral("could not pull %1").arg(apk));
+    }
+
+    // A successful exit alone does not prove that all the files are present together.
+    QStringList local;
+    for (const QString &name : names) {
+        const QFileInfo file(incoming.filePath(name));
+        if (file.isSymLink() || !file.isFile() || file.size() <= 0)
+            return fail(QStringLiteral("missing or invalid APK %1").arg(name));
+        local << dir + QLatin1Char('/') + name;
+    }
+
+    previous.refresh();
+    const bool replacing = previous.exists();
+    const QString backup = stage.filePath(QStringLiteral(".previous"));
+    if (blocked() || (replacing && !QDir().rename(dir, backup)))
+        return fail(QStringLiteral("cannot replace package directory"));
+    if (!QDir().rename(incoming.path(), dir)) {
+        if (replacing && !QDir().rename(backup, dir)) {
+            stage.setAutoRemove(false);
+            return fail(QStringLiteral("cannot restore previous backup, kept at %1").arg(backup));
         }
-        local << lp;
+        return fail(QStringLiteral("cannot publish package directory"));
     }
     return local;
 }

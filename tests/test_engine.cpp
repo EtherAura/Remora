@@ -66,6 +66,22 @@ static QList<Backend> deployTargets() {
 #endif
 }
 
+static bool writeFakeApk(const QString &path, const QByteArray &bytes) {
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly | QIODevice::NewOnly) && f.write(bytes) == bytes.size()
+           && f.flush();
+}
+
+static QByteArray apkBytes(const QString &path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+
+static QStringList exportEntries(const QString &dir) {
+    return QDir(dir).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                               QDir::Name);
+}
+
 // ── a configurable fake spawner ──
 class FakeSpawner : public Spawner {
 public:
@@ -265,6 +281,8 @@ public:
     QMap<QString, QString> pmPaths;  // per-package `pm path` payload
     QMap<QString, int> pmPathRc;
     bool pullOk = true, installOk = true;
+    QStringList apkPulls;
+    std::function<void(const QString &, int &)> pullApk;
     // the data carry's rooted halves (bd remora-4ei.73): the source tar pack, adb push, and the
     // target's stat/untar/chown/restorecon script, each failable on its own
     bool dataPackOk = true, pushOk = true, dataRestoreOk = true;
@@ -493,7 +511,16 @@ public:
             const QString pkg = cmd.section(QLatin1String("pm path "), 1).trimmed();
             return R(pmPathRc.value(pkg), pmPaths.value(pkg));
         }
-        if (argv.value(0) == "adb" && argv.value(3) == "pull") return R(pullOk ? 0 : 1);
+        if (argv.value(0) == "adb" && argv.value(3) == "pull") {
+            if (!pullOk) return R(1);
+            if (!argv.value(4).endsWith(QLatin1String(".apk"))) return R(0);
+            const QString path = argv.at(5);
+            apkPulls << path;
+            int rc = 0;
+            if (pullApk) pullApk(path, rc);
+            else if (!writeFakeApk(path, argv.at(4).toUtf8())) rc = 1;
+            return R(rc);
+        }
         if (argv.value(0) == "adb" && argv.value(3) == "push") return R(pushOk ? 0 : 1);
         // The data carry's rooted halves (bd remora-4ei.73), matched on the staged tar's name so
         // no other script is swallowed. Pack and restore are told apart by tar's -cf/-xf. Not
@@ -9257,11 +9284,223 @@ esac
         QCOMPARE(exported.failed, 0);
         QCOMPARE(exported.skipped, 0);
         QCOMPARE(lines, QStringList{QStringLiteral("  ok   com.a  (2 apks, split)")});
+        QCOMPARE(sp.apkPulls.size(), 2);
+        const QString stage = sp.apkPulls.first().section(QLatin1Char('/'), 0, -3);
+        QCOMPARE(QFileInfo(stage).path(), dir.path());
+        QVERIFY(QFileInfo(stage).fileName().startsWith(QLatin1Char('.')));
         QCOMPARE(sp.calls, (QStringList{
             QStringLiteral("adb -s S shell pm path com.a"),
-            QStringLiteral("adb -s S pull /data/app/x/base.apk %1/com.a/base.apk").arg(dir.path()),
+            QStringLiteral("adb -s S pull /data/app/x/base.apk %1/com.a/base.apk").arg(stage),
             QStringLiteral("adb -s S pull /data/app/x/split_config.en.apk %1/com.a/split_config.en.apk")
-                .arg(dir.path())}));
+                .arg(stage)}));
+        QCOMPARE(exportEntries(dir.path()), QStringList{pkg});
+        QCOMPARE(apkBytes(dir.filePath("com.a/base.apk")), QByteArray("/data/app/x/base.apk"));
+        QCOMPARE(apkBytes(dir.filePath("com.a/split_config.en.apk")),
+                 QByteArray("/data/app/x/split_config.en.apk"));
+    }
+
+#ifdef Q_OS_UNIX
+    void exportApksThroughRootSymlink() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString target = tmp.filePath("backup disk");
+        const QString dest = tmp.filePath("exports");
+        QVERIFY(QDir().mkdir(target));
+        QVERIFY(QFile::link(target, dest));
+        FakeSpawner sp;
+        const QString pkg = QStringLiteral("com.a");
+        sp.pmPaths[pkg] = QStringLiteral("package:/data/app/x/base.apk\n");
+
+        const AppOpCounts c = exportApks(sp, QStringLiteral("S"), {pkg}, dest);
+        QCOMPARE(c.done, 1);
+        QCOMPARE(c.failed, 0);
+        QVERIFY(QFileInfo(dest).isSymLink());
+        QCOMPARE(QFileInfo(dest).canonicalFilePath(), QFileInfo(target).canonicalFilePath());
+        QCOMPARE(exportEntries(tmp.path()), (QStringList{"backup disk", "exports"}));
+        QCOMPARE(exportEntries(target), QStringList{pkg});
+        QCOMPARE(exportEntries(target + "/com.a"), QStringList{QStringLiteral("base.apk")});
+        QCOMPARE(apkBytes(target + "/com.a/base.apk"), QByteArray("/data/app/x/base.apk"));
+    }
+#endif
+
+    void failedSplitExport_data() {
+        QTest::addColumn<QString>("fault");
+        for (const char *fault : {"second-pull", "zero-without-file", "error-after-write",
+                                  "timeout-after-write", "disappearing-base", "empty", "directory"})
+            QTest::newRow(fault) << QString::fromLatin1(fault);
+#ifdef Q_OS_UNIX
+        QTest::newRow("symlink") << QStringLiteral("symlink");
+#endif
+    }
+
+    void failedSplitExport() {
+        QFETCH(QString, fault);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString pkg = QStringLiteral("com.a");
+        const QString base = tmp.filePath("com.a/base.apk");
+        const QString oldSplit = tmp.filePath("com.a/split_old.apk");
+        const QByteArray oldBytes("old\0base", 8);
+        for (bool retry : {false, true}) {
+            if (retry) {
+                QVERIFY(QDir(tmp.path()).mkdir(pkg));
+                QVERIFY(writeFakeApk(base, oldBytes));
+                QVERIFY(writeFakeApk(oldSplit, "old split"));
+            }
+            const QList<ApkJob> before = importJobs(tmp.path());
+            QCOMPARE(before.size(), retry ? 1 : 0);
+            FakeSpawner sp;
+            sp.pmPaths[pkg] = QStringLiteral("package:/data/app/x/base.apk\n"
+                                             "package:/data/app/x/split_new.apk\n");
+            sp.pullApk = [&](const QString &path, int &rc) {
+                if (sp.apkPulls.size() == 1) {
+                    QVERIFY(path.endsWith(QLatin1String("/base.apk")));
+                    QVERIFY(writeFakeApk(path, "new base"));
+                    return;
+                }
+                QVERIFY(path.endsWith(QLatin1String("/split_new.apk")));
+                const QString stagedBase = sp.apkPulls.first();
+                QCOMPARE(apkBytes(stagedBase), QByteArray("new base"));
+                QCOMPARE(importJobs(tmp.path()), before);
+                if (retry) QCOMPARE(apkBytes(base), oldBytes);
+                if (fault == "second-pull") rc = 1;
+                else if (fault == "zero-without-file") return;
+                else if (fault == "directory") QVERIFY(QDir().mkdir(path));
+                else if (fault == "symlink") QVERIFY(QFile::link(stagedBase, path));
+                else if (fault == "empty") QVERIFY(writeFakeApk(path, {}));
+                else {
+                    QVERIFY(writeFakeApk(path, "new split"));
+                    if (fault == "disappearing-base") QVERIFY(QFile::remove(stagedBase));
+                    else rc = fault == "timeout-after-write" ? 124 : 1;
+                }
+            };
+            QStringList lines;
+            const AppOpCounts c = exportApks(sp, QStringLiteral("S"), {pkg}, tmp.path(),
+                [&](const QString &, const QString &line) { lines << line; });
+            QCOMPARE(sp.apkPulls.size(), 2);
+            QCOMPARE(c.failed, 1);
+            QCOMPARE(c.done, 0);
+            QCOMPARE(lines.size(), 1);
+            QVERIFY(lines.first().startsWith(QLatin1String("  FAIL com.a ")));
+            QCOMPARE(importJobs(tmp.path()), before);
+            QCOMPARE(exportEntries(tmp.path()), retry ? QStringList{pkg} : QStringList{});
+            if (retry) {
+                QCOMPARE(apkBytes(base), oldBytes);
+                QCOMPARE(apkBytes(oldSplit), QByteArray("old split"));
+                QCOMPARE(exportEntries(tmp.filePath(pkg)), (QStringList{"base.apk", "split_old.apk"}));
+            }
+        }
+    }
+
+    void splitExportPublishesOneCompleteJob() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString dest = tmp.filePath("saved apps");
+        const QString pkg = QStringLiteral("com.a");
+        const QString base = dest + "/com.a/base.apk";
+        const QString split = dest + "/com.a/split_en.apk";
+        const QStringList files{base, split};
+        FakeSpawner sp;
+        sp.pmPaths[pkg] = QStringLiteral("package:/data/app/x/base.apk\n"
+                                         "package:/data/app/x/split_en.apk\n");
+        const AppOpCounts c = exportApks(sp, QStringLiteral("S"), {pkg}, dest);
+        QCOMPARE(c.done, 1);
+        QCOMPARE(c.failed, 0);
+        QCOMPARE(importJobs(dest), (QList<ApkJob>{{pkg, files}}));
+        QCOMPARE(apkBytes(base), QByteArray("/data/app/x/base.apk"));
+        QCOMPARE(apkBytes(split), QByteArray("/data/app/x/split_en.apk"));
+        QCOMPARE(exportEntries(dest), QStringList{pkg});
+
+        QVERIFY(writeFakeApk(dest + "/com.a/split_old.apk", "obsolete"));
+        sp.pmPaths[pkg] = QStringLiteral("package:/data/app/y/base.apk\n"
+                                         "package:/data/app/y/split_en.apk\n");
+        QCOMPARE(pullApks(sp, QStringLiteral("S"), pkg, dest), files);
+        QCOMPARE(importJobs(dest), (QList<ApkJob>{{pkg, files}}));
+        QCOMPARE(apkBytes(base), QByteArray("/data/app/y/base.apk"));
+        QCOMPARE(apkBytes(split), QByteArray("/data/app/y/split_en.apk"));
+        QCOMPARE(exportEntries(dest), QStringList{pkg});
+    }
+
+    void blockedApkExport_data() {
+        QTest::addColumn<bool>("root");
+        QTest::addColumn<QString>("linkTarget");
+        QTest::newRow("root-file") << true << QString();
+        QTest::newRow("package-file") << false << QString();
+#ifdef Q_OS_UNIX
+        QTest::newRow("root-link-to-file") << true << QStringLiteral("file");
+        QTest::newRow("root-dangling-link") << true << QStringLiteral("missing");
+        QTest::newRow("package-symlink") << false << QStringLiteral("directory");
+#endif
+    }
+
+    void blockedApkExport() {
+        QFETCH(bool, root);
+        QFETCH(QString, linkTarget);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString dest = tmp.filePath("exports");
+        const QString target = tmp.filePath("other");
+        const QString pkg = QStringLiteral("com.a");
+        const QString path = root ? dest : dest + "/" + pkg;
+        if (!root) QVERIFY(QDir().mkdir(dest));
+        if (!linkTarget.isEmpty()) {
+            if (linkTarget == "directory") QVERIFY(QDir().mkdir(target));
+            if (linkTarget == "file") QVERIFY(writeFakeApk(target, "keep"));
+            QVERIFY(QFile::link(target, path));
+        } else {
+            QVERIFY(writeFakeApk(path, "keep"));
+        }
+        FakeSpawner sp;
+        sp.pmPaths[pkg] = QStringLiteral("package:/data/app/x/base.apk\n");
+        const AppOpCounts c = exportApks(sp, QStringLiteral("S"), {pkg}, dest);
+        QCOMPARE(c.failed, 1);
+        QCOMPARE(c.done, 0);
+        QVERIFY(sp.apkPulls.isEmpty());
+        if (!root) QCOMPARE(exportEntries(dest), QStringList{pkg});
+        if (!linkTarget.isEmpty()) {
+            QVERIFY(QFileInfo(path).isSymLink());
+            QCOMPARE(QFileInfo(path).symLinkTarget(), target);
+        }
+        if (linkTarget == "directory") {
+            QVERIFY(QFileInfo(target).isDir());
+            QVERIFY(exportEntries(target).isEmpty());
+        } else if (linkTarget == "missing") {
+            QVERIFY(!QFileInfo::exists(target));
+        } else {
+            QCOMPARE(apkBytes(path), QByteArray("keep"));
+        }
+    }
+
+    void invalidApkExportDoesNotStopNextPackage_data() {
+        QTest::addColumn<QString>("bad");
+        QTest::addColumn<QString>("paths");
+        const QString base = QStringLiteral("package:/data/app/x/base.apk\n");
+        QTest::newRow("empty-name") << QString() << base;
+        QTest::newRow("relative-name") << QStringLiteral("../com.a") << base;
+        QTest::newRow("multiline-name") << QStringLiteral("com.a\ncom.b") << base;
+        QTest::newRow("empty-path") << QStringLiteral("com.a") << QStringLiteral("package:\n");
+        QTest::newRow("duplicate-basename") << QStringLiteral("com.a")
+            << (base + QStringLiteral("package:/data/app/y/base.apk\n"));
+        QTest::newRow("hidden-apk") << QStringLiteral("com.a")
+            << (base + QStringLiteral("package:/data/app/x/.split.apk\n"));
+    }
+
+    void invalidApkExportDoesNotStopNextPackage() {
+        QFETCH(QString, bad);
+        QFETCH(QString, paths);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString dest = tmp.filePath("exports");
+        const QString good = QStringLiteral("com.a.extra");
+        FakeSpawner sp;
+        sp.pmPaths[bad] = paths;
+        sp.pmPaths[good] = QStringLiteral("package:/data/app/z/base.apk\n");
+        const AppOpCounts c = exportApks(sp, QStringLiteral("S"), {bad, good}, dest);
+        QCOMPARE(c.failed, 1);
+        QCOMPARE(c.done, 1);
+        QCOMPARE(exportEntries(dest), QStringList{good});
+        QCOMPARE(apkBytes(dest + "/com.a.extra/base.apk"), QByteArray("/data/app/z/base.apk"));
+        QVERIFY(!QFileInfo::exists(tmp.filePath("com.a")));
     }
 
     void transferAppsDryRunPullsNothing() {
