@@ -15,6 +15,7 @@
 #include <QStandardPaths>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QThread>
 
 #include "engine/MirrorRegistry.h"
@@ -88,6 +89,17 @@ QStringList Spawner::scpArgv(const QStringList &operands, const QStringList &fla
     if (managed) a << managedSshOptions(*managed, true);
     a << QStringLiteral("--") << ops;
     return a;
+}
+
+QString Spawner::remoteScratchCommand(const QString &name) {
+    return QStringLiteral("umask 077; mktemp -d /tmp/remora-%1.XXXXXXXXXX").arg(name);
+}
+
+bool Spawner::isRemoteScratchDir(const QString &name, const QString &path) {
+    return QRegularExpression(QStringLiteral("^/tmp/remora-%1\\.[A-Za-z0-9]{10}$")
+                                  .arg(QRegularExpression::escape(name)))
+        .match(path)
+        .hasMatch();
 }
 
 static QProcessEnvironment mergedEnv(const QMap<QString, QString> &env) {

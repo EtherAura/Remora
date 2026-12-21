@@ -4,7 +4,6 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
-#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
@@ -143,13 +142,9 @@ public:
     QString dir(QString *err) {
         if (!dir_.isEmpty()) return dir_;
         const ProcResult made =
-            sp_.run(ssh(QStringLiteral("umask 077; mktemp -d /tmp/remora-addons.XXXXXXXXXX")), {},
-                    log_);
+            sp_.run(ssh(Spawner::remoteScratchCommand(QStringLiteral("addons"))), {}, log_);
         const QString d = made.out.trimmed();
-        if (made.rc != 0 ||
-            !QRegularExpression(QStringLiteral("^/tmp/remora-addons\\.[A-Za-z0-9]{10}$"))
-                 .match(d)
-                 .hasMatch()) {
+        if (made.rc != 0 || !Spawner::isRemoteScratchDir(QStringLiteral("addons"), d)) {
             *err = QStringLiteral("could not make a staging directory on %1").arg(host_);
             return QString();
         }

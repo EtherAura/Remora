@@ -42,11 +42,11 @@ ProcResult runPublicImages(Spawner &sp, const QStringList &args, const QString &
         a.insert(1, "-o");
         return a;
     };
-    const auto made = sp.run(ssh("umask 077; mktemp -d /tmp/remora-images.XXXXXXXXXX"));
+    const auto made = sp.run(ssh(Spawner::remoteScratchCommand("images")));
     if (made.rc) return made;
     const auto dir = made.out.trimmed();
     // Only a directory mktemp could have produced is ever removed below.
-    if (!QRegularExpression("^/tmp/remora-images\\.[A-Za-z0-9]{10}$").match(dir).hasMatch())
+    if (!Spawner::isRemoteScratchDir("images", dir))
         return {2, {}, "Unexpected remote staging directory"};
     auto result = sp.run(Spawner::scpArgv({helper, key, host + ":" + dir + "/"},
                                           {"-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}),

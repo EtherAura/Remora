@@ -104,6 +104,11 @@ public:
     // itself (core/ManagedHost.h) is rewritten to the address, port and key that reach it, as
     // sshArgv does; every other operand passes through untouched, a Windows C:\ path included.
     static QStringList scpArgv(const QStringList &operands, const QStringList &flags = {});
+    // The remote command that makes an owner-only scratch directory /tmp/remora-<name>.XXXXXXXXXX
+    // on an ssh host, and whether a trimmed path is one that command could have printed. Only a
+    // path that passes is ever copied into or removed.
+    static QString remoteScratchCommand(const QString &name);
+    static bool isRemoteScratchDir(const QString &name, const QString &path);
     // Wrap a detached command in a transient systemd scope so it does not inherit the launching
     // app unit's cgroup. startDetached() detaches the PROCESS but not the cgroup, so a GUI started
     // from the desktop launcher left the mirror inside its app-*.service and the unit's KillMode

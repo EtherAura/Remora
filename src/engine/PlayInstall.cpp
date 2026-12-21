@@ -66,11 +66,10 @@ ProcResult runPlayInstall(Spawner &sp, const QStringList &arguments, const QStri
         argv.insert(1, "-o");
         return argv;
     };
-    const auto made = sp.run(ssh(
-        "umask 077; mktemp -d /tmp/remora-play.XXXXXXXXXX"));
+    const auto made = sp.run(ssh(Spawner::remoteScratchCommand("play")));
     if (made.rc) return made;
     const QString dir = made.out.trimmed();
-    if (!QRegularExpression("^/tmp/remora-play\\.[A-Za-z0-9]{10}$").match(dir).hasMatch())
+    if (!Spawner::isRemoteScratchDir("play", dir))
         return {2, {}, "Remote mktemp returned an unexpected path"};
     auto result = sp.run(Spawner::scpArgv({script, data, host + ":" + dir + "/"},
                                           {"-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}),
