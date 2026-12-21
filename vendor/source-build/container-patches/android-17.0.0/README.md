@@ -27,7 +27,7 @@ so a patch here must not change what a real boot does. Two mechanisms keep it th
 - **`/dev/.remora-container`**, a file the container's first stage creates in the container's own
   `/dev`. Everything else keys off it: libselinux's short-circuits, minijail's seccomp skip, the
   libvintf kernel-mismatch tolerance, the binder SID overrides in libbinder, libhwbinder and
-  hwservicemanager, netd's and the BPF loader's tolerances, clat's permission check, the
+  hwservicemanager, netd's and NetBpfLoad's tolerances, clat's permission check, the
   mirror-display secure upgrade, the SurfaceView secure-flag bypass (in `vendor/source-patches`),
   the Trust warning defaults, and init's `/proc/self/cmdline` boot args. A file rather than an
   environment variable, so a process `docker exec` starts sees it too. Nothing on a real boot
@@ -42,6 +42,13 @@ Not yet gated, because a file in `rootdir/` cannot test a marker: `init.rc`'s `r
 exec and missing `fusectl` mount, `ueventd.rc`'s removed `input` stanza, and the sysrq/modprobe
 writes `vendor/source-patches/system-core-a17` drops. The PC's vendor half restores what a real
 boot needs from its own rc files.
+
+Tolerant, so not gated: four patches only tolerate an error that does not occur on a real boot,
+so they test no marker. `system/apex` 0001 has apexd create a missing loop node (and
+`/dev/block`) itself instead of waiting for ueventd; `system/bpf` 0001 stops `vendorBpfLoader`
+from exiting the BPF loader after a failure it has already logged; `system/vold` 0001 ignores a
+failed project-quota `ioctl`; `frameworks/base` 0001 logs a failed `ProcessList` process-group
+(cgroup) creation instead of asserting `system_server` to death. They apply on every boot.
 
 ## What each patch does
 

@@ -1451,7 +1451,7 @@ static int cmdLink(const QStringList &a, QTextStream &out) {
                 RemoraConfig cfg = loadInstance(defaultRemorarcPath(), inst);
                 cfg.mirror.videoCodec = codec;
                 cfg.mirror.fullscreenSeparateDisplay = true;
-                const Backend b = effectiveBackend(inferBackend(cfg));
+                const Backend b = inferBackend(cfg);
                 RunContext ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
                 if (learnImageRoot(*sp, ctx.rc))  // a pin the registry does not know (remora-3czv)
                     ctx = makeContext(cfg, b, std::nullopt, {}, /*fullscreenDisplay=*/true);
