@@ -1180,6 +1180,108 @@ private slots:
         QVERIFY(c.backend.retiredVmBackend);
     }
 
+    // backend=vm loads as the local backend plus the retired marker. A load-modify-save that
+    // touches some other field (an app mode, the GUI's save on exit) must leave the raw vm value
+    // in place, or the next up would deploy the profile locally instead of being refused at
+    // preflight. A backend the user really changed (remote) is still written, and drops the marker.
+    // With a local docker daemon, where vm loads as bare and remote is a real change; a Windows
+    // client loads vm as remote, its own guest, which the case below covers.
+    void retiredVmBackendSurvivesLoadModifySave() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QStringList modes{QStringLiteral("app.a=desktop")};
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-x/backend", QStringLiteral("vm"));
+            s.sync();
+        }
+        RemoraConfig c = loadInstance(path, name);
+        QVERIFY(c.backend.retiredVmBackend);
+        c.integration.appModes = modes;
+        saveInstance(path, name, c);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), QStringLiteral("vm"));
+        }
+        RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(reloaded.backend.retiredVmBackend);
+        QCOMPARE(reloaded.integration.appModes, modes);
+
+        reloaded.backend.backend = Backend::Remote;
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), QStringLiteral("remote"));
+        }
+        const RemoraConfig switched = loadInstance(path, name);
+        QCOMPARE(switched.backend.backend, std::optional<Backend>(Backend::Remote));
+        QVERIFY(!switched.backend.retiredVmBackend);
+    }
+
+    // The keep rests on the key saveInstance is about to overwrite, not on the in-memory marker
+    // alone: a config still flagged from an earlier load, saved over a group whose backend is no
+    // longer vm (or is absent), writes its backend as usual.
+    void retiredVmMarkerAloneDoesNotKeepANonVmBackend() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        RemoraConfig c;
+        c.backend.backend = backendFromString(QStringLiteral("vm"));
+        c.backend.retiredVmBackend = true;
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-x/backend", QStringLiteral("remote"));
+            s.setValue("Instance-y/width", 1280);
+            s.sync();
+        }
+        saveInstance(path, QStringLiteral("x"), c);
+        saveInstance(path, QStringLiteral("y"), c);
+        QSettings s(path, QSettings::IniFormat);
+        const QString local = backendToString(*c.backend.backend);
+        QCOMPARE(s.value("Instance-x/backend").toString(), local);
+        QCOMPARE(s.value("Instance-y/backend").toString(), local);
+    }
+
+    // The vm value is kept as the file spells it, quoted padding included, on a client whose local
+    // docker is a daemon (vm loads as bare) and on one whose local docker is its own guest (vm
+    // loads as remote). A vm that only [Defaults] says is not in the profile's section to keep:
+    // the local backend is written there, and the marker still comes back from [Defaults].
+    void retiredVmBackendKeepsItsSpellingOnEitherLocalDocker() {
+        for (const bool guest : {false, true}) {
+            const ScopedLocalDockerIsGuest localDocker(guest);
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString path = rc(dir);
+            const QString padded = QStringLiteral(" vm ");
+            const QStringList modes{QStringLiteral("app.a=desktop")};
+            {
+                QSettings s(path, QSettings::IniFormat);
+                s.setValue("Instance-x/backend", padded);
+                s.setValue("Defaults/backend", QStringLiteral("vm"));
+                s.setValue("Instance-y/width", 1280);
+                s.sync();
+            }
+            for (const QString &name : {QStringLiteral("x"), QStringLiteral("y")}) {
+                RemoraConfig c = loadInstance(path, name);
+                QVERIFY(c.backend.retiredVmBackend);
+                c.integration.appModes = modes;
+                saveInstance(path, name, c);
+                const RemoraConfig reloaded = loadInstance(path, name);
+                QVERIFY(reloaded.backend.retiredVmBackend);
+                QCOMPARE(reloaded.backend.backend, c.backend.backend);
+                QCOMPARE(reloaded.integration.appModes, modes);
+            }
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), padded);
+            QCOMPARE(s.value("Instance-y/backend").toString(),
+                     backendToString(backendFromString(QStringLiteral("vm"))));
+            QCOMPARE(s.value("Defaults/backend").toString(), QStringLiteral("vm"));
+        }
+    }
+
     // Each display size key layers on its own: a profile that overrides one of width, height and
     // dpi keeps the other two from [Defaults]. A loader that reset the display per group, or read
     // the trio as one unit, would drop the sizes the user already set.
@@ -1503,6 +1605,166 @@ private slots:
         const RemoraConfig corrected = loadInstance(path, name);
         QCOMPARE(corrected.gpu.mode, std::optional<GpuMode>(GpuMode::Guest));
         QVERIFY(!corrected.gpu.unrecognisedMode.has_value());
+    }
+
+    // A typo that lives only in [Defaults] is refused for every profile that inherits it, but
+    // saving one profile must not copy it into that profile's section: [Instance-x] keeps the
+    // gpu_mode it had, missing or blank, and fixing [Defaults] later fixes the profile too.
+    void resaveDefaultsOnlyUnrecognisedGpuMode_data() {
+        QTest::addColumn<QString>("defaultsMode");
+        QTest::addColumn<bool>("instanceBlank");
+        QTest::addColumn<QString>("expectedUnrecognised");
+
+        QTest::newRow("no-instance-key") << QStringLiteral("auto") << false << QStringLiteral("auto");
+        QTest::newRow("blank-instance-key") << QStringLiteral("auto") << true << QStringLiteral("auto");
+        QTest::newRow("padded-default") << QStringLiteral(" hots ") << false << QStringLiteral("hots");
+    }
+
+    void resaveDefaultsOnlyUnrecognisedGpuMode() {
+        QFETCH(QString, defaultsMode);
+        QFETCH(bool, instanceBlank);
+        QFETCH(QString, expectedUnrecognised);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/gpu_mode");
+        const QString modeKey = QStringLiteral("Instance-x/gpu_mode");
+        const QString widthKey = QStringLiteral("Instance-x/width");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(defaultsKey, defaultsMode);
+            if (instanceBlank) s.setValue(modeKey, QString());
+            s.setValue(widthKey, 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+            QCOMPARE(s.contains(modeKey), instanceBlank);
+            QVERIFY(s.value(modeKey).toString().isEmpty());
+        }
+
+        RemoraConfig loaded = loadInstance(path, name);
+        QVERIFY(!loaded.gpu.mode.has_value());
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(expectedUnrecognised));
+        QCOMPARE(loaded.display.width, std::optional<int>(1024));
+
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QCOMPARE(s.contains(modeKey), instanceBlank);
+            QVERIFY(s.value(modeKey).toString().isEmpty());
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+        }
+
+        RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(!reloaded.gpu.mode.has_value());
+        QCOMPARE(reloaded.gpu.unrecognisedMode, std::optional<QString>(expectedUnrecognised));
+        QCOMPARE(reloaded.display.width, std::optional<int>(1280));
+
+        // Picking a mode for this profile writes it to the profile, which then overrides the
+        // [Defaults] typo, and leaves [Defaults] alone.
+        reloaded.gpu.mode = GpuMode::Host;
+        reloaded.gpu.unrecognisedMode.reset();
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral("host"));
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+        }
+        const RemoraConfig corrected = loadInstance(path, name);
+        QCOMPARE(corrected.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
+        QVERIFY(!corrected.gpu.unrecognisedMode.has_value());
+    }
+
+    // The loader trims an unrecognised gpu_mode before keeping it aside, so writing that back would
+    // drop the padding the user wrote. The key stays as written, and the reload still refuses it.
+    // The raw value is checked first, or the comparison after the save proves nothing.
+    void resavePaddedUnrecognisedGpuModeKeepsTheRawValue() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("y");
+        const QString modeKey = QStringLiteral("Instance-y/gpu_mode");
+        const QString widthKey = QStringLiteral("Instance-y/width");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(modeKey, QStringLiteral(" hots "));
+            s.setValue(widthKey, 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral(" hots "));
+        }
+
+        RemoraConfig loaded = loadInstance(path, name);
+        QVERIFY(!loaded.gpu.mode.has_value());
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral(" hots "));
+            QVERIFY(!s.contains(QStringLiteral("Defaults/gpu_mode")));
+        }
+
+        const RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(!reloaded.gpu.mode.has_value());
+        QCOMPARE(reloaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+        QCOMPARE(reloaded.display.width, std::optional<int>(1280));
+    }
+
+    // Renaming a profile loads it and saves it under a section with no gpu_mode, from which the
+    // file cannot reproduce the diagnostic. The typo is written there, so the renamed profile is
+    // still refused instead of deploying as whatever [Defaults] names.
+    void renamedProfileKeepsUnrecognisedGpuMode_data() {
+        QTest::addColumn<QString>("defaultsMode");
+        QTest::newRow("valid-default") << QStringLiteral("host");
+        QTest::newRow("no-default") << QString();
+        QTest::newRow("other-unrecognised-default") << QStringLiteral("auto");
+    }
+
+    void renamedProfileKeepsUnrecognisedGpuMode() {
+        QFETCH(QString, defaultsMode);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            if (!defaultsMode.isNull()) s.setValue("Defaults/gpu_mode", defaultsMode);
+            s.setValue("Instance-old/gpu_mode", QStringLiteral(" hots "));
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        const RemoraConfig loaded = loadInstance(path, QStringLiteral("old"));
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+
+        saveInstance(path, QStringLiteral("new"), loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value("Instance-new/gpu_mode").toString(), QStringLiteral("hots"));
+            QCOMPARE(s.value("Instance-old/gpu_mode").toString(), QStringLiteral(" hots "));
+            QCOMPARE(s.contains("Defaults/gpu_mode"), !defaultsMode.isNull());
+        }
+        const RemoraConfig renamed = loadInstance(path, QStringLiteral("new"));
+        const auto expectedMode = defaultsMode == QStringLiteral("host")
+            ? std::optional<GpuMode>(GpuMode::Host) : std::nullopt;
+        QCOMPARE(renamed.gpu.mode, expectedMode);
+        QCOMPARE(renamed.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
     }
 
     // A blank gpu_mode is no value: it neither sets a mode nor clears an unrecognised one, so a
@@ -2010,6 +2272,89 @@ private slots:
         QCOMPARE(s.childKeys(), QStringList{QStringLiteral("profile")});
         s.endGroup();
         QCOMPARE(s.value("Remora/deployments_initialized").toBool(), true);
+    }
+
+    void deploymentNamesRoundTripAndRemoveExactMatch() {
+        // Run-dialog names are typed freely and the INI backend escapes group names: a space,
+        // non-ASCII, '%', '=' and ';' must come back unchanged, with their own profile, host and
+        // image, and removing "a" must not touch its prefix "ab".
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        struct Fields { QString profile, host, image; };
+        const QHash<QString, Fields> fieldsOf{
+            {QStringLiteral("my runner"),
+             {QStringLiteral("p-space"), QStringLiteral("h-space"), QStringLiteral("i-space")}},
+            {QString::fromUtf8("caf\xc3\xa9"),
+             {QStringLiteral("p-accent"), QStringLiteral("h-accent"), QStringLiteral("i-accent")}},
+            {QStringLiteral("50%"),
+             {QStringLiteral("p-percent"), QStringLiteral("h-percent"), QStringLiteral("i-percent")}},
+            {QStringLiteral("k=v;x"),
+             {QStringLiteral("p-separators"), QStringLiteral("h-separators"),
+              QStringLiteral("i-separators")}},
+            {QStringLiteral("a"),
+             {QStringLiteral("p-short"), QStringLiteral("h-short"), QStringLiteral("i-short")}},
+            {QStringLiteral("ab"),
+             {QStringLiteral("p-prefixed"), QStringLiteral("h-prefixed"), QStringLiteral("i-prefixed")}},
+        };
+        QList<Deployment> deps;
+        for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it) {
+            Deployment d;
+            d.name = it.key();
+            d.profile = it.value().profile;
+            d.host = it.value().host;
+            d.image = it.value().image;
+            deps << d;
+        }
+        saveDeployments(path, deps);
+
+        const auto checkLoaded = [&](const QList<Deployment> &got, const QString &skip) {
+            QHash<QString, Deployment> byName;
+            for (const Deployment &d : got) byName.insert(d.name, d);
+            QCOMPARE(byName.size(), got.size());
+            for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it) {
+                if (it.key() == skip) {
+                    QVERIFY2(!byName.contains(it.key()), qPrintable(it.key()));
+                    continue;
+                }
+                QVERIFY2(byName.contains(it.key()), qPrintable(it.key()));
+                const Deployment &d = byName[it.key()];
+                QCOMPARE(d.name, it.key());
+                QCOMPARE(d.profile, it.value().profile);
+                QCOMPARE(d.host, it.value().host);
+                QCOMPARE(d.image, it.value().image);
+            }
+        };
+
+        QList<Deployment> loaded = loadDeployments(path);
+        QCOMPARE(loaded.size(), 6);
+        checkLoaded(loaded, QString());
+        if (QTest::currentTestFailed()) return;
+
+        // Remove only "a" and save the rest back over the same file.
+        const qsizetype removed = loaded.removeIf([](const Deployment &d) {
+            return d.name == QLatin1String("a");
+        });
+        QCOMPARE(removed, qsizetype(1));
+        saveDeployments(path, loaded);
+
+        const QList<Deployment> reloaded = loadDeployments(path);
+        QCOMPARE(reloaded.size(), 5);
+        checkLoaded(reloaded, QStringLiteral("a"));
+        if (QTest::currentTestFailed()) return;
+
+        // The file holds the Remora group (the initialised flag) and one group per kept runner.
+        QSettings s(path, QSettings::IniFormat);
+        QStringList groups = s.childGroups();
+        QVERIFY(!groups.contains(QStringLiteral("Deployment-a")));
+        QVERIFY(groups.contains(QStringLiteral("Deployment-ab")));
+        QCOMPARE(groups.size(), 6);
+        QStringList expected{QStringLiteral("Remora")};
+        for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it)
+            if (it.key() != QLatin1String("a")) expected << QStringLiteral("Deployment-") + it.key();
+        groups.sort();
+        expected.sort();
+        QCOMPARE(groups, expected);
     }
 
     // The Run table is seeded from listInstances, so every other section sharing the file must

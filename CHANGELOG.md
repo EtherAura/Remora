@@ -31,6 +31,30 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - The Image page's description of the `no_lineage_sepolicy` source patch no longer says the
   LineageOS SELinux policy is unnecessary. SELinux is off only inside a container, so an
   installed system still needs that policy.
+- A phone session that asks for an empty video encoder now still gets an encoder that works on
+  the device, instead of one that may not start and leaves the session without video.
+- `remora doctor` now shows the same "no bare-only GPU settings" row that `remora check` shows
+  when a remote profile with `gpu_mode=host` asks for `venus=true`, `host_encode=true` or
+  `host_decode=true`. Before, doctor's readiness section left it out, although `remora up` refuses
+  such a profile.
+- When the macvlan host route is refused because its address is already taken or its shape cannot
+  be worked out, the connect hint now names the network's own interface, not the Wi-Fi card seen
+  at login.
+- Saving a profile that still says `backend=vm` (recording an app mode, or the workspace saving on
+  exit) no longer rewrites it as a local profile. It keeps `backend=vm`, so `remora up` goes on
+  refusing it with the migration instructions instead of deploying it on this machine with
+  different defaults. Choosing `remote` for such a profile is still saved as `remote`.
+- When a bare macvlan container cannot be reached, the shim command the failure message suggests
+  now names every block the automatic shim routes, including the pool of automatic addresses, not
+  only the container's own address.
+- Containers on an existing macvlan network stay reachable from the host when, at login, the
+  host's default route was on another subnet (Wi-Fi up before the wired NIC). The host shim used
+  to take an address and route from that other subnet; a pool or shim address outside the
+  network's own subnet is now derived from it instead.
+- Saving a profile no longer copies a `gpu_mode` that Remora does not recognise from
+  `[Defaults]` into that profile, so fixing the typo in `[Defaults]` fixes every profile again.
+  A `gpu_mode` that Remora does not recognise in the profile itself is kept as you wrote it, so
+  deployment still refuses it rather than quietly using a different mode.
 
 ## [2026.12.6] - 2026-12-19
 

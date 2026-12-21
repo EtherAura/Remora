@@ -294,6 +294,8 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     // (bd remora-9hvy). The price is that keys RETIRED from the model linger in remorarc
     // instead of evaporating on the next save; loaders already ignore what they don't read.
     // "Unset optional deletes the key" still holds — for keys the model knows.
+    // Read as the loader reads it, before the group opens: the gpu_mode write below needs it.
+    const QString defaultsGpuMode = s.value(QStringLiteral("Defaults/gpu_mode")).toString().trimmed();
     s.beginGroup(QStringLiteral("Instance-") + name);
     const auto wStr = [&](const char *k, const std::optional<QString> &v) {
         if (v) s.setValue(k, *v);
@@ -311,8 +313,21 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
         if (!v.isEmpty()) s.setValue(k, v.join(QLatin1Char(' ')));
         else s.remove(k);
     };
-    if (c.backend.backend) s.setValue("backend", backendToString(*c.backend.backend));
-    else s.remove("backend");
+    // A retired backend=vm loads as the local backend plus the retiredVmBackend flag, so writing the
+    // loaded value back would turn the vm profile into a local one and preflight would deploy it
+    // instead of refusing it. Keep the vm value while the model still holds what it loaded as; a
+    // backend changed since the load (remote) is written as usual.
+    const QString rawBackend = s.value("backend").toString();
+    const bool keepRetiredVm = c.backend.retiredVmBackend && c.backend.backend &&
+                               s.contains("backend") && isRetiredVmBackend(rawBackend) &&
+                               *c.backend.backend == backendFromString(rawBackend);
+    if (keepRetiredVm) {
+        // Untouched: still the retired vm value.
+    } else if (c.backend.backend) {
+        s.setValue("backend", backendToString(*c.backend.backend));
+    } else {
+        s.remove("backend");
+    }
     wStr("ssh_host", c.backend.sshHost);
     wStr("container_name", c.backend.containerName);
     wStr("data_dir", c.backend.dataDir);
@@ -330,11 +345,21 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wInt("max_fps", c.display.maxFps);
     wBool("use_memfd", c.display.useMemfd);
     wStr("timezone", c.display.timezone);
-    // An unrecognised instance mode can coexist with a valid inherited mode. An explicit
-    // correction clears the diagnostic so the selected valid mode is saved instead.
-    if (c.gpu.unrecognisedMode) s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
-    else if (c.gpu.mode) s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
-    else s.remove("gpu_mode");
+    // While an unrecognised mode is held for preflight to refuse, gpu_mode is left exactly as the
+    // file has it, neither written nor removed, wherever the file already yields that diagnostic:
+    // a typo in this section survives byte for byte (the loader kept it trimmed), and one that
+    // lives only in [Defaults] is not copied in. Only a diagnostic the file cannot reproduce, as
+    // when a renamed profile is saved under a section with no gpu_mode, is written out, so that
+    // section is still refused rather than deploying an inherited mode. An explicit correction
+    // clears the diagnostic, and the selected valid mode is saved instead.
+    if (c.gpu.unrecognisedMode) {
+        if (!s.contains("gpu_mode") && defaultsGpuMode != *c.gpu.unrecognisedMode)
+            s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
+    } else if (c.gpu.mode) {
+        s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
+    } else {
+        s.remove("gpu_mode");
+    }
     wStr("gpu_node", c.gpu.gpuNode);
     wStr("gpu_driver", c.gpu.gpuDriver);
     wStr("gralloc", c.gpu.gralloc);

@@ -264,6 +264,20 @@ private slots:
 
         const QByteArray pinned = request(0, 3, "video_codec=h265\nvideo_encoder=c2.x\n");
         QCOMPARE(link::amendSessionRequest(pinned, choose), pinned);
+        // An empty video_encoder names no encoder to the agent: it is amended like no option,
+        // the appended pin winning under the agent's last-wins options.
+        asked.clear();
+        QCOMPARE(link::amendSessionRequest(request(0, 3, "video_codec=h265\nvideo_encoder=\n"), choose),
+                 request(0, 3, "video_encoder=\nvideo_codec=h264\nvideo_encoder=c2.android.avc.encoder\n"));
+        QCOMPARE(asked, QStringList{QStringLiteral("h265")});
+        // Last wins there too: a name the client cleared again is no choice, one it set last is.
+        asked.clear();
+        QVERIFY(link::amendSessionRequest(
+                    request(0, 3, "video_encoder=c2.x\nvideo_encoder=\n"), choose)
+                    ->endsWith("video_codec=h264\nvideo_encoder=c2.android.avc.encoder\n"));
+        QCOMPARE(asked, QStringList{QStringLiteral("h264")});
+        const QByteArray repinned = request(0, 3, "video_encoder=\nvideo_encoder=c2.x\n");
+        QCOMPARE(link::amendSessionRequest(repinned, choose), repinned);
         const QByteArray listApps = request(0, 4, "");
         QCOMPARE(link::amendSessionRequest(listApps, choose), listApps);
         QCOMPARE(link::amendSessionRequest(QByteArray("\x01\x00\x00\x00\x07", 5), choose),
@@ -305,6 +319,13 @@ private slots:
         QVERIFY(out->contains("video_encoder=c2.android.avc.encoder\n"));
         // An empty new_display follows the main display: nothing to size.
         QVERIFY(link::amendSessionRequest(request("new_display=\n"), soft)->contains("new_display=\n"));
+        // No density asked, none added; one that fits stays as asked.
+        const auto noDensity = link::amendSessionRequest(request("new_display=1080x2404\n"), soft);
+        QVERIFY(noDensity);
+        QVERIFY2(noDensity->contains("new_display=920x2048\n"), noDensity->constData());
+        const auto fits = link::amendSessionRequest(request("new_display=1080x1920/420\n"), soft);
+        QVERIFY(fits);
+        QVERIFY2(fits->contains("new_display=1080x1920/420\n"), fits->constData());
 
         // RESIZE: u32 size, 0x08, u16 width, u16 height[, u16 dpi]; the others pass.
         const QByteArray resize = QByteArray::fromHex("0000000708" "0438" "0964" "0186");
@@ -315,6 +336,17 @@ private slots:
         QCOMPARE(link::fitResizeRecord(resize, 0), resize);
         const QByteArray key = QByteArray::fromHex("0000000e01" "00" "00000020" "00000000" "00000000");
         QCOMPARE(link::fitResizeRecord(key, 2048), key);
+        // One that fits passes byte for byte, a density of 0 stays 0, bytes after it are kept,
+        // and a RESIZE too short for a size passes.
+        const auto fromHex = &QByteArray::fromHex;
+        const QByteArray fitting = fromHex("0000000708" "0438" "0780" "01a4");
+        QCOMPARE(link::fitResizeRecord(fitting, 2048), fitting);
+        QCOMPARE(link::fitResizeRecord(fromHex("0000000708" "0438" "0964" "0000"), 2048),
+                 fromHex("0000000708" "0398" "0800" "0000"));
+        QCOMPARE(link::fitResizeRecord(fromHex("0000000908" "0438" "0964" "0186" "abcd"), 2048),
+                 fromHex("0000000908" "0398" "0800" "014c" "abcd"));
+        const QByteArray tooShort = fromHex("0000000308" "0438");
+        QCOMPARE(link::fitResizeRecord(tooShort, 2048), tooShort);
     }
 
     // The same, between sockets: the hello reaches the agent before the request is complete (the
@@ -363,6 +395,67 @@ private slots:
         QTRY_COMPARE((atPhone += phone.readAll()), QByteArray("reply"));
         phone.write("more");
         QTRY_VERIFY(atAgent.endsWith("aftermore"));
+    }
+
+    // With an encoder that has a longest side, the control records after the request are fitted
+    // too: a RESIZE split across reads is held until whole and arrives fitted, other records pass
+    // as they are, and once a size is not a control record's everything after it passes untouched.
+    void splicesFittedResizes() {
+        QTemporaryDir dir;
+        QLocalServer agentServer, phoneServer;
+        QVERIFY(agentServer.listen(dir.filePath(QStringLiteral("agent"))));
+        QVERIFY(phoneServer.listen(dir.filePath(QStringLiteral("phone"))));
+        QByteArray atAgent;
+        QLocalSocket *agentEnd = nullptr;
+        connect(&agentServer, &QLocalServer::newConnection, this, [&] {
+            agentEnd = agentServer.nextPendingConnection();
+            connect(agentEnd, &QLocalSocket::readyRead, agentEnd, [&] {
+                atAgent += agentEnd->readAll();
+                if (atAgent.size() == 8) agentEnd->write(QByteArray("RMRA\x00\x03\x00\x00", 8));
+            });
+        });
+        QLocalSocket toAgent, phone;
+        toAgent.connectToServer(agentServer.fullServerName());
+        phone.connectToServer(phoneServer.fullServerName());
+        QVERIFY(toAgent.waitForConnected(2000) && phone.waitForConnected(2000));
+        QTRY_VERIFY(phoneServer.hasPendingConnections());
+        QLocalSocket *linkSide = phoneServer.nextPendingConnection();
+        QObject owner;
+        link::spliceAmendingRequest(linkSide, &toAgent, &owner, QByteArray("RMRA", 4),
+                                    [](const QString &) {
+                                        return std::optional(link::SessionVideo{
+                                            QStringLiteral("h264"), QStringLiteral("enc"), 2048});
+                                    });
+        phone.write(QByteArray("\x00\x03\x00\x00", 4));  // the rest of the hello
+        QByteArray atPhone;
+        QTRY_COMPARE((atPhone += phone.readAll()), QByteArray("RMRA\x00\x03\x00\x00", 8));
+        const QByteArray hello("RMRA\x00\x03\x00\x00", 8);
+        // control, new-display, 26 bytes of options
+        phone.write(QByteArray("\x00\x03\x00\x1a", 4) + "new_display=1080x2404/390\n");
+        const QByteArray amended = hello + QByteArray("\x00\x03\x00\x3c", 4) +
+                                   "new_display=920x2048/332\nvideo_codec=h264\nvideo_encoder=enc\n";
+        QTRY_COMPARE(atAgent, amended);
+
+        // A RESIZE in two writes, split inside its body: nothing of it passes until it is whole.
+        const QByteArray resize = QByteArray::fromHex("0000000708" "0438" "0964" "0186");
+        phone.write(resize.left(7));
+        phone.flush();
+        QTest::qWait(100);
+        QCOMPARE(atAgent, amended);
+        phone.write(resize.mid(7));
+        const QByteArray fitted = QByteArray::fromHex("0000000708" "0398" "0800" "014c");
+        QTRY_COMPARE(atAgent, amended + fitted);
+
+        // A key record is not ours to change.
+        const QByteArray key = QByteArray::fromHex("0000000e01" "00" "00000020" "00000000" "00000000");
+        phone.write(key);
+        QTRY_COMPARE(atAgent, amended + fitted + key);
+
+        // A size of 0 is no control record: it and everything after it pass as they came, a
+        // RESIZE-shaped tail included.
+        const QByteArray untouched = QByteArray::fromHex("00000000" "ff" "0000000708" "0438" "0964" "0186");
+        phone.write(untouched);
+        QTRY_COMPARE(atAgent, amended + fitted + key + untouched);
     }
 
     // What a pairing link offers a phone: addresses it can route to, with no zone.

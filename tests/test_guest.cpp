@@ -463,6 +463,40 @@ private slots:
         QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(7331));
     }
 
+    // Nothing was ever provisioned. A host whose docker is its own daemon gets no alias, or a
+    // remote profile's target would be moved onto the guest's loopback ports; a host whose docker
+    // is the guest registers it with the default ports, so the alias resolves before the first
+    // Connect has written any state.
+    void registerFromStateWithoutStateOnlyOnAGuestHost() {
+        const QString state = GuestVm::stateDir() + QStringLiteral("/state.json");
+        const bool platform = localDockerIsGuest();
+        {
+            ScopedLocalDockerIsGuest notGuest(false);
+            QVERIFY(!QFileInfo::exists(state));
+            GuestVm::registerFromState();
+            QVERIFY(!managedHost(guestAlias()).has_value());
+            QVERIFY(!QFileInfo::exists(state));
+        }
+        QCOMPARE(localDockerIsGuest(), platform);
+        forgetManagedHost(guestAlias());
+        {
+            ScopedLocalDockerIsGuest guest(true);
+            QVERIFY(!QFileInfo::exists(state));
+            GuestVm::registerFromState();
+            const auto h = managedHost(guestAlias());
+            QVERIFY(h.has_value());
+            QCOMPARE(h->alias, guestAlias());
+            QCOMPARE(h->user, QStringLiteral("remora"));
+            QVERIFY(h->sshPort > 0);
+            QVERIFY(h->adbLocalFirst > 0);
+            QVERIFY(h->adbCount > 0);
+            QVERIFY(!QFileInfo::exists(state));  // registering reads the defaults, writes nothing
+        }
+        QCOMPARE(localDockerIsGuest(), platform);
+        forgetManagedHost(guestAlias());
+        QVERIFY(!managedHost(guestAlias()).has_value());
+    }
+
     // QEMU answers but Docker in it never does: no second QEMU, a wait that ends on its budget,
     // and Docker's own words in the failure.
     void dockerUnavailableFailsWithinTheBudget() {

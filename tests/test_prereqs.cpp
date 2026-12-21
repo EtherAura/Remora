@@ -1354,6 +1354,55 @@ private slots:
         QVERIFY(good.label.contains(QStringLiteral("610.57.04")));
     }
 
+    // bd remora-c19e. Real hosts produce the two half-known states — a module loaded with no
+    // userspace library found, or a library installed with no module loaded — and neither is a
+    // comparison, so neither may grow a row or change readiness. The two sides use versions that
+    // disagree: a guard that let one side through alone would add a row claiming a match nobody
+    // checked, and that row fails this test.
+    void nvidiaAbiMatchNeedsBothVersions() {
+        HostCapabilities c = linuxClient();
+        c.inDockerGroup = true;
+        c.dockerDaemonOk = true;
+        c.modAshmem = true;
+        const auto has = [](const QVector<PrereqResult> &v, const QString &key) {
+            for (const PrereqResult &r : v)
+                if (r.key == key) return true;
+            return false;
+        };
+        const QString abi = QStringLiteral("nvidia_abi_match");
+        const QVector<PrereqResult> none = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
+        QVERIFY(!has(none, abi));
+        const bool baseline = isReady(none);
+        QVERIFY(baseline);
+
+        // Only the kernel side: a loaded module, no userspace library found.
+        HostCapabilities kernelOnly = c;
+        kernelOnly.nvidiaVersions.kernel = QStringLiteral("610.43.03");
+        const QVector<PrereqResult> k = checkReadiness(Backend::Bare, kernelOnly, true);
+        QVERIFY(!has(k, abi));
+        QCOMPARE(isReady(k), baseline);
+        QCOMPARE(k.size(), none.size());
+
+        // An engaged but empty kernel value with no userspace is no pair either.
+        HostCapabilities kernelEmpty = c;
+        kernelEmpty.nvidiaVersions.kernel = QString();
+        const QVector<PrereqResult> ke = checkReadiness(Backend::Bare, kernelEmpty, true);
+        QVERIFY(!has(ke, abi));
+        QCOMPARE(isReady(ke), baseline);
+
+        // Only the userspace side: libraries installed (one, then several), no module loaded.
+        HostCapabilities userOnly = c;
+        userOnly.nvidiaVersions.userspace = QStringList{QStringLiteral("610.57.04")};
+        const QVector<PrereqResult> u = checkReadiness(Backend::Bare, userOnly, true);
+        QVERIFY(!has(u, abi));
+        QCOMPARE(isReady(u), baseline);
+        QCOMPARE(u.size(), none.size());
+        userOnly.nvidiaVersions.userspace << QStringLiteral("610.43.03");
+        const QVector<PrereqResult> u2 = checkReadiness(Backend::Bare, userOnly, true);
+        QVERIFY(!has(u2, abi));
+        QCOMPARE(isReady(u2), baseline);
+    }
+
     // Host encode is reported so it can be DISCOVERED, and never blocks: a machine that does not
     // want it is not broken for lacking it. Before these checks a missing piece surfaced only at
     // connect, as a log line the CLI summarises away.
