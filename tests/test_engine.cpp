@@ -4332,6 +4332,37 @@ exit "$CPU_RC"
         QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
     }
 
+    // The early refusals report the network's parent too: the connect hint falls back to the
+    // resolved one otherwise, which in the login race is the Wi-Fi card.
+    void hostRouteRefusalNamesTheNetworksParent() {
+        FakeSpawner sp;
+        sp.shimIpAnswers = true;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const HostRouteResult r =
+            ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
+        QVERIFY(!r.ok);
+        QCOMPARE(r.parent, QStringLiteral("UMN"));
+        QVERIFY(sp.shimRuns.isEmpty());
+    }
+
+    // A network that names its parent but no subnet, on a host with no route at resolve time:
+    // no shim address can be derived, and the refusal still names the parent it adopted.
+    void hostRouteUnresolvedShapeNamesTheNetworksParent() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = QStringLiteral("UMN|||");
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare));
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QStringLiteral("unresolved")), qPrintable(r.detail));
+        QCOMPARE(r.parent, QStringLiteral("UMN"));
+        QVERIFY(sp.shimRuns.isEmpty());
+    }
+
     // A configured pool and shim address are the operator's: the network supplies the parent, not
     // replacements for what was stated.
     void hostRouteKeepsAConfiguredShimAddress() {
@@ -4345,6 +4376,84 @@ exit "$CPU_RC"
             ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
         QVERIFY2(r.ok, qPrintable(r.detail));
         QVERIFY(sp.shimRuns.first().contains(QStringLiteral("ip addr replace 192.168.0.200/32")));
+    }
+
+    // The login race with the Wi-Fi on ANOTHER subnet: the resolver derived pool and shim address
+    // from it, and the shim went onto the right parent with an address and route nobody on the
+    // network's subnet answers. Both are derived again from the network's own subnet.
+    void hostRouteRederivesAPoolAndShimFromAnotherSubnet() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const ResolvedConfig rc =
+            resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("10.20.0.0/24")));
+        QCOMPARE(rc.macvlanShimIp.value_or(QString()), QStringLiteral("10.20.0.239"));  // the race
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, rc);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(sp.shimRuns.size(), 1);
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip link add remora-shim0 link UMN")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("10.20.0.")), qPrintable(run));
+    }
+
+    // The same applies to a configured pool and shim address outside the network's subnet: they
+    // cannot work on it, so they are replaced rather than routed to nowhere.
+    void hostRouteReplacesAConfiguredPoolAndShimOutsideTheNetwork() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        cfg.network.macvlanRange = QStringLiteral("10.20.0.64/28");
+        cfg.network.macvlanShimIp = QStringLiteral("10.20.0.63");
+        const HostRouteResult r = ensureMacvlanHostRoute(
+            sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("10.20.0.0/24"))));
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("10.20.0.")), qPrintable(run));
+    }
+
+    // A pool outside the network whose "one below" happens to land inside it (here the broadcast
+    // address of 192.168.0.0/24): that shim address came from the replaced pool and moves with it.
+    void hostRouteMovesAShimDerivedFromAReplacedPool() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const ResolvedConfig rc =
+            resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("192.168.1.0/28")));
+        QCOMPARE(rc.macvlanShimIp.value_or(QString()), QStringLiteral("192.168.0.255"));
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, rc);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("192.168.0.255")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("192.168.1.")), qPrintable(run));
+    }
+
+    // A configured pool inside the network's subnet is the operator's, and so is the shim address
+    // derived from it: neither is moved to the top /28.
+    void hostRouteKeepsAConfiguredPoolInsideTheNetwork() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        cfg.network.macvlanRange = QStringLiteral("192.168.0.64/28");
+        const HostRouteResult r =
+            ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.63/32")), qPrintable(run));
+        // the pin 192.168.0.78 is inside the pool, so the pool route alone carries it
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.64/28'")), qPrintable(run));
     }
 
     // The deploy-time check judges a pinned address against the subnet the container will really
@@ -4386,6 +4495,25 @@ exit "$CPU_RC"
         QVERIFY(!r.ok);
         QVERIFY2(r.detail.contains(QStringLiteral("own NIC (UMN)")), qPrintable(r.detail));
         QVERIFY2(!r.detail.contains(QStringLiteral("(wlp6s0)")), qPrintable(r.detail));
+    }
+
+    // …and the blocks it prints are the ones the shim was built with, from the network's shape.
+    // With no default route at resolve time the resolved config has no subnet, so its own routes
+    // were the pinned address alone and the remedy left out the auto-IP pool.
+    void connectFailureHintNamesTheShimsRoutes() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        sp.adbStates = QStringList{QStringLiteral("unknown")};  // nothing ever answers
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        auto ctx = makeContext(cfg, Backend::Bare);
+        RecordingSink sink;
+        const StepResult r = doConnect(sp, ctx, sink, 2, 0, 0, 1);
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QStringLiteral("install UMN 192.168.0.240/28 192.168.0.78")),
+                 qPrintable(r.detail));
     }
 
     void hostRouteRespectsTheOptOut() {
@@ -4531,6 +4659,29 @@ exit "$CPU_RC"
             QVERIFY2(rep.contains(QLatin1String(sec)), sec);
         QVERIFY(hasCall(sp, "logcat"));  // recent logcat captured
         QVERIFY(rep.contains(QStringLiteral("192.168.0.90:5556")));  // live target resolved
+    }
+
+    // doctor's readiness section carries the same bare-only row `check` shows and preflight refuses
+    // on; the profile goes through the resolver, which is what fills the list.
+    void doctorReportNamesBareOnlyGpuSettings() {
+        RemoraConfig cfg = withGuest();
+        cfg.gpu.mode = GpuMode::Host;
+        cfg.mirror.hostEncode = true;
+        FakeSpawner sp;
+        const QString rep = doctorReport(sp, cfg, Backend::Remote, QStringLiteral("default"));
+        const qsizetype ready = rep.indexOf(QLatin1String("## readiness"));
+        const qsizetype versions = rep.indexOf(QLatin1String("## versions"));
+        QVERIFY(ready >= 0 && versions > ready);
+        const QString section = rep.mid(ready, versions - ready);
+        QVERIFY2(section.contains(
+                     QLatin1String("[MISSING] no bare-only GPU settings (host_encode=true)")),
+                 qPrintable(section));
+
+        // The same request in guest mode never took effect, so there is nothing to report.
+        cfg.gpu.mode.reset();
+        FakeSpawner guestSp;
+        QVERIFY(!doctorReport(guestSp, cfg, Backend::Remote, QStringLiteral("default"))
+                     .contains(QLatin1String("bare-only")));
     }
 
     void doctorReportSurvivesDeadTarget() {

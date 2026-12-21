@@ -294,6 +294,8 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     // (bd remora-9hvy). The price is that keys RETIRED from the model linger in remorarc
     // instead of evaporating on the next save; loaders already ignore what they don't read.
     // "Unset optional deletes the key" still holds — for keys the model knows.
+    // Read as the loader reads it, before the group opens: the gpu_mode write below needs it.
+    const QString defaultsGpuMode = s.value(QStringLiteral("Defaults/gpu_mode")).toString().trimmed();
     s.beginGroup(QStringLiteral("Instance-") + name);
     const auto wStr = [&](const char *k, const std::optional<QString> &v) {
         if (v) s.setValue(k, *v);
@@ -330,11 +332,21 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wInt("max_fps", c.display.maxFps);
     wBool("use_memfd", c.display.useMemfd);
     wStr("timezone", c.display.timezone);
-    // An unrecognised instance mode can coexist with a valid inherited mode. An explicit
-    // correction clears the diagnostic so the selected valid mode is saved instead.
-    if (c.gpu.unrecognisedMode) s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
-    else if (c.gpu.mode) s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
-    else s.remove("gpu_mode");
+    // While an unrecognised mode is held for preflight to refuse, gpu_mode is left exactly as the
+    // file has it, neither written nor removed, wherever the file already yields that diagnostic:
+    // a typo in this section survives byte for byte (the loader kept it trimmed), and one that
+    // lives only in [Defaults] is not copied in. Only a diagnostic the file cannot reproduce, as
+    // when a renamed profile is saved under a section with no gpu_mode, is written out, so that
+    // section is still refused rather than deploying an inherited mode. An explicit correction
+    // clears the diagnostic, and the selected valid mode is saved instead.
+    if (c.gpu.unrecognisedMode) {
+        if (!s.contains("gpu_mode") && defaultsGpuMode != *c.gpu.unrecognisedMode)
+            s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
+    } else if (c.gpu.mode) {
+        s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
+    } else {
+        s.remove("gpu_mode");
+    }
     wStr("gpu_node", c.gpu.gpuNode);
     wStr("gpu_driver", c.gpu.gpuDriver);
     wStr("gralloc", c.gpu.gralloc);

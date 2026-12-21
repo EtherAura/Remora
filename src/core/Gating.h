@@ -77,7 +77,10 @@ QVector<FeatureVersionGap> featureVersionGaps(const QSet<QString> &enabledFeatur
 // featurePatchGaps: gaps warn when a required patch is NOT enabled, this names the ones that ARE
 // enabled and must therefore actually LAND. buildApplyPatchCommands turns a conflict on one of
 // these into a hard failure instead of a green build that ships the feature missing (bd
-// remora-82c.1). Empty features resolve to defaultBuildSet(), same as featurePatchGaps.
+// remora-82c.1). It takes no version, so unlike featurePatchGaps an empty set resolves to the
+// universal defaults, defaultBuildSet(), which leave out the release-scoped ones (mirror_agent on
+// Android 17). Callers pass a set already resolved with defaultBuildSet(androidVersion), as
+// `source-build` and the GUI's build do.
 QMap<QString, QString> featureRequiredPatchOwners(const QSet<QString> &enabledFeatures);
 
 // Everything irrelevantPatches() is allowed to judge a patch against. A struct rather than four
