@@ -281,6 +281,8 @@ public:
     QMap<QString, QString> pmPaths;  // per-package `pm path` payload
     QMap<QString, int> pmPathRc;
     bool pullOk = true, installOk = true;
+    bool failFirstInstall = false;
+    QList<QStringList> installCalls;
     QStringList apkPulls;
     std::function<void(const QString &, int &)> pullApk;
     // the data carry's rooted halves (bd remora-4ei.73): the source tar pack, adb push, and the
@@ -299,6 +301,8 @@ public:
     ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
                    const LineSink &) override {
         calls << argv.join(QLatin1Char(' '));
+        const bool installMultiple = argv.contains(QStringLiteral("install-multiple"));
+        if (installMultiple) installCalls.append(argv);
         const QString cmd = argv.join(QLatin1Char(' '));
         auto R = [](int rc, QString out = {}, QString err = {}) { return ProcResult{rc, out, err}; };
 
@@ -534,8 +538,10 @@ public:
                 return dataRestoreOk ? R(0) : R(1, {}, "restorecon: failed");
             return R(0);  // the rm -f cleanups
         }
-        if (argv.value(0) == "adb" && argv.contains(QStringLiteral("install-multiple")))
-            return installOk ? R(0) : R(1, {}, "INSTALL_FAILED_TEST");
+        if (argv.value(0) == "adb" && installMultiple) {
+            const bool fail = !installOk || (failFirstInstall && installCalls.size() == 1);
+            return fail ? R(1, {}, "INSTALL_FAILED_TEST") : R(0);
+        }
         if (argv.value(0) == "adb" && cmd.contains("get-state"))
             return R(adbStateRc, pop(adbStates, "device"));
         if (argv.value(0) == "adb" && cmd.contains("getprop")) return R(0, pop(bootStates, "1"));
@@ -9593,6 +9599,33 @@ esac
         const AppOpCounts c = importApks(sp, QString(), jobs, true, {});
         QCOMPARE(c.done, 2);
         QVERIFY(sp.calls.isEmpty());
+    }
+
+    void importApksContinuesWithLooseApkAfterFailedSplit() {
+        FakeSpawner sp;
+        sp.failFirstInstall = true;
+        const QString target = QStringLiteral("10.0.0.5:5555");
+        const QString base = QStringLiteral("/tmp/my apps/com.split/base.apk");
+        const QString split = QStringLiteral("/tmp/my apps/com.split/split_config.en.apk");
+        const QString loose = QStringLiteral("/tmp/my apps/loose app.apk");
+        const QList<ApkJob> jobs = {
+            {QStringLiteral("com.split"), {base, split}},
+            {QStringLiteral("loose app.apk"), {loose}},
+        };
+        QStringList lines;
+        const LineSink sink = [&lines](const QString &, const QString &t) { lines << t; };
+        const AppOpCounts c = importApks(sp, target, jobs, false, sink);
+
+        QCOMPARE(sp.installCalls.size(), 2);
+        QCOMPARE(sp.installCalls.at(0),
+                 (QStringList{"adb", "-s", target, "install-multiple", "-r", "-g", base, split}));
+        QCOMPARE(sp.installCalls.at(1),
+                 (QStringList{"adb", "-s", target, "install-multiple", "-r", "-g", loose}));
+        QCOMPARE(c.failed, 1);
+        QCOMPARE(c.done, 1);
+        QCOMPARE(lines.size(), 2);
+        QVERIFY(lines.at(0).startsWith(QLatin1String("  FAIL com.split")));
+        QCOMPARE(lines.at(1), QStringLiteral("  ok   loose app.apk"));
     }
 
     // bd remora-4ei.73 — window modes ride along with a transfer, but the target's own stored
