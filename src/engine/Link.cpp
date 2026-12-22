@@ -535,13 +535,19 @@ void LinkServer::connectSource(QSslSocket *sock, const QString &sourceId, const 
     } else if (const auto profile = profileFromSourceId(sourceId)) {
         const QString adb = sources_.adbTarget(*profile, &error);
         if (adb.isEmpty()) return refuse(sock, error);
-        const auto port = forwardFor(adb, &error);
-        if (!port) return refuse(sock, error);
         auto *tcp = new QTcpSocket(sock);
-        tcp->connectToHost(QHostAddress::LocalHost, *port);
-        if (!tcp->waitForConnected(3000)) {
-            forwards_.remove(adb);  // a forward that does not answer is remade next time
-            return refuse(sock, QStringLiteral("%1's agent is not answering").arg(*profile));
+        // A guest restart drops adb's listener even when the profile comes back on the
+        // same address. Rebuild a dead cached forward once, before sending any data.
+        // Windows may report a timeout instead of refusing the loopback connection.
+        for (bool cached = forwards_.contains(adb); ; cached = false) {
+            const auto port = forwardFor(adb, &error);
+            if (!port) return refuse(sock, error);
+            tcp->connectToHost(QHostAddress::LocalHost, *port);
+            if (tcp->waitForConnected(cached ? 500 : 3000)) break;
+            forwards_.remove(adb);
+            if (!cached)
+                return refuse(sock, QStringLiteral("%1's agent is not answering").arg(*profile));
+            tcp->abort();
         }
         tcp->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         target = tcp;

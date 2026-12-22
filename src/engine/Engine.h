@@ -341,6 +341,9 @@ struct HostRouteResult {
     // The NIC the shim was reconciled against: the existing network's parent when docker reports
     // one, else the resolved parent. The connect failure hint names this one (bd remora-8pts).
     QString parent;
+    // The blocks the shim was reconciled with (macvlanShimRoutes on the same adopted shape), set
+    // alongside `parent`. The connect failure hint prints these when there are any.
+    QStringList routes;
 };
 HostRouteResult ensureMacvlanHostRoute(Spawner &sp, const ResolvedConfig &rc,
                                        const LineSink &log = {});

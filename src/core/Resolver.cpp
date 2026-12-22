@@ -258,7 +258,10 @@ static void applyHostGpu(ResolvedConfig &r, const HostGpu &h) {
 // that is up, addressed, and unreachable — the worst kind of failure to debug.
 static void applyNetwork(ResolvedConfig &r, const NetworkConfig &n,
                          const std::optional<HostCapabilities> &caps, const QString &defaultMode) {
-    r.networkMode = pick(n.networkMode, defaultMode);
+    // Trimmed once here, so Builders, Chain and plan all compare one name: a quoted " macvlan " is
+    // macvlan, and a blank mode is unset (the backend's default) rather than a mode called "".
+    const QString mode = n.networkMode.has_value() ? n.networkMode->trimmed() : QString();
+    r.networkMode = mode.isEmpty() ? defaultMode : mode;
     if (r.networkMode != QLatin1String("macvlan")) {
         r.dockerNetwork = std::nullopt;
         r.macvlanIp = std::nullopt;

@@ -1,0 +1,51 @@
+From: Remora <remora@localhost>
+Date: Sun, 20 Dec 2026 15:13:00 -0500
+Subject: [PATCH] marl: shorten idle spins in small software containers
+
+Reduce spin time and poll iterations between work stealing attempts on
+CPU-limited guests. Leave the worker count and task queues unchanged.
+Retain upstream scheduling outside the Remora software container.
+
+diff --git a/third_party/marl/src/scheduler.cpp b/third_party/marl/src/scheduler.cpp
+--- a/third_party/marl/src/scheduler.cpp
++++ b/third_party/marl/src/scheduler.cpp
+@@ -19,6 +19,12 @@
+ #include "marl/debug.h"
+ #include "marl/thread.h"
+ #include "marl/trace.h"
++
++#if defined(__ANDROID__)
++#include <string.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++#endif
+ 
+ #if defined(_WIN32)
+ #include <intrin.h>  // __nop()
+@@ -638,10 +644,24 @@
+   TRACE("SPIN");
+   Task stolen;
+ 
+-  constexpr auto duration = std::chrono::milliseconds(1);
++  // In small software guests, busy workers compete with SurfaceFlinger and
++  // the video encoder on every frame. Keep stealing short bursts of work,
++  // then return the CPU to the other stages of the frame.
++#if defined(__ANDROID__)
++  static const bool shortSpin = [] {
++    char mode[PROP_VALUE_MAX] = {};
++    __system_property_get("ro.boot.remora_gpu_mode", mode);
++    return strcmp(mode, "guest") == 0 && access("/dev/.remora-container", F_OK) == 0 &&
++           marl::Thread::numLogicalCPUs() <= 8;
++  }();
++#else
++  constexpr bool shortSpin = false;
++#endif
++  const auto duration = std::chrono::microseconds(shortSpin ? 70 : 1000);
++  const int polls = shortSpin ? 16 : 256;
+   auto start = std::chrono::high_resolution_clock::now();
+   while (std::chrono::high_resolution_clock::now() - start < duration) {
+-    for (int i = 0; i < 256; i++)  // Empirically picked magic number!
++    for (int i = 0; i < polls; i++)
+     {
+       // clang-format off
+       nop(); nop(); nop(); nop(); nop(); nop(); nop(); nop();

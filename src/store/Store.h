@@ -12,6 +12,10 @@ namespace remora {
 // [Defaults] group. Layered read: dataclass defaults < [Defaults] < [Instance-<name>].
 QString defaultRemorarcPath();
 QStringList listInstances(const QString &path);
+// The phone link can also reach the Windows starter before its first save. Only offer it
+// when its own container is running. Saved profiles still go through the usual adb check.
+QStringList linkInstances(const QString &path,
+                          const std::function<bool(const QString &container)> &guestRunning);
 QString activeInstance(const QString &path, const QString &fallback = QStringLiteral("default"));
 void setActiveInstance(const QString &path, const QString &name);
 RemoraConfig loadInstance(const QString &path, const QString &name);

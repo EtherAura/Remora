@@ -1,7 +1,6 @@
 #!/bin/bash
-# The phone app's tests that need no phone (bd remora-6a1k.4): its QR decoder, which uses no
-# Android classes, on this computer's JVM against the codes qrencode draws and the one Remora
-# draws itself (tests/fixtures/link-qr.txt).
+# The phone app's JVM tests: input ordering, icon caching, video on an idle stream and QR decoding against
+# qrencode and Remora's own code (tests/fixtures/link-qr.txt).
 #
 # Before them, on every machine, the manifest must declare the local network permission.
 #
@@ -43,11 +42,22 @@ fi
 check_manifest "$SELF/../AndroidManifest.xml"
 
 OUT="${1:-$SELF/../out/test}"
-for tool in javac java qrencode; do
+for tool in javac java; do
     command -v "$tool" >/dev/null || { echo "skipped: no $tool" >&2; exit 77; }
 done
 rm -rf "$OUT" && mkdir -p "$OUT"
+SRC="$SELF/../src/io/github/etheraura/remora/phone"
 javac -encoding UTF-8 -nowarn -d "$OUT" \
-    "$SELF/../src/io/github/etheraura/remora/phone/QrDecoder.java" "$SELF/QrDecoderTest.java"
+    "$SRC/Proto.java" "$SELF/VideoOptionsTest.java" "$SELF/PointerTest.java" \
+    "$SRC/ControlWriter.java" "$SELF/ControlWriterTest.java" \
+    "$SRC/IconStore.java" "$SELF/IconStoreTest.java" \
+    "$SRC/VideoOutput.java" "$SELF/VideoOutputTest.java" \
+    "$SRC/QrDecoder.java" "$SELF/QrDecoderTest.java"
+java -cp "$OUT" io.github.etheraura.remora.phone.VideoOptionsTest
+java -cp "$OUT" io.github.etheraura.remora.phone.PointerTest
+java -cp "$OUT" io.github.etheraura.remora.phone.ControlWriterTest
+java -cp "$OUT" io.github.etheraura.remora.phone.IconStoreTest "$OUT"
+java -cp "$OUT" io.github.etheraura.remora.phone.VideoOutputTest
+command -v qrencode >/dev/null || { echo "skipped: no qrencode" >&2; exit 77; }
 exec java -Djava.awt.headless=true -cp "$OUT" io.github.etheraura.remora.phone.QrDecoderTest \
     "$SELF/../../tests/fixtures/link-qr.txt"

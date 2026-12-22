@@ -19,6 +19,31 @@ implements the same session kinds: `list-apps` from the desktop entries, `new-di
 `start_app`, a video and an audio connection, and the same control messages. So the phone has one
 decoder, one input mapper and one launcher with a section per source.
 
+The phone reads video packets and displays decoded frames on separate threads. A tap may
+produce just one frame. The decoder can finish that frame while the reader waits for more
+data. After a stall, the output thread checks for up to four newer decoded pictures
+without waiting. It releases an older picture without displaying it only after receiving a
+newer one. The limit keeps the screen updating even during a continuous burst. On a resize
+the phone stops the old output thread before releasing its decoder.
+
+For touch input the view requests unbuffered dispatch. Each move carries all current fingers
+in one write. If the socket is busy, a newer move can replace the last unsent move. A press,
+release, cancellation, key or other control message always keeps its place in the sequence.
+Each finger sends its own down and up with a stable contact ID. The agent assigns the Android
+pointer index, which can change while that finger is still down. Cancel ends the whole gesture.
+
+Android app sessions request `low_latency=true`. On software-rendered guests that advertise
+the native AVC encoder, the phone selects it explicitly so *Full* can keep the phone's pixel
+dimensions and density through rotation. This requires both the updated phone app and the
+image with the native library. Other guests keep the link's codec selection, including
+hardware encoding where available. Both software paths can skip obsolete input frames
+under load. The phone still decodes every compressed frame in order.
+
+While a session is in the foreground, the app requests Android's low-latency Wi-Fi mode
+to reduce delays from radio power saving. The `WAKE_LOCK` permission is for this Wi-Fi
+lock. The app releases it on pause, even if audio continues. Android can ignore the
+request, and using it may increase battery use during play.
+
 Two additions to the protocol: `app-icon`, the app's launcher icon as a PNG (on the computer, from
 the desktop's icon theme; on a profile's Android, from its package manager), because a phone has
 no shell on the device to ask; and a source description in the listing, so the phone can default
@@ -38,6 +63,12 @@ every connection is TLS with both certificates pinned, carrying protocol v3 unch
 bridges a phone to each running instance's agent over the forward that exists already, and to the
 host agent locally. The wire format is [LINK_PROTOCOL.md](LINK_PROTOCOL.md). Away from home, the
 phone reaches the computer through the user's own VPN; Remora runs no relay.
+
+On Android 17 and later, Remora checks `ACCESS_LOCAL_NETWORK` before pairing, refreshing
+saved computers or restoring a session. The empty computer list and the scanner can open
+without the permission. When access is denied, Remora explains how to grant *Nearby devices*
+and keeps the pairing link available for a retry. The socket check also covers background
+connections if access changes while the app is running.
 
 ## 3. Linux apps: a virtual screen in the live Plasma session
 
@@ -280,8 +311,8 @@ captured from it, its input injected into it, its sound from its own process.
   H.264, which every client decodes; START waits for that encoder, since it names the codec. Media
   Foundation's software H.264 keeps eight frames in flight whatever its low-latency setting (FFmpeg
   sets it as a VT_UI4, Windows documents a VT_BOOL), so on a still screen the agent feeds it the last
-  frame again at once until a frame after the last change is out, which the phone's decoder needs
-  too before it shows that change.
+  frame again at once until a frame after the last change is out. This also lets older versions
+  of the phone app display the change when they check for output on the next packet.
 - **Input** goes through the same translator (`core/HostInput`) into touch injection, SendInput for
   the pointer and wheel, scancodes for keys and Unicode for text. One desk, as on Linux.
 - **Sound** is WASAPI process loopback of the app's process tree, encoded as Opus. It cannot be
