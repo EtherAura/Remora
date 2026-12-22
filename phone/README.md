@@ -11,11 +11,19 @@ at the phone's own size and density ([docs/PHONE_APP.md](../docs/PHONE_APP.md)).
   itself draws (`tests/fixtures/link-qr.txt`). The phone's key is made in the
   Android Keystore and never leaves it; each side pins the other's certificate
   ([LINK_PROTOCOL.md](../docs/LINK_PROTOCOL.md)).
+- **Nearby devices** — on Android 17 or later, allow this permission when Remora first
+  connects to your computer. If you decline, choose *Try again* or *Open settings* and
+  allow *Nearby devices* under *Permissions*. If the pairing code has expired, scan a new one.
 - **Sources** — this computer's apps while `remora-host-agent serve` runs, and every profile whose
   Android is up, while `remora link serve` (or `remora-link.service`) lets phones in.
+  Each visit gets the current app list. The phone keeps icons for each computer and profile in
+  memory and in its private cache. Renaming an app requests a new icon. Other icon changes
+  refresh in the background on the next visit after a day, with the last good icon still visible.
 - **A session** — a new display of the phone's size on the source, the app launched on it,
   decoded in the phone's hardware; touch or a pointer, the keyboard, Back, rotation, sound and the
-  clipboard go both ways over protocol v3 ([MIRROR_AGENT.md](../docs/MIRROR_AGENT.md)).
+  clipboard go both ways over protocol v3 ([MIRROR_AGENT.md](../docs/MIRROR_AGENT.md)). The
+  phone's screen runs at its fastest refresh rate while the session is in front, so a frame that
+  arrives a little late is shown at the next refresh instead of being merged with the one after.
 - **Session controls** — a small handle on the edge of the screen, which can be dragged anywhere
   along either side and stays where it was left. It opens a panel: *Keyboard*; *Paste from phone*,
   which types what the phone copied into the app's focused field; *Input*; *Size* and *Scale*, both
@@ -32,10 +40,12 @@ at the phone's own size and density ([docs/PHONE_APP.md](../docs/PHONE_APP.md)).
   session on the way back. Android cuts a backgrounded app's network and mutes its sound unless it
   runs a foreground service, so the app runs one for each session, and asks once to show its
   notification.
-- **Session size** — on the main screen: *Full* asks for the phone's own pixels; *Balanced* and
-  *Light* cap the remote display's long side at 1920 or 1280 px, at proportionally lower density,
-  so the app is laid out the same and the phone scales the picture up. A fraction of the work for
-  the computer's GPU, the network and the phone's decoder. It changes from inside a session too.
+- **Session size** — *Full* asks for the phone's own pixels. *Balanced*, *Light* and *Fast* cap
+  the remote display's long side at 1920, 1280 and 720 pixels respectively. Density scales with
+  the display so the app keeps its layout. With the updated phone app and Android image,
+  *Full* automatically uses the low-delay software encoder on Windows guests that render
+  Android on the CPU. Older software encoders may limit the long side to 2048 pixels.
+  Change the size on the main screen or with *Size* in the session controls.
 - **Scale** — how large the app is laid out, per source, from 50 to 150% of the phone's own
   density: smaller fits more of a desktop app on the phone. A desktop app that cannot be as small
   as the phone's screen at that scale (Elisa's window is at least 612x459) is shown at the largest

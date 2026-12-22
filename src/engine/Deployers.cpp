@@ -1110,11 +1110,16 @@ private:
 
     StepResult hostPrereqs(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "host-prereqs");
-        sp_.run({"mkdir", "-p", ctx.rc.dataDir}, {}, log);
+        if (const auto r = sp_.run({"mkdir", "-p", ctx.rc.dataDir}, {}, log); r.rc != 0)
+            return StepResult::fail(QStringLiteral("could not create the data directory %1")
+                                        .arg(ctx.rc.dataDir), r.stderrTail);
         // pre-create the overlayfs base too — docker would auto-create a missing bind source
         // root-owned, which blocks seeding it from an unprivileged shell later
-        if (ctx.rc.useOverlayfs)
-            sp_.run({"mkdir", "-p", ctx.rc.dataBaseDir}, {}, log);
+        if (ctx.rc.useOverlayfs) {
+            if (const auto r = sp_.run({"mkdir", "-p", ctx.rc.dataBaseDir}, {}, log); r.rc != 0)
+                return StepResult::fail(QStringLiteral("could not create the shared base directory %1")
+                                            .arg(ctx.rc.dataBaseDir), r.stderrTail);
+        }
         QStringList notes{QStringLiteral("data dir %1").arg(ctx.rc.dataDir)};
         const QString nf = netfilterNote(log);
         if (!nf.isEmpty()) {
@@ -1473,11 +1478,13 @@ private:
         if (const QString ro = roOverridesRefusal(ctx.rc.roOverrides); !ro.isEmpty())
             return StepResult::fail(ro);
         if (auto miss = missingHostTools(sp_, log)) return *miss;
-        if (sp_.run(Spawner::sshArgv(ctx.guest, "echo ok"), {}, log).out.trimmed() !=
-            QLatin1String("ok"))
+        const auto ready = [&](const QString &command) {
+            const ProcResult result = sp_.run(Spawner::sshArgv(ctx.guest, command), {}, log);
+            return result.rc == 0 && result.out.trimmed() == QLatin1String("ok");
+        };
+        if (!ready(QStringLiteral("echo ok")))
             return StepResult::fail(QStringLiteral("remote %1 not reachable over ssh").arg(ctx.guest));
-        if (sp_.run(Spawner::sshArgv(ctx.guest, "docker info >/dev/null 2>&1 && echo ok"), {}, log)
-                .out.trimmed() != QLatin1String("ok"))
+        if (!ready(QStringLiteral("docker info >/dev/null 2>&1 && echo ok")))
             return StepResult::fail("docker not usable on the remote (group/daemon?)");
         // After the reachability checks, never before: the shape probe reads the REMOTE filesystem,
         // and an unreachable host answering nothing must not be mistaken for a shape.

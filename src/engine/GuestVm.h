@@ -76,7 +76,12 @@ public:
     StepResult writeDiagnostics();
 
 private:
-    StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, bool disableXsave);
+    // What an earlier attempt of the same start found it has to give up.
+    struct Retry {
+        bool disableXsave = false;  // the kernel panicked in XSAVE setup
+        bool qemuIrqchip = false;   // WHPX's own interrupt controller did not boot the guest
+    };
+    StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, Retry retry);
     Spawner &sp_;
     int startBudgetMs_;
 };

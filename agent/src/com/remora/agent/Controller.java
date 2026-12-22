@@ -226,7 +226,7 @@ public final class Controller {
      * (client-side cached in DisplayManagerGlobal), so it tracks a resize without extra wiring.
      * Values past [0, 1] are a drag beyond the edge and pass through.
      */
-    private float[] mapToDisplay(ControlMessage m) {
+    private DisplayInfo displayForPoint(ControlMessage m) {
         if (!Float.isFinite(m.x) || !Float.isFinite(m.y)) return null;
         final int display = inputDisplay();
         if (display < 0) return null;
@@ -235,7 +235,7 @@ public final class Controller {
             Ln.w("no display info for display " + display + " — dropping positional event");
             return null;
         }
-        return new float[]{m.x * info.logicalWidth, m.y * info.logicalHeight};
+        return info;
     }
 
     /** The PointersState key: the tool in the high half, so a finger and the mouse never collide. */
@@ -245,10 +245,28 @@ public final class Controller {
 
     private void injectPointer(ControlMessage m) {
         long now = SystemClock.uptimeMillis();
-        float[] point = mapToDisplay(m);
-        if (point == null) return;
+        if (m.tool == ControlMessage.TOOL_FINGER && m.action == MotionEvent.ACTION_CANCEL) {
+            // Older phones send one cancel per contact. Send one event with all the
+            // current points, then forget them even if the display disappeared.
+            if (pointersState.isEmpty()) return;
+            int count = pointersState.update(pointerProperties, pointerCoords);
+            pointersState.clear();
+            MotionEvent cancel = MotionEvent.obtain(lastTouchDown, now, MotionEvent.ACTION_CANCEL,
+                    count, pointerProperties, pointerCoords, 0, 0, 1f, 1f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0);
+            injectEvent(cancel, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
+            cancel.recycle();
+            return;
+        }
+        DisplayInfo info = displayForPoint(m);
+        if (info == null) return;
 
         int action = m.action;
+        // Old clients send the masked secondary action, without its index.
+        if (m.tool == ControlMessage.TOOL_FINGER) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN) action = MotionEvent.ACTION_DOWN;
+            if (action == MotionEvent.ACTION_POINTER_UP) action = MotionEvent.ACTION_UP;
+        }
         int buttons = m.buttons;
         int pointerIndex = pointersState.getPointerIndex(pointerKey(m));
         if (pointerIndex == -1) {
@@ -256,9 +274,17 @@ public final class Controller {
             return;
         }
         PointersState.Pointer pointer = pointersState.get(pointerIndex);
-        pointer.x = point[0];
-        pointer.y = point[1];
+        pointer.x = m.x * info.logicalWidth;
+        pointer.y = m.y * info.logicalHeight;
         pointer.pressure = m.pressure;
+
+        // The phone sends a record per finger. Inject one snapshot of the live contacts
+        // instead of making Android process a queue of half-updated two-thumb positions.
+        if (m.tool == ControlMessage.TOOL_FINGER && action == MotionEvent.ACTION_MOVE
+                && pointersState.hasMultiplePointers()) {
+            reader.drainFingerMoves(move -> pointersState.moveActive(pointerKey(move),
+                    move.x * info.logicalWidth, move.y * info.logicalHeight, move.pressure));
+        }
 
         int source;
         boolean activeSecondaryButtons =
@@ -319,6 +345,7 @@ public final class Controller {
                                                pointerProperties, pointerCoords, 0, buttons, 1f,
                                                1f, 0, 0, source, 0);
         injectEvent(event, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
+        event.recycle();
     }
 
     private boolean injectMouse(int action, long now, int pointerCount, int buttons,
@@ -332,12 +359,12 @@ public final class Controller {
 
     private void injectScroll(ControlMessage m) {
         long now = SystemClock.uptimeMillis();
-        float[] point = mapToDisplay(m);
-        if (point == null) return;
+        DisplayInfo info = displayForPoint(m);
+        if (info == null) return;
         pointerProperties[0].id = 0;
         MotionEvent.PointerCoords coords = pointerCoords[0];
-        coords.x = point[0];
-        coords.y = point[1];
+        coords.x = m.x * info.logicalWidth;
+        coords.y = m.y * info.logicalHeight;
         coords.setAxisValue(MotionEvent.AXIS_HSCROLL, m.hScroll);
         coords.setAxisValue(MotionEvent.AXIS_VSCROLL, m.vScroll);
         MotionEvent event = MotionEvent.obtain(lastTouchDown, now, MotionEvent.ACTION_SCROLL, 1,
