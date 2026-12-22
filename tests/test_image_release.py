@@ -6,6 +6,7 @@ patch the last good build applied may not go missing silently; the fallback neve
 older Android than the one released; and the catalog can carry a second release at all.
 """
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -28,6 +29,30 @@ weekly = load('weekly_release', 'vendor/release/weekly-release.py')
 pkg = load('package_release', 'vendor/release/package-release.py')
 
 SHA_A, SHA_B, SHA_C = 'a' * 40, 'b' * 40, 'c' * 40
+
+
+class CpuAvcSourceTest(unittest.TestCase):
+    def test_encoder_needs_its_exact_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            audit = {'files': [{'path': '/system_ext/lib64/libremoracpu.so'}]}
+            pin = root / 'vendor/source-build/features/remora_agent/x264.sha256'
+            src = root / 'vendor/remora_agent/x264' / ('x264-%s.tar.bz2' % SHA_A)
+            pin.parent.mkdir(parents=True)
+            src.parent.mkdir(parents=True)
+            self.assertEqual([], pkg.cpu_avc_source(root, root, {'files': []}, root, 'old'))
+            digest = hashlib.sha256(b'source').hexdigest()
+            pin.write_text('%s  %s\n' % (digest, src.name))
+            with self.assertRaises(pkg.PackagingError):
+                pkg.cpu_avc_source(root, root, audit, root, 'missing')
+            src.write_bytes(b'other')
+            with self.assertRaises(pkg.PackagingError):
+                pkg.cpu_avc_source(root, root, audit, root, 'wrong')
+            src.write_bytes(b'source')
+            ref, = pkg.cpu_avc_source(root, root, audit, root, 'image')
+            self.assertEqual(SHA_A, ref['revision'])
+            self.assertEqual(digest, ref['sha256'])
+            self.assertEqual(b'source', (root / ref['file']).read_bytes())
 
 
 def manifest(projects):

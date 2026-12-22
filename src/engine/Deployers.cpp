@@ -1473,11 +1473,13 @@ private:
         if (const QString ro = roOverridesRefusal(ctx.rc.roOverrides); !ro.isEmpty())
             return StepResult::fail(ro);
         if (auto miss = missingHostTools(sp_, log)) return *miss;
-        if (sp_.run(Spawner::sshArgv(ctx.guest, "echo ok"), {}, log).out.trimmed() !=
-            QLatin1String("ok"))
+        const auto ready = [&](const QString &command) {
+            const ProcResult result = sp_.run(Spawner::sshArgv(ctx.guest, command), {}, log);
+            return result.rc == 0 && result.out.trimmed() == QLatin1String("ok");
+        };
+        if (!ready(QStringLiteral("echo ok")))
             return StepResult::fail(QStringLiteral("remote %1 not reachable over ssh").arg(ctx.guest));
-        if (sp_.run(Spawner::sshArgv(ctx.guest, "docker info >/dev/null 2>&1 && echo ok"), {}, log)
-                .out.trimmed() != QLatin1String("ok"))
+        if (!ready(QStringLiteral("docker info >/dev/null 2>&1 && echo ok")))
             return StepResult::fail("docker not usable on the remote (group/daemon?)");
         // After the reachability checks, never before: the shape probe reads the REMOTE filesystem,
         // and an unreachable host answering nothing must not be mistaken for a shape.

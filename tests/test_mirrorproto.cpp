@@ -240,6 +240,86 @@ private slots:
         QVERIFY(!p.error());
     }
 
+    void controlBodyMinimum_data() {
+        // The fixed part of each type's body. A wrong entry would let a short record be read
+        // past its end, or turn a valid one away.
+        QTest::addColumn<int>("type");
+        QTest::addColumn<int>("minimum");
+        QTest::newRow("key") << int(ControlRecord::Key) << 13;
+        QTest::newRow("pointer") << int(ControlRecord::Pointer) << 26;
+        QTest::newRow("scroll") << int(ControlRecord::Scroll) << 20;
+        QTest::newRow("back") << int(ControlRecord::Back) << 1;
+        QTest::newRow("panel") << int(ControlRecord::Panel) << 1;
+        QTest::newRow("clipboard") << int(ControlRecord::Clipboard) << 9;
+        QTest::newRow("resize") << int(ControlRecord::Resize) << 4;
+        QTest::newRow("window") << int(ControlRecord::Window) << 3;
+        QTest::newRow("desk") << int(ControlRecord::Desk) << 1;
+        QTest::newRow("taskbar") << int(ControlRecord::Taskbar) << 1;
+    }
+
+    void controlBodyMinimum() {
+        QFETCH(int, type);
+        QFETCH(int, minimum);
+
+        // Exactly the minimum parses as that type.
+        ControlMessageParser exact;
+        exact.feed(record(quint8(type), QByteArray(minimum, '\0')));
+        const auto m = exact.next();
+        QVERIFY(m.has_value());
+        QCOMPARE(int(m->type), type);
+        QVERIFY(!exact.error());
+
+        // One byte short latches, and a valid record behind it is never delivered.
+        ControlMessageParser shortBody;
+        shortBody.feed(record(quint8(type), QByteArray(minimum - 1, '\0')) + backMessage(1));
+        QVERIFY(!shortBody.next().has_value());
+        QVERIFY(shortBody.error());
+        QVERIFY(!shortBody.next().has_value());
+        QVERIFY(shortBody.error());
+    }
+
+    void controlBodyOptionalParts() {
+        // RESIZE with a fifth byte but no whole dpi field: the dpi stays unset.
+        ControlMessageParser resize;
+        resize.feed(record(quint8(ControlRecord::Resize), hex("0780" "0438" "01")));
+        const auto r = resize.next();
+        QVERIFY(r.has_value());
+        QCOMPARE(r->width, quint16(1920));
+        QCOMPARE(r->height, quint16(1080));
+        QCOMPARE(r->dpi, quint16(0));
+        QVERIFY(!resize.error());
+
+        // TEXT has no fixed part: an empty body is empty text.
+        ControlMessageParser text;
+        text.feed(record(quint8(ControlRecord::Text), QByteArray()));
+        const auto t = text.next();
+        QVERIFY(t.has_value());
+        QCOMPARE(t->type, ControlRecord::Text);
+        QVERIFY(t->text.isEmpty());
+        QVERIFY(!text.error());
+
+        // PANEL reads back the panel it names.
+        ControlMessageParser panel;
+        panel.feed(panelMessage(Panel::QuickSettings));
+        const auto pm = panel.next();
+        QVERIFY(pm.has_value());
+        QCOMPARE(pm->type, ControlRecord::Panel);
+        QCOMPARE(pm->panel, Panel::QuickSettings);
+        QVERIFY(!panel.error());
+
+        // Any POINTER tool byte other than Mouse reads as Finger, 2 included.
+        QByteArray body = pointerMessage(0, PointerTool::Mouse, 0, {0.5f, 0.5f}, 1.0f, 0, 0).mid(5);
+        QCOMPARE(body.size(), 26);
+        body[1] = char(2);
+        ControlMessageParser pointer;
+        pointer.feed(record(quint8(ControlRecord::Pointer), body));
+        const auto pt = pointer.next();
+        QVERIFY(pt.has_value());
+        QCOMPARE(pt->type, ControlRecord::Pointer);
+        QCOMPARE(pt->tool, PointerTool::Finger);
+        QVERIFY(!pointer.error());
+    }
+
     void clipboardGolden() {
         QCOMPARE(clipboardMessage(7, true, QStringLiteral("ab")),
                  hex("0000000c" "07" "0000000000000007" "01" "6162"));
@@ -690,6 +770,77 @@ private slots:
                                  "start_app=?settings", "x=y"}));
         QVERIFY(!p.filter(QStringLiteral("scid")).size());
         QVERIFY(!p.filter(QStringLiteral("tunnel_forward")).size());
+    }
+
+    void agentSessionParamsAllFields() {
+        // Every field set: the lines come in the order the agent is asked for them, extraParams
+        // last and in their own order.
+        ServerOptions o;
+        o.audio = false;
+        o.videoCompose = true;
+        o.videoCodec = QStringLiteral("h265");
+        o.videoEncoder = QStringLiteral("c2.remora.hevc.encoder");
+        o.videoBitRate = 8000000;
+        o.maxSize = 1920;
+        o.maxFps = 60.0;
+        o.newDisplay = QStringLiteral("1920x1080/160");
+        o.startApp = QStringLiteral("+org.example.app");
+        o.extraParams << QStringLiteral("x=y") << QStringLiteral("a=b");
+        QCOMPARE(agentSessionParams(o),
+                 (QStringList{"video=false", "video_compose=true", "audio=false",
+                              "video_codec=h265", "video_encoder=c2.remora.hevc.encoder",
+                              "video_bit_rate=8000000", "max_size=1920", "max_fps=60",
+                              "new_display=1920x1080/160", "start_app=+org.example.app", "x=y",
+                              "a=b"}));
+
+        // Audio on drops audio=false and adds no line of its own; compose off drops both of
+        // its lines.
+        o.audio = true;
+        o.videoCompose = false;
+        QCOMPARE(agentSessionParams(o),
+                 (QStringList{"video_codec=h265", "video_encoder=c2.remora.hevc.encoder",
+                              "video_bit_rate=8000000", "max_size=1920", "max_fps=60",
+                              "new_display=1920x1080/160", "start_app=+org.example.app", "x=y",
+                              "a=b"}));
+
+        // Nothing set: only audio=false (audio is opt-in), no empty key= lines.
+        QCOMPARE(agentSessionParams(ServerOptions{}), (QStringList{"audio=false"}));
+
+        // Compose alone, with audio on: exactly the pair.
+        ServerOptions c;
+        c.audio = true;
+        c.videoCompose = true;
+        QCOMPARE(agentSessionParams(c), (QStringList{"video=false", "video_compose=true"}));
+    }
+
+    void agentSessionParamsNewDisplay() {
+        ServerOptions o;
+        o.audio = true;
+        // Unset: no new_display line at all (mirror display 0).
+        QCOMPARE(agentSessionParams(o), QStringList{});
+        // "auto" and empty-but-set both ask for an agent-chosen size: the bare key.
+        o.newDisplay = QStringLiteral("auto");
+        QCOMPARE(agentSessionParams(o), (QStringList{"new_display="}));
+        o.newDisplay = QString();
+        QCOMPARE(agentSessionParams(o), (QStringList{"new_display="}));
+        // An explicit size passes through whole, with or without the dpi.
+        o.newDisplay = QStringLiteral("1920x1080/160");
+        QCOMPARE(agentSessionParams(o), (QStringList{"new_display=1920x1080/160"}));
+        o.newDisplay = QStringLiteral("1280x720");
+        QCOMPARE(agentSessionParams(o), (QStringList{"new_display=1280x720"}));
+    }
+
+    void agentSessionParamsMaxFps() {
+        // QString::arg(double) decides the form: an integral rate prints without a fraction, a
+        // fractional one with it.
+        ServerOptions o;
+        o.audio = true;
+        o.maxFps = 60.0;
+        QCOMPARE(agentSessionParams(o), (QStringList{"max_fps=60"}));
+        o.maxFps = 59.94;
+        QCOMPARE(agentSessionParams(o), (QStringList{"max_fps=59.94"}));
+        o.maxFps = 30.0;
+        QCOMPARE(agentSessionParams(o), (QStringList{"max_fps=30"}));
     }
 
     void agentSessionReplyParsing() {

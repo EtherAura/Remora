@@ -115,6 +115,13 @@ the guest, and the file holds no keys.
 If Linux panics during early XSAVE initialization, Remora retries WHPX once with XSAVE disabled.
 AVX is unavailable in that guest boot.
 
+Remora starts the guest on the Windows hypervisor's own interrupt controller, which keeps timers
+and wake-ups between CPUs fast enough for a 60 Hz phone session. If the guest does not answer SSH
+on it within 90 seconds, or QEMU cannot set it up, Remora says so, starts the guest once more on
+QEMU's interrupt controller, and uses that one for later starts of the same guest system. Android
+runs on it, but phone sessions are slower. `remora.exe guest reset-system` makes the next start
+try the hypervisor's controller again, and so does a Remora update that brings a new guest system.
+
 On a fresh install, open **Runners** and click **Connect** for the default profile. Remora starts
 the guest, downloads and verifies the official Android 17 image, and launches Android. The first
 connection can take several minutes. Later connections reuse the guest's installed image.

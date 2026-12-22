@@ -41,6 +41,7 @@ public final class ScreenEncoder {
     private final String mimeType;
     private final int codecId;           // the u8 in START
     private final String encoderName;    // pinned component, or null for auto
+    private final boolean cpuAvc;
     private final int videoBitRate;
     private final float maxFps;
     private final int requestedMaxSize;
@@ -79,7 +80,9 @@ public final class ScreenEncoder {
                 throw new ConfigurationException("unknown video codec: " + codecName);
         }
         final String enc = opts.get("video_encoder");
-        this.encoderName = enc != null && !enc.isEmpty() ? enc : null;
+        cpuAvc = CpuAvc.NAME.equals(enc) && codecId == VideoStreamer.CODEC_H264
+                && capture instanceof NewDisplayCapture && floatOpt(opts, "max_fps", 0) == 0;
+        this.encoderName = cpuAvc ? "c2.android.avc.encoder" : enc != null && !enc.isEmpty() ? enc : null;
         this.watchdog = new EncoderWatchdog(encoderName != null);
         this.videoBitRate = intOpt(opts, "video_bit_rate", 8_000_000);
         this.requestedMaxSize = intOpt(opts, "max_size", 0);
@@ -163,9 +166,56 @@ public final class ScreenEncoder {
         }
     }
 
+    private void streamCpuAvc() throws IOException {
+        while (!stopped) {
+            boolean resized = clientResized;
+            clientResized = false;
+            int[] size = capture.prepare(2, maxSize > 0 ? Math.min(maxSize, 4096) : 4096);
+            try (CpuAvc encoder = new CpuAvc(size[0], size[1], videoBitRate)) {
+                capture.start(encoder.surface());
+                session.notifyDisplayReady();
+                streamer.writeFormat(size[0], size[1], resized);
+                encoder.writeConfig(streamer);
+                // A silent display needs a fresh deadline after each resize, even
+                // when the previous session already delivered pictures.
+                EncoderWatchdog startup = new EncoderWatchdog(true);
+                startup.onRetry();
+                startup.start(SystemClock.elapsedRealtime());
+                while (!stopped && !clientResized) {
+                    if (encoder.writeNext(streamer)) {
+                        if (startup.onOutput())
+                            Ln.i("session " + sessionId + " video encoder in use: " + CpuAvc.NAME);
+                    } else {
+                        EncoderWatchdog.Action action = startup.poll(SystemClock.elapsedRealtime());
+                        if (action == EncoderWatchdog.Action.NUDGE) capture.requestRecompose(true);
+                        if (action == EncoderWatchdog.Action.TIMEOUT)
+                            throw new IllegalStateException("no frame on the software display");
+                    }
+                }
+            } finally {
+                if (stopped) capture.stop();
+            }
+        }
+    }
+
     private void streamCapture() throws IOException, ConfigurationException {
+        if (cpuAvc) {
+            streamer.writeStart(codecId);
+            if ((Main.CAPABILITIES & CpuAvc.CAPABILITY) != 0) {
+                try {
+                    streamCpuAvc();
+                    return;
+                } catch (RuntimeException | UnsatisfiedLinkError e) {
+                    if (stopped) return;
+                    Ln.w("session " + sessionId + " falling back to " + encoderName + ": " + e);
+                }
+            }
+            // An explicitly selected encoder bypasses the link's normal software size cap.
+            // Reapply it on this display if the native encoder could not run.
+            maxSize = maxSize > 0 ? Math.min(maxSize, 2048) : 2048;
+        }
         MediaCodec codec = createMediaCodec();
-        streamer.writeStart(codecId);
+        if (!cpuAvc) streamer.writeStart(codecId);
 
         try {
             boolean alive;
@@ -174,7 +224,13 @@ public final class ScreenEncoder {
                         codec.getCodecInfo().getCapabilitiesForType(mimeType).getVideoCapabilities();
                 final int[] size = capture.prepare(alignment(caps), maxSize);
                 clampToCodec(size, caps);
-                MediaFormat format = createFormat(codec);
+                // The CPU AVC encoder can fall behind a virtual display. Keep the next frame
+                // replaceable until the codec is ready, including after a rotation or reattach.
+                boolean lowLatency = capture instanceof NewDisplayCapture
+                        && "true".equals(session.opts.get("low_latency"));
+                EncoderInputMode mode = EncoderInputMode.select(watchdog, codec.getName(),
+                                                               lowLatency, maxFps);
+                MediaFormat format = createFormat(codec, mode);
                 format.setInteger(MediaFormat.KEY_WIDTH, size[0]);
                 format.setInteger(MediaFormat.KEY_HEIGHT, size[1]);
 
@@ -186,10 +242,8 @@ public final class ScreenEncoder {
                 try {
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = codec.createInputSurface();
-                    // Only a cold watched start needs a timestamp for the first input buffer.
-                    // Recovery has its own deadline and a warm restart can use the codec surface.
-                    if (watchdog.needsInputProbe()) {
-                        input = new EncoderInput(surface, size[0], size[1]);
+                    if (mode != EncoderInputMode.DIRECT) {
+                        input = new EncoderInput(surface, size[0], size[1], mode);
                     }
                     capture.start(input != null ? input.surface() : surface);
                     captureStarted = true;
@@ -261,7 +315,11 @@ public final class ScreenEncoder {
                     runningCodec = null;
                     if (input != null) input.stop();
                     try {
-                        if (captureStarted) capture.stop();
+                        // On a resize start() replaces the surface on this same display. Setting
+                        // it to null in between powers the display off, and Android can deliver
+                        // that sleep request after the new surface is already showing the app.
+                        if (captureStarted && (stopped || !clientResized
+                                || !(capture instanceof NewDisplayCapture))) capture.stop();
                     } finally {
                         try {
                             if (codecStarted) {
@@ -437,7 +495,7 @@ public final class ScreenEncoder {
         return codec;
     }
 
-    private MediaFormat createFormat(MediaCodec codec) {
+    private MediaFormat createFormat(MediaCodec codec, EncoderInputMode mode) {
         MediaFormat format = new MediaFormat();
         format.setString(MediaFormat.KEY_MIME, mimeType);
         format.setInteger(MediaFormat.KEY_BIT_RATE, videoBitRate);
@@ -447,8 +505,10 @@ public final class ScreenEncoder {
                           MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL);
-        // Show the very first frame, and recover quality on a screen that has stopped changing.
-        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_DELAY_US);
+        // GraphicBufferSource retains the last input until its replacement when repeating.
+        // The single-input path needs that buffer released even if the display goes still.
+        if (mode != EncoderInputMode.LATEST)
+            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_DELAY_US);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);   // real-time
         format.setInteger(MediaFormat.KEY_LATENCY, 1);    // emit a frame as soon as one is queued
         if (capture instanceof MirrorCapture

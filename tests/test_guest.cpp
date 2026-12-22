@@ -463,6 +463,40 @@ private slots:
         QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(7331));
     }
 
+    // Nothing was ever provisioned. A host whose docker is its own daemon gets no alias, or a
+    // remote profile's target would be moved onto the guest's loopback ports; a host whose docker
+    // is the guest registers it with the default ports, so the alias resolves before the first
+    // Connect has written any state.
+    void registerFromStateWithoutStateOnlyOnAGuestHost() {
+        const QString state = GuestVm::stateDir() + QStringLiteral("/state.json");
+        const bool platform = localDockerIsGuest();
+        {
+            ScopedLocalDockerIsGuest notGuest(false);
+            QVERIFY(!QFileInfo::exists(state));
+            GuestVm::registerFromState();
+            QVERIFY(!managedHost(guestAlias()).has_value());
+            QVERIFY(!QFileInfo::exists(state));
+        }
+        QCOMPARE(localDockerIsGuest(), platform);
+        forgetManagedHost(guestAlias());
+        {
+            ScopedLocalDockerIsGuest guest(true);
+            QVERIFY(!QFileInfo::exists(state));
+            GuestVm::registerFromState();
+            const auto h = managedHost(guestAlias());
+            QVERIFY(h.has_value());
+            QCOMPARE(h->alias, guestAlias());
+            QCOMPARE(h->user, QStringLiteral("remora"));
+            QVERIFY(h->sshPort > 0);
+            QVERIFY(h->adbLocalFirst > 0);
+            QVERIFY(h->adbCount > 0);
+            QVERIFY(!QFileInfo::exists(state));  // registering reads the defaults, writes nothing
+        }
+        QCOMPARE(localDockerIsGuest(), platform);
+        forgetManagedHost(guestAlias());
+        QVERIFY(!managedHost(guestAlias()).has_value());
+    }
+
     // QEMU answers but Docker in it never does: no second QEMU, a wait that ends on its budget,
     // and Docker's own words in the failure.
     void dockerUnavailableFailsWithinTheBudget() {
@@ -529,7 +563,7 @@ private slots:
         QTest::addColumn<QString>("qemuLog");
         QTest::addColumn<QString>("expected");
         QTest::newRow("no WHPX") << QStringLiteral("whpx")
-            << QStringLiteral("qemu-system-x86_64: -accel whpx,kernel-irqchip=off: failed to "
+            << QStringLiteral("qemu-system-x86_64: -accel whpx: failed to "
                               "initialize whpx: No space left on device\n")
             << QStringLiteral("Windows Hypervisor Platform");
         QTest::newRow("no accelerator") << QStringLiteral("whpx")
@@ -614,8 +648,13 @@ private slots:
         QVERIFY(!append(0).contains(QLatin1String("clearcpuid=xsave ")) &&
                 !append(0).endsWith(QLatin1String("clearcpuid=xsave")));
         QVERIFY(append(1).endsWith(QLatin1String(" clearcpuid=xsave")));
+        // The panic says nothing about the interrupt controller: the retry keeps WHPX's own.
+        for (int i = 0; i < 2; ++i)
+            QCOMPARE(sp.qemuStarts[i].value(sp.qemuStarts[i].indexOf("-accel") + 1),
+                     QStringLiteral("whpx"));
         QVERIFY(sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
         QVERIFY(log.says(QStringLiteral("Retrying WHPX with XSAVE disabled")));
+        QVERIFY(!stateJson().contains(QStringLiteral("qemuIrqchipFor")));
         QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(4243));
         QCOMPARE(stateJson().value(QStringLiteral("qemuLog")).toString(), GuestSpawner::qemuLog(2));
     }
@@ -648,6 +687,155 @@ private slots:
         QCOMPARE(sp.qemuStarts.size(), 1);
         QVERIFY(!sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
         QVERIFY(r.stderrTail.contains(QLatin1String("Kernel panic - not syncing")));
+    }
+
+    // WHPX starts on its own interrupt controller. A guest that never answers SSH on it within
+    // half the budget is powered off and started once more on QEMU's, as every guest was before,
+    // and the state remembers which image needed that.
+    void whpxGuestThatNeverAnswersRetriesWithQemusInterruptController() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
+        Log log;
+        const StepResult r =
+            GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        const auto arg = [&sp](int i, const char *name) {
+            return sp.qemuStarts[i].value(sp.qemuStarts[i].indexOf(QLatin1String(name)) + 1);
+        };
+        QCOMPARE(arg(0, "-accel"), QStringLiteral("whpx"));
+        QCOMPARE(arg(0, "-cpu"), QStringLiteral("max,vmx=off,svm=off"));
+        QCOMPARE(arg(1, "-accel"), QStringLiteral("whpx,kernel-irqchip=off"));
+        QCOMPARE(arg(1, "-cpu"), QStringLiteral("max"));
+        QVERIFY(sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(log.says(QStringLiteral("starting Remora's Linux guest (whpx, 2048 MB, 2 CPUs)")));
+        QVERIFY(log.says(QStringLiteral("Retrying with QEMU's")));
+        QVERIFY(log.says(QStringLiteral("starting Remora's Linux guest (whpx with QEMU's interrupt "
+                                        "controller, 2048 MB, 2 CPUs)")));
+        QCOMPARE(stateJson().value(QStringLiteral("imageSha")).toString(),
+                 QStringLiteral("5ca1ab1e"));
+        QCOMPARE(stateJson().value(QStringLiteral("qemuIrqchipFor")).toString(),
+                 QStringLiteral("5ca1ab1e"));
+
+        // The next start of the same image does not spend that wait again.
+        sp.monitors.back()->shutDown();
+        GuestSpawner again;
+        const StepResult second =
+            GuestVm(again, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(second.ok, qPrintable(second.detail));
+        QCOMPARE(again.qemuStarts.size(), 1);
+        QCOMPARE(again.qemuStarts[0].value(again.qemuStarts[0].indexOf("-accel") + 1),
+                 QStringLiteral("whpx,kernel-irqchip=off"));
+        again.monitors.back()->shutDown();
+
+        // A system reset forgets it, as an updated image does: the next start tries WHPX's own
+        // controller again.
+        GuestSpawner reset;
+        QVERIFY(GuestVm(reset, 400).resetSystem({}).ok);
+        QVERIFY(!stateJson().contains(QStringLiteral("qemuIrqchipFor")));
+        const StepResult third =
+            GuestVm(reset, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(third.ok, qPrintable(third.detail));
+        QCOMPARE(reset.qemuStarts.size(), 1);
+        QCOMPARE(reset.qemuStarts[0].value(reset.qemuStarts[0].indexOf("-accel") + 1),
+                 QStringLiteral("whpx"));
+    }
+
+    // QEMU that stops before Linux answers is the other way that controller fails: the BIOS
+    // resets the guest. It is retried the same way, without waiting out half the budget.
+    void whpxGuestThatStopsWhileBootingRetriesWithQemusInterruptController() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
+        sp.alive = {true, false, true};  // the start check, the first probe's, then the retry
+        sp.onProbe = [&sp](int n) {
+            if (n == 1) sp.monitors.back()->shutDown();
+        };
+        QElapsedTimer t;
+        t.start();
+        const StepResult r =
+            GuestVm(sp, 60000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QVERIFY(t.elapsed() < 20000);
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        QCOMPARE(sp.qemuStarts[1].value(sp.qemuStarts[1].indexOf("-accel") + 1),
+                 QStringLiteral("whpx,kernel-irqchip=off"));
+    }
+
+    // WHPX that refuses to set that controller up ends QEMU at once, in words that otherwise
+    // read as a missing hypervisor. QEMU's controller is tried before anything is said about it.
+    void whpxThatRefusesItsInterruptControllerRetriesWithQemus() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.qemuLogTail = QStringLiteral(
+            "qemu-system-x86_64: WHPX: Failed to enable nested virtualization, hr=80070057\n"
+            "qemu-system-x86_64: -accel whpx: failed to initialize whpx: Invalid argument\n");
+        sp.qemuOpensMonitor = false;  // a QEMU that exited answers on no port
+        sp.alive = {false, true};     // gone at the first start check, alive from the retry's on
+        Log log;
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        QCOMPARE(sp.qemuStarts[1].value(sp.qemuStarts[1].indexOf("-accel") + 1),
+                 QStringLiteral("whpx,kernel-irqchip=off"));
+        QVERIFY(log.says(QStringLiteral("Retrying with QEMU's")));
+        QCOMPARE(stateJson().value(QStringLiteral("qemuIrqchipFor")).toString(),
+                 QStringLiteral("5ca1ab1e"));
+    }
+
+    // One retry: a guest that does not answer on QEMU's controller either fails as it always
+    // did, and nothing is remembered about an image that booted on neither.
+    void whpxGuestThatAnswersOnNeitherControllerFails() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return kRefused; };
+        const StepResult r =
+            GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.startsWith(QLatin1String(
+                     "guest start failed at step \"SSH reachable\": SSH and Docker did not "
+                     "become ready in the Linux guest within")),
+                 qPrintable(r.detail));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        QVERIFY(!stateJson().contains(QStringLiteral("qemuIrqchipFor")));
+    }
+
+    // A guest that answers SSH booted: Docker being slow in it is not the interrupt
+    // controller's doing, and restarting the guest would not help.
+    void whpxGuestWhoseDockerIsSlowIsNotRestarted() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return kNoDaemon; };
+        const StepResult r =
+            GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QLatin1String("\"Docker reachable\"")), qPrintable(r.detail));
+        QCOMPARE(sp.qemuStarts.size(), 1);
+    }
+
+    // A guest this process did not start is never restarted for it: which controller it runs on
+    // is not known, and somebody is using it.
+    void runningWhpxGuestIsNotRestartedForItsInterruptController() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        sp.probe = [](int) { return kRefused; };
+        const StepResult r =
+            GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+    }
+
+    // KVM has one interrupt controller to offer: no retry, as before.
+    void kvmGuestThatNeverAnswersIsNotRetried() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [](int) { return kRefused; };
+        const StepResult r = GuestVm(sp, 400).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(sp.qemuStarts.size(), 1);
     }
 
     // Windows without the OpenSSH Client: say what to install before touching anything.
