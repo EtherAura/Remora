@@ -18,3 +18,28 @@ prebuilt_etc {
     sub_dir: "init",
     system_ext_specific: true,
 }
+
+// stage-x264.sh builds this archive for Android x86_64 from the pinned source.
+license {
+    name: "remora_x264_license",
+    license_kinds: ["SPDX-license-identifier-GPL-2.0-or-later"],
+    license_text: ["x264/COPYING"],
+}
+
+cc_prebuilt_library_static {
+    name: "libremora_x264",
+    licenses: ["remora_x264_license"],
+    compile_multilib: "64",
+    srcs: ["x264/libx264.a"],
+    export_include_dirs: ["x264"],
+}
+
+cc_library_shared {
+    name: "libremoracpu",
+    system_ext_specific: true,
+    compile_multilib: "64",
+    srcs: ["cpu_avc.c"],
+    header_libs: ["jni_headers"],
+    static_libs: ["libremora_x264"],
+    shared_libs: ["libyuv"],
+}

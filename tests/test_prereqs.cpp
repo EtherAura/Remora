@@ -412,7 +412,7 @@ static std::optional<QString> insertedAfterLine(const QString &text, const QStri
 // string literal, a lookup or parse function used other than as a call, a call left unclosed. So
 // is any of the routes for commands sent to a running graph — the zmq, azmq, sendcmd and
 // asendcmd filters, named in any case, and any use of avfilter_graph_send_command or
-// avfilter_process_command — and so are the deflicker and colorchannelmixer filters in any case,
+// avfilter_process_command — and so are the deflicker, colorchannelmixer and dynaudnorm filters in any case,
 // a filter chosen by av_filter_iterate and a source that looks up no filter at all, so that
 // absence never reads as clean.
 struct FilterGraphUse {
@@ -515,7 +515,8 @@ static FilterGraphUse filterGraphUse(const QByteArray &bytes) {
     // the command routes, then the filters named in libavfilter memory-safety reports
     static const QStringList forbiddenFilters = {
         QStringLiteral("zmq"),       QStringLiteral("azmq"),     QStringLiteral("sendcmd"),
-        QStringLiteral("asendcmd"),  QStringLiteral("deflicker"), QStringLiteral("colorchannelmixer")};
+        QStringLiteral("asendcmd"),  QStringLiteral("deflicker"), QStringLiteral("colorchannelmixer"),
+        QStringLiteral("dynaudnorm")};
     for (const QString &s : u.names + u.descriptions)
         for (const QString &f : forbiddenFilters)
             if (s.contains(f, Qt::CaseInsensitive))
@@ -530,6 +531,180 @@ static FilterGraphUse filterGraphUse(const QByteArray &bytes) {
     if (const QRegularExpressionMatch m = iterate.match(bare); m.hasMatch())
         fault(QStringLiteral("it chooses a filter at run time"), m.capturedStart());
     return u;
+}
+
+// The output formats (muxers) a C or C++ source picks, read from the source itself: every
+// avformat_alloc_output_context2 and av_guess_format call, in source order, as the format name it
+// passes or as a guess from the file name it passes. Comments are blanked first. A fault is any
+// route to the nut or image2 muxers (image2pipe shares image2's writer; img2 is its source's name)
+// that the reading would not show as such: one of those names as a literal anywhere in the code, a
+// literal file name whose extension FFmpeg guesses as one of them, a format name that is not a
+// plain literal or null, an AVOutputFormat passed in, a picking function used other than as a call
+// or left unclosed, an oformat assigned directly, or muxers iterated at run time.
+struct MuxerChoices {
+    QStringList picks;
+    QStringList faults;
+};
+
+static const QStringList kAvoidedMuxers = {QStringLiteral("nut"), QStringLiteral("image2"),
+                                           QStringLiteral("image2pipe"), QStringLiteral("img2")};
+// the nut extension, every extension FFmpeg's image2 muxer claims (libavformat 62's list), and webp
+static const QStringList kAvoidedMuxerExtensions = {
+    QStringLiteral("nut"),    QStringLiteral("png"),  QStringLiteral("jpg"),   QStringLiteral("jpeg"),
+    QStringLiteral("bmp"),    QStringLiteral("tif"),  QStringLiteral("tiff"),  QStringLiteral("ppm"),
+    QStringLiteral("pgm"),    QStringLiteral("dpx"),  QStringLiteral("exr"),   QStringLiteral("tga"),
+    QStringLiteral("webp"),   QStringLiteral("jp2"),  QStringLiteral("j2k"),   QStringLiteral("sgi"),
+    QStringLiteral("jls"),    QStringLiteral("jxs"),  QStringLiteral("jxl"),   QStringLiteral("ljpg"),
+    QStringLiteral("pam"),    QStringLiteral("pbm"),  QStringLiteral("pcx"),   QStringLiteral("pfm"),
+    QStringLiteral("pgmyuv"), QStringLiteral("phm"),  QStringLiteral("j2c"),   QStringLiteral("xwd"),
+    QStringLiteral("sun"),    QStringLiteral("ras"),  QStringLiteral("rs"),    QStringLiteral("im1"),
+    QStringLiteral("im8"),    QStringLiteral("im24"), QStringLiteral("sunras"), QStringLiteral("vbn"),
+    QStringLiteral("xbm"),    QStringLiteral("xface"), QStringLiteral("pix"),  QStringLiteral("y"),
+    QStringLiteral("avif"),   QStringLiteral("qoi"),  QStringLiteral("hdr"),   QStringLiteral("wbmp")};
+
+// one or more adjacent C string literals (concatenated), and nothing else; their text, escapes kept
+static std::optional<QString> cLiteralText(const QString &arg) {
+    static const QRegularExpression literals(QStringLiteral("^(?:\\s*\"(?:[^\"\\\\\\n]|\\\\.)*\")+\\s*$"));
+    static const QRegularExpression piece(QStringLiteral("\"((?:[^\"\\\\\\n]|\\\\.)*)\""));
+    if (!literals.match(arg).hasMatch()) return std::nullopt;
+    QString text;
+    for (auto it = piece.globalMatch(arg); it.hasNext();) text += it.next().captured(1);
+    return text;
+}
+
+static bool isNullArgument(const QString &arg) {
+    return arg == QLatin1String("NULL") || arg == QLatin1String("nullptr") || arg == QLatin1String("0");
+}
+
+static MuxerChoices muxerChoices(const QByteArray &bytes) {
+    const QString code = withoutComments(QString::fromUtf8(bytes));
+    const QString bare = codeOnly(code);
+    MuxerChoices c;
+    auto fault = [&](const QString &what, qsizetype at) {
+        c.faults << what + QStringLiteral(": ") + code.mid(at, 80).simplified();
+    };
+    auto avoidedExtension = [](const QString &file) {
+        static const QRegularExpression suffix(QStringLiteral("\\.(\\w+)\\s*$"));
+        const QRegularExpressionMatch m = suffix.match(file);
+        return m.hasMatch() && kAvoidedMuxerExtensions.contains(m.captured(1).toLower());
+    };
+    static const QRegularExpression plainName(QStringLiteral("^\\w+$"));
+    const QRegularExpression use(QStringLiteral(
+        "(?<![\\w$])(avformat_alloc_output_context2|av_guess_format|av_muxer_iterate|av_oformat_next)(?![\\w$])"));
+    const QRegularExpression open(QStringLiteral("\\s*\\("));
+    for (auto it = use.globalMatch(bare); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        const QString fn = m.captured(1);
+        if (fn == QLatin1String("av_muxer_iterate") || fn == QLatin1String("av_oformat_next")) {
+            fault(QStringLiteral("it chooses a muxer at run time"), m.capturedStart());
+            continue;
+        }
+        const QRegularExpressionMatch p = open.match(bare, m.capturedEnd(), QRegularExpression::NormalMatch,
+                                                     QRegularExpression::AnchorAtOffsetMatchOption);
+        if (!p.hasMatch()) {
+            fault(QStringLiteral("it uses %1 other than as a call").arg(fn), m.capturedStart());
+            continue;
+        }
+        const std::optional<QStringList> args = callArguments(code, bare, p.capturedEnd() - 1);
+        if (!args) {
+            fault(QStringLiteral("a %1 call is not closed").arg(fn), m.capturedStart());
+            continue;
+        }
+        // alloc takes (ctx, oformat, format_name, filename); a guess takes (short_name, filename, mime)
+        const bool alloc = fn == QLatin1String("avformat_alloc_output_context2");
+        const qsizetype nameAt = alloc ? 2 : 0;
+        if (args->size() <= nameAt + 1) {
+            fault(QStringLiteral("a %1 call has too few arguments").arg(fn), m.capturedStart());
+            continue;
+        }
+        if (alloc && !isNullArgument(args->at(1))) {
+            fault(QStringLiteral("a muxer is passed in as an AVOutputFormat"), m.capturedStart());
+            continue;
+        }
+        const QString name = args->at(nameAt);
+        const QString file = args->at(nameAt + 1);
+        const std::optional<QString> nameText = cLiteralText(name);
+        const std::optional<QString> fileText = cLiteralText(file);
+        if (fileText && avoidedExtension(*fileText))
+            fault(QStringLiteral("a file name FFmpeg guesses as nut or image2"), m.capturedStart());
+        if (isNullArgument(name) && isNullArgument(file)) {
+            fault(QStringLiteral("a muxer is guessed from neither a name nor a file"), m.capturedStart());
+        } else if (isNullArgument(name)) {
+            c.picks << fn + (fileText ? QStringLiteral(" guessed from \"%1\"").arg(*fileText)
+                                      : QStringLiteral(" guessed from the file name"));
+        } else if (nameText && plainName.match(*nameText).hasMatch()) {
+            c.picks << fn + QStringLiteral(" \"%1\"").arg(*nameText);
+            if (kAvoidedMuxers.contains(nameText->toLower()))
+                fault(QStringLiteral("it picks the %1 muxer").arg(nameText->toLower()), m.capturedStart());
+        } else {
+            fault(QStringLiteral("a muxer is named by something other than a plain literal"), m.capturedStart());
+        }
+    }
+    const QRegularExpression assign(QStringLiteral("(?<![\\w$])oformat\\s*=(?!=)"));
+    for (auto it = assign.globalMatch(bare); it.hasNext();)
+        fault(QStringLiteral("an output format is assigned directly"), it.next().capturedStart());
+    // the avoided names as a literal anywhere in the code: an argv such as -f nut, a table
+    static const QRegularExpression literal(
+        QStringLiteral("\"((?:[^\"\\\\\\n]|\\\\.)*)\"|(?<!\\w)'(?:[^'\\\\\\n]|\\\\.)*'"));
+    for (auto it = literal.globalMatch(code); it.hasNext();) {
+        const QRegularExpressionMatch m = it.next();
+        if (!m.captured(0).startsWith(QLatin1Char('"'))) continue;
+        const QString s = m.captured(1).trimmed().toLower();
+        if (kAvoidedMuxers.contains(s)) fault(QStringLiteral("it names the %1 muxer").arg(s), m.capturedStart());
+    }
+    return c;
+}
+
+// Every C, C++ and Objective-C source under the given directories of a checkout, read with
+// muxerChoices: each pick and fault prefixed with its file (relative to the root), and every
+// string literal naming a default recording file (remora-rec-). A missing directory or an
+// unreadable file is a fault, so absence never reads as clean.
+struct MuxerTreeScan {
+    int files = 0;
+    QStringList picks;
+    QStringList faults;
+    QStringList recordingNames;
+};
+
+static MuxerTreeScan scanForMuxerChoices(const QString &root, const QStringList &dirs) {
+    static const QStringList suffixes = {QStringLiteral("c"),   QStringLiteral("cc"), QStringLiteral("cpp"),
+                                         QStringLiteral("cxx"), QStringLiteral("h"),  QStringLiteral("hh"),
+                                         QStringLiteral("hpp"), QStringLiteral("m"),  QStringLiteral("mm")};
+    static const QRegularExpression literal(QStringLiteral("\"((?:[^\"\\\\\\n]|\\\\.)*)\""));
+    MuxerTreeScan s;
+    const QDir base(root);
+    for (const QString &dir : dirs) {
+        if (!QFileInfo(base.filePath(dir)).isDir()) {
+            s.faults << dir + QStringLiteral(": not a directory");
+            continue;
+        }
+        QDirIterator it(base.filePath(dir), QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString path = it.next();
+            if (!suffixes.contains(QFileInfo(path).suffix().toLower())) continue;
+            const QString rel = base.relativeFilePath(path);
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) {
+                s.faults << rel + QStringLiteral(": unreadable");
+                continue;
+            }
+            s.files++;
+            const QByteArray bytes = f.readAll();
+            const MuxerChoices c = muxerChoices(bytes);
+            for (const QString &p : c.picks) s.picks << rel + QStringLiteral(": ") + p;
+            for (const QString &x : c.faults) s.faults << rel + QStringLiteral(": ") + x;
+            const QString code = withoutComments(QString::fromUtf8(bytes));
+            for (auto lit = literal.globalMatch(code); lit.hasNext();) {
+                const QString text = lit.next().captured(1);
+                if (text.contains(QLatin1String("remora-rec-"))) s.recordingNames << rel + QStringLiteral(": ") + text;
+            }
+        }
+    }
+    s.picks.sort();
+    s.faults.sort();
+    s.recordingNames.sort();
+    return s;
 }
 
 static bool writeFile(const QString &path, const QByteArray &bytes) {
@@ -1048,6 +1223,27 @@ private slots:
         QCOMPARE(partialKey.driver, QStringLiteral("overlay2"));
     }
 
+    // docker info --format '{{json .}}' ends its stdout in a newline (CRLF through some shells),
+    // and the probe hands that stdout over as it is: the line ending must not cost the store.
+    // A second object after it is still not one reply.
+    void dockerImageStoreParsesTheRealTrailingNewline() {
+        const QString ctrReply = QStringLiteral(
+            R"({"Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]]})");
+        const QString o2Reply = QStringLiteral(
+            R"({"Driver":"overlay2","DriverStatus":[["Backing Filesystem","extfs"],["Supports d_type","true"]]})");
+        for (const QString &ending : {QStringLiteral("\n"), QStringLiteral("\r\n")}) {
+            const DockerImageStore ctr = parseDockerImageStore(ctrReply + ending);
+            QCOMPARE(ctr.kind, DockerImageStoreKind::ContainerdSnapshotter);
+            QCOMPARE(ctr.driver, QStringLiteral("overlayfs"));
+            const DockerImageStore o2 = parseDockerImageStore(o2Reply + ending);
+            QCOMPARE(o2.kind, DockerImageStoreKind::GraphDriver);
+            QCOMPARE(o2.driver, QStringLiteral("overlay2"));
+            const DockerImageStore twice = parseDockerImageStore(o2Reply + ending + o2Reply);
+            QCOMPARE(twice.kind, DockerImageStoreKind::Unknown);
+            QVERIFY(twice.driver.isEmpty());
+        }
+    }
+
     // The row sits after the daemon row, is always ok at "info" severity with no remedy, and is
     // absent when nobody asked.
     void dockerImageStoreRowIsInformational() {
@@ -1352,6 +1548,55 @@ private slots:
                                        QStringLiteral("nvidia_abi_match"));
         QVERIFY(good.ok);
         QVERIFY(good.label.contains(QStringLiteral("610.57.04")));
+    }
+
+    // bd remora-c19e. Real hosts produce the two half-known states — a module loaded with no
+    // userspace library found, or a library installed with no module loaded — and neither is a
+    // comparison, so neither may grow a row or change readiness. The two sides use versions that
+    // disagree: a guard that let one side through alone would add a row claiming a match nobody
+    // checked, and that row fails this test.
+    void nvidiaAbiMatchNeedsBothVersions() {
+        HostCapabilities c = linuxClient();
+        c.inDockerGroup = true;
+        c.dockerDaemonOk = true;
+        c.modAshmem = true;
+        const auto has = [](const QVector<PrereqResult> &v, const QString &key) {
+            for (const PrereqResult &r : v)
+                if (r.key == key) return true;
+            return false;
+        };
+        const QString abi = QStringLiteral("nvidia_abi_match");
+        const QVector<PrereqResult> none = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
+        QVERIFY(!has(none, abi));
+        const bool baseline = isReady(none);
+        QVERIFY(baseline);
+
+        // Only the kernel side: a loaded module, no userspace library found.
+        HostCapabilities kernelOnly = c;
+        kernelOnly.nvidiaVersions.kernel = QStringLiteral("610.43.03");
+        const QVector<PrereqResult> k = checkReadiness(Backend::Bare, kernelOnly, true);
+        QVERIFY(!has(k, abi));
+        QCOMPARE(isReady(k), baseline);
+        QCOMPARE(k.size(), none.size());
+
+        // An engaged but empty kernel value with no userspace is no pair either.
+        HostCapabilities kernelEmpty = c;
+        kernelEmpty.nvidiaVersions.kernel = QString();
+        const QVector<PrereqResult> ke = checkReadiness(Backend::Bare, kernelEmpty, true);
+        QVERIFY(!has(ke, abi));
+        QCOMPARE(isReady(ke), baseline);
+
+        // Only the userspace side: libraries installed (one, then several), no module loaded.
+        HostCapabilities userOnly = c;
+        userOnly.nvidiaVersions.userspace = QStringList{QStringLiteral("610.57.04")};
+        const QVector<PrereqResult> u = checkReadiness(Backend::Bare, userOnly, true);
+        QVERIFY(!has(u, abi));
+        QCOMPARE(isReady(u), baseline);
+        QCOMPARE(u.size(), none.size());
+        userOnly.nvidiaVersions.userspace << QStringLiteral("610.43.03");
+        const QVector<PrereqResult> u2 = checkReadiness(Backend::Bare, userOnly, true);
+        QVERIFY(!has(u2, abi));
+        QCOMPARE(isReady(u2), baseline);
     }
 
     // Host encode is reported so it can be DISCOVERED, and never blocks: a machine that does not
@@ -2240,6 +2485,199 @@ private slots:
         QVERIFY2(real.faults.isEmpty(),
                  qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
         QVERIFY2(hits(real).isEmpty(), qPrintable(path + QStringLiteral(": ") + hits(real).join(QStringLiteral(", "))));
+    }
+
+    // FFmpeg's dynaudnorm filter (af_dynaudnorm.c) is named in a reported, unverified libavfilter
+    // heap out-of-bounds fault, CVE-2026-135743. The host encoder's graph does not use it: every
+    // filter it looks up and every graph description it parses, read from remora-frame-encoder.c as
+    // the checkout carries it (filterGraphUse), holds no dynaudnorm in any case, and the reading has
+    // no faults, so a name or description built at run time can never pass as clean.
+    void hostEncoderFilterGraphAvoidsDynaudnorm() {
+        const QString filter = QStringLiteral("dynaudnorm");
+        auto hit = [&](const FilterGraphUse &u) {
+            for (const QString &s : u.names + u.descriptions)
+                if (s.contains(filter, Qt::CaseInsensitive)) return true;
+            return false;
+        };
+        const QByteArray open(
+            "static void build(struct enc *e)\n{\n"
+            "   e->src = avfilter_graph_alloc_filter(e->graph, avfilter_get_by_name(\"buffer\"), \"in\");\n"
+            "   err = avfilter_graph_create_filter(&e->sink, avfilter_get_by_name(\"buffersink\"),\n"
+            "                                      \"out\", NULL, NULL, e->graph);\n");
+        const QByteArray tail("}\n");
+        const QList<std::pair<const char *, QByteArray>> clean = {
+            {"the graph alone", open + tail},
+            {"the name in comments",
+             "/* never avfilter_get_by_name(\"dynaudnorm\") */\n" + open +
+                 "   // avfilter_graph_parse2(g, \"dynaudnorm=f=150\", &in, &out);\n" + tail},
+            {"the name in a log message", open + "   log(\"no dynaudnorm here\");\n" + tail},
+            {"neighbouring filters", open + "   f = avfilter_get_by_name(\"loudnorm\");\n"
+                                            "   avfilter_graph_parse2(e->graph, \"speechnorm,dynaudio\", &in, &out);\n" +
+                                         tail},
+        };
+        for (const auto &[what, src] : clean) {
+            const FilterGraphUse u = filterGraphUse(src);
+            QVERIFY2(u.faults.isEmpty(), qPrintable(QLatin1String(what) + QStringLiteral(": ") +
+                                                    u.faults.join(QStringLiteral("; "))));
+            QVERIFY2(!hit(u), what);
+        }
+
+        // however it reaches the graph, it is both found and a fault naming it
+        const QList<std::pair<const char *, QByteArray>> used = {
+            {"a dynaudnorm lookup", open + "   f = avfilter_get_by_name(\"dynaudnorm\");\n" + tail},
+            {"a dynaudnorm lookup in upper case", open + "   f = avfilter_get_by_name(\"DYNAUDNORM\");\n" + tail},
+            {"dynaudnorm in a parse2 description",
+             open + "   avfilter_graph_parse2(e->graph, \"aresample=48000,dynaudnorm=f=150:g=15\", &in, &out);\n" + tail},
+            {"dynaudnorm in a parse_ptr description",
+             open + "   avfilter_graph_parse_ptr(e->graph, \"dynaudnorm\",\n"
+                    "                            &in, &out, NULL);\n" + tail},
+            {"dynaudnorm in a labelled parse description",
+             open + "   avfilter_graph_parse(e->graph, \"[in]dynaudnorm[out]\", in, out, NULL);\n" + tail},
+            {"dynaudnorm split across concatenated literals",
+             open + "   avfilter_graph_parse2(e->graph, \"anull,dynaud\"\n"
+                    "                         \"norm\", &in, &out);\n" + tail},
+            {"dynaudnorm in a segment description",
+             open + "   avfilter_graph_segment_parse(e->graph, \"dynaudnorm=p=0.5\", 0, &seg);\n" + tail},
+        };
+        for (const auto &[what, src] : used) {
+            const FilterGraphUse u = filterGraphUse(src);
+            QVERIFY2(hit(u), what);
+            QVERIFY2(!u.faults.filter(QStringLiteral("a dynaudnorm filter")).isEmpty(),
+                     qPrintable(QLatin1String(what) + QStringLiteral(": ") + u.faults.join(QStringLiteral("; "))));
+        }
+        // a name or description the reading cannot see is a fault, never a clean result
+        const QList<std::pair<const char *, QByteArray>> unseen = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("vendor/native/no-such-file.c")))},
+            {"empty", QByteArray()},
+            {"no filter looked up", QByteArray("int main(void) { return 0; }\n")},
+            {"a description built at run time",
+             open + "   avfilter_graph_parse2(e->graph, desc, &in, &out);\n" + tail},
+            {"a filter named through a macro",
+             "#define F \"dynaudnorm\"\n" + open + "   f = avfilter_get_by_name(F);\n" + tail},
+            {"a filter named with an escape", open + "   f = avfilter_get_by_name(\"dyn\\x61udnorm\");\n" + tail},
+        };
+        for (const auto &[what, src] : unseen)
+            QVERIFY2(!filterGraphUse(src).faults.isEmpty(), what);
+
+        const QString path = sourcePath(QStringLiteral("vendor/native/remora-frame-encoder.c"));
+        const FilterGraphUse real = filterGraphUse(readSource(path));
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QVERIFY2(!hit(real), qPrintable(path));
+    }
+
+    // FFmpeg's image2 muxer (img2enc.c, write_packet) and nut muxer (nutenc.c, build_frame_code) are
+    // named in reported, unverified libavformat faults, CVE-2026-135712 and CVE-2026-135716. No
+    // remora source picks either by name: every output-format choice in src/, agent/ and
+    // vendor/native/, read as the checkout carries it (muxerChoices), names neither, and the only
+    // choice is the recorder's, which guesses the container from the recording path's extension.
+    // Both default recording paths end in .mp4. A path the user gives (remora record <profile>
+    // <file>, mirror --record=<file>, mirror_extra) is guessed as given, so this pins no more than
+    // that: a .nut or image file name would still reach those muxers.
+    void noSourcePicksTheImage2OrNutMuxer() {
+        const QByteArray recorder(
+            "bool Recorder::open(const QString &path) {\n"
+            "    const QByteArray local = path.toLocal8Bit();\n"
+            "    if (avformat_alloc_output_context2(&fmt_, nullptr, nullptr, local.constData()) < 0) return false;\n"
+            "    log(fmt_->oformat->name);\n"
+            "    return true;\n}\n");
+        const QString guessed = QStringLiteral("avformat_alloc_output_context2 guessed from the file name");
+        const QList<std::tuple<const char *, QByteArray, QStringList>> clean = {
+            {"the recorder alone", recorder, {guessed}},
+            {"the names in comments",
+             "/* never avformat_alloc_output_context2(&c, NULL, \"nut\", p); */\n" + recorder +
+                 "// av_guess_format(\"image2\", \"f-%03d.png\", NULL);\n",
+             {guessed}},
+            {"the names inside longer text", recorder + "static const char *m = \"no nut, image2 or img2 muxer\";\n",
+             {guessed}},
+            {"a named mp4 muxer",
+             QByteArray("int f(void) { return avformat_alloc_output_context2(&c, NULL, \"mp4\", p); }\n"),
+             {QStringLiteral("avformat_alloc_output_context2 \"mp4\"")}},
+            {"a longer name holding nut", QByteArray("int f(void) { return av_guess_format(\"nutshell\", NULL, NULL) != 0; }\n"),
+             {QStringLiteral("av_guess_format \"nutshell\"")}},
+            {"a literal mkv file", QByteArray("int f(void) { return av_guess_format(NULL, \"rec.mkv\", NULL) != 0; }\n"),
+             {QStringLiteral("av_guess_format guessed from \"rec.mkv\"")}},
+            {"a longer extension holding nut",
+             QByteArray("int f(void) { return av_guess_format(NULL, \"rec.nuts\", NULL) != 0; }\n"),
+             {QStringLiteral("av_guess_format guessed from \"rec.nuts\"")}},
+            {"a png named outside any muxer choice", recorder + "static const char *icon = \"splash.png\";\n", {guessed}},
+            {"no muxer at all", QByteArray("int main(void) { return 0; }\n"), {}},
+        };
+        for (const auto &[what, src, picks] : clean) {
+            const MuxerChoices c = muxerChoices(src);
+            QVERIFY2(c.faults.isEmpty(), qPrintable(QLatin1String(what) + QStringLiteral(": ") +
+                                                    c.faults.join(QStringLiteral("; "))));
+            QVERIFY2(c.picks == picks, qPrintable(QLatin1String(what) + QStringLiteral(": ") +
+                                                  c.picks.join(QStringLiteral("; "))));
+        }
+
+        const QByteArray fn("int f(void) {\n");
+        const QByteArray end("}\n");
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"a nut muxer by name", fn + "   avformat_alloc_output_context2(&c, NULL, \"nut\", p);\n" + end},
+            {"a nut muxer in upper case", fn + "   avformat_alloc_output_context2(&c, nullptr, \"NUT\", p);\n" + end},
+            {"an image2 muxer by name", fn + "   avformat_alloc_output_context2(&c, NULL, \"image2\", p);\n" + end},
+            {"an image2pipe muxer by name", fn + "   avformat_alloc_output_context2(&c, NULL, \"image2pipe\", p);\n" + end},
+            {"an img2 name", fn + "   avformat_alloc_output_context2(&c, NULL, \"img2\", p);\n" + end},
+            {"a nut muxer split across literals", fn + "   avformat_alloc_output_context2(&c, NULL, \"n\" \"ut\", p);\n" + end},
+            {"a nut guess by name", fn + "   o = av_guess_format(\"nut\", NULL, NULL);\n" + end},
+            {"a nut file name", fn + "   o = av_guess_format(NULL, \"out.nut\", NULL);\n" + end},
+            {"a nut file name in upper case", fn + "   avformat_alloc_output_context2(&c, NULL, NULL, \"REC.NUT\");\n" + end},
+            {"an image sequence file name",
+             fn + "   avformat_alloc_output_context2(&c, NULL, NULL, \"frame-%03d.png\");\n" + end},
+            {"a jpeg file name", fn + "   avformat_alloc_output_context2(&c, NULL, NULL, \"shot.jpg\");\n" + end},
+            {"a rarer image2 extension",
+             fn + "   avformat_alloc_output_context2(&c, NULL, NULL, \"frame-%04d.qoi\");\n" + end},
+            {"a one-letter image2 extension in upper case", fn + "   o = av_guess_format(NULL, \"raw.Y\", NULL);\n" + end},
+            {"a format name built at run time", fn + "   avformat_alloc_output_context2(&c, NULL, fmt, p);\n" + end},
+            {"a format name through a macro",
+             "#define F \"nut\"\n" + fn + "   avformat_alloc_output_context2(&c, NULL, F, p);\n" + end},
+            {"a format name with an escape", fn + "   avformat_alloc_output_context2(&c, NULL, \"n\\x75t\", p);\n" + end},
+            {"an AVOutputFormat passed in", fn + "   avformat_alloc_output_context2(&c, ofmt, NULL, p);\n" + end},
+            {"an oformat assigned", fn + "   c->oformat = av_guess_format(NULL, p, NULL);\n" + end},
+            {"an oformat in an initialiser", fn + "   AVFormatContext x = {.oformat = o};\n" + end},
+            {"muxers iterated", fn + "   while ((o = av_muxer_iterate(&it))) use(o);\n" + end},
+            {"the guess taken by address", fn + "   guess = &av_guess_format;\n" + end},
+            {"an unclosed call", fn + "   avformat_alloc_output_context2(&c, NULL, \"nut\";\n" + end},
+            {"too few arguments", fn + "   avformat_alloc_output_context2(&c, NULL);\n" + end},
+            {"a guess from a MIME type only", fn + "   o = av_guess_format(NULL, NULL, \"video/x-nut\");\n" + end},
+            {"a nut argv", fn + "   run({\"ffmpeg\", \"-i\", in, \"-f\", \"nut\", out});\n" + end},
+            {"an image2 argv", fn + "   run({\"ffmpeg\", \"-f\", \"image2\", \"%d.png\"});\n" + end},
+            {"a nut literal after a string holding //",
+             fn + "   log(\"a // b\"); const char *m = \"nut\";\n" + end},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!muxerChoices(src).faults.isEmpty(), what);
+
+        // the tree reading: a missing directory, a file where a directory is expected, and an
+        // avoided muxer in a nested source are each a fault; a non-source file is not read
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir t(tmp.path());
+        QVERIFY(t.mkpath(QStringLiteral("src/deep")));
+        QVERIFY(writeFile(t.filePath(QStringLiteral("src/deep/rec.cpp")),
+                          fn + "   avformat_alloc_output_context2(&c, NULL, \"nut\", p);\n" + end));
+        QVERIFY(writeFile(t.filePath(QStringLiteral("src/notes.txt")), "avformat_alloc_output_context2(&c, NULL, \"nut\", p);\n"));
+        QVERIFY(writeFile(t.filePath(QStringLiteral("agent")), "a file, not a directory\n"));
+        const MuxerTreeScan fixture =
+            scanForMuxerChoices(tmp.path(), {QStringLiteral("src"), QStringLiteral("agent"), QStringLiteral("gone")});
+        QCOMPARE(fixture.files, 1);
+        QCOMPARE(fixture.picks, QStringList{QStringLiteral("src/deep/rec.cpp: avformat_alloc_output_context2 \"nut\"")});
+        QVERIFY2(fixture.faults.filter(QStringLiteral("src/deep/rec.cpp: ")).size() >= 1,
+                 qPrintable(fixture.faults.join(QStringLiteral("; "))));
+        QVERIFY(fixture.faults.contains(QStringLiteral("agent: not a directory")));
+        QVERIFY(fixture.faults.contains(QStringLiteral("gone: not a directory")));
+        QVERIFY(fixture.faults.filter(QStringLiteral("notes.txt")).isEmpty());
+
+        const MuxerTreeScan real = scanForMuxerChoices(
+            sourcePath(QString()), {QStringLiteral("src"), QStringLiteral("agent"), QStringLiteral("vendor/native")});
+        QVERIFY2(real.files > 0, "no source read");
+        QVERIFY2(real.faults.isEmpty(), qPrintable(real.faults.join(QStringLiteral("; "))));
+        // the recorder's guess is the only muxer choice, and both default recording files are mp4
+        QCOMPARE(real.picks, QStringList{QStringLiteral("src/mirror/Recorder.cpp: ") + guessed});
+        QCOMPARE(real.recordingNames,
+                 (QStringList{QStringLiteral("src/main.cpp: remora-rec-%1-%2.mp4"),
+                              QStringLiteral("src/ui/MainWindow.cpp: /remora-rec-%1-%2.mp4")}));
     }
 
     // FFmpeg's VDPAU hwaccel is a backend the host decoder never selects: pin that its hardware

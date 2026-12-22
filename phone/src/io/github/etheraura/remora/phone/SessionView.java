@@ -18,7 +18,7 @@ import android.view.inputmethod.InputConnection;
  */
 final class SessionView extends SurfaceView {
     interface Input {
-        void send(byte[] message);
+        void send(byte[] message, boolean move);
     }
 
     private Input input;
@@ -67,11 +67,13 @@ final class SessionView extends SurfaceView {
     }
 
     private void send(byte[] m) {
-        if (input != null) input.send(m);
+        if (input != null) input.send(m, false);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        // Forward live positions as they arrive instead of waiting for the phone's next vsync.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
         if (pointerMode) return onPointerTouch(e);
         final int action = e.getActionMasked();
         switch (action) {
@@ -84,13 +86,21 @@ final class SessionView extends SurfaceView {
                 if (action == MotionEvent.ACTION_DOWN) requestFocus();
                 return true;
             }
-            case MotionEvent.ACTION_MOVE:
-                for (int i = 0; i < e.getPointerCount(); i++)
-                    send(pointerAt(e, MotionEvent.ACTION_MOVE, i));
+            case MotionEvent.ACTION_MOVE: {
+                // A move supersedes the whole previous sample. Keep every finger together in
+                // one TLS write so steering with one thumb cannot displace the other's aim.
+                if (input == null) return true;
+                byte[] first = pointerAt(e, action, 0);
+                int count = e.getPointerCount();
+                byte[] sample = count == 1 ? first : java.util.Arrays.copyOf(first, first.length * count);
+                for (int i = 1; i < count; ++i)
+                    System.arraycopy(pointerAt(e, action, i), 0, sample, i * first.length, first.length);
+                input.send(sample, true);
                 return true;
+            }
             case MotionEvent.ACTION_CANCEL:
-                for (int i = 0; i < e.getPointerCount(); i++)
-                    send(pointerAt(e, MotionEvent.ACTION_CANCEL, i));
+                // CANCEL terminates the whole gesture, including secondary contacts.
+                send(pointerAt(e, MotionEvent.ACTION_CANCEL, 0));
                 return true;
             default:
                 return super.onTouchEvent(e);
@@ -203,8 +213,10 @@ final class SessionView extends SurfaceView {
     }
 
     private void mouse(int action, float x, float y, int actionButton, int buttons) {
-        send(Proto.pointer(action, Proto.TOOL_MOUSE, 0, fx(x), fy(y), buttons != 0 ? 1f : 0f,
-                           actionButton, buttons));
+        if (input != null)
+            input.send(Proto.pointer(action, Proto.TOOL_MOUSE, 0, fx(x), fy(y),
+                                     buttons != 0 ? 1f : 0f, actionButton, buttons),
+                       action == MotionEvent.ACTION_MOVE);
     }
 
     private static float centroid(MotionEvent e, boolean x) {

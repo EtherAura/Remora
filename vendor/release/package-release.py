@@ -19,6 +19,7 @@ one `docker tag` (the immutable version tag the archive carries):
     <name>-provenance.json  what was built from what: fingerprint, features, patches, revisions
     <name>-src-*.tar.xz     corresponding source: Remora's public tree, and every third-party
                             project the audit found under a copyleft licence, at the revision built
+    <name>-src-x264.tar.bz2 upstream x264 sources when the image includes libremoracpu.so
     index.json + .sig       the catalog `remora images` authenticates before it downloads anything
 
     <name>-src-manifest.xml the `repo manifest -r` the tree was synced to, when --manifest names one
@@ -171,6 +172,25 @@ def source_archive(tree, project, out, name):
     return dest, head, bool(diff)
 
 
+def cpu_avc_source(tree, public_tree, audit, out, name):
+    """x264 comes from a pinned source archive outside repo's project manifest."""
+    if not any(e['path'].endswith('/libremoracpu.so') for e in audit['files']):
+        return []
+    pin = public_tree / 'vendor/source-build/features/remora_agent/x264.sha256'
+    require(pin.is_file(), 'missing x264 source pin in the public tree')
+    match = re.fullmatch(r'([0-9a-f]{64})\s+x264-([0-9a-f]{40})\.tar\.bz2',
+                         pin.read_text().strip())
+    require(match, 'invalid x264 source pin')
+    digest, revision = match.groups()
+    source = tree / 'vendor/remora_agent/x264' / ('x264-%s.tar.bz2' % revision)
+    require(source.is_file() and catalog.sha(source) == digest,
+            'missing or mismatched x264 corresponding source')
+    dest = out / (name + '-src-x264.tar.bz2')
+    shutil.copyfile(source, dest)
+    return [asset(dest) | {'project': 'x264', 'revision': revision,
+                           'licences': ['GPL-2.0-or-later']}]
+
+
 def build(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -271,6 +291,7 @@ def build(a):
         subprocess.run(['xz', '-T0', '-6', '-c'], stdin=tar.stdout, stdout=f, check=True)
         require(tar.wait() == 0, 'tar of the public tree failed')
     sources.append(asset(pub) | {'project': 'remora', 'role': 'Remora public tree'})
+    sources.extend(cpu_avc_source(tree, public_tree, audit, out, name))
     public_commit = subprocess.run(['git', '-C', str(public_tree), 'rev-parse', 'HEAD'],
                                    capture_output=True, text=True).stdout.strip() or None
 

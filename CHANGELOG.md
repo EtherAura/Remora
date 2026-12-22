@@ -9,10 +9,59 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- If a bare deployment cannot create the profile's data directory or its shared base,
+  Remora now names the path and stops before replacing the running instance.
+- Remote deployment now stops before checking the data directory if the SSH or Docker
+  readiness check fails or times out, even if it printed `ok`.
+- Remora now refuses to rename a profile to another saved profile's name, so both profiles
+  keep their settings.
+- On Windows, Remora's Linux guest now uses the Windows hypervisor's own interrupt controller.
+  Before, every timer and every wake-up between CPUs went through QEMU, which held a *Full*
+  phone session near 35 frames a second on a test PC. The same session now holds 60, with
+  about a third of the delay. If the guest does not start this way, Remora says so and starts
+  it the previous way.
+- The software H.264 encoder on software-rendered guests now picks each frame's quality itself
+  instead of using x264's bitrate modes. Encoding takes about a third less time at the same
+  bitrate, and a picture that stops moving sharpens within a few frames. This needs the
+  updated Android image.
+- The phone app keeps the phone's screen at its fastest refresh rate during a session. Before,
+  the screen settled at the stream's 60 Hz, where a frame that arrived a few milliseconds late
+  was shown together with the next one: a Pixel 10 Pro XL showed 50 to 55 of every 60 frames,
+  and now shows 59.
+- On software-rendered Android guests, Full sessions release the display buffer before
+  encoding and check for fresher input after a stall. The phone also requests low-latency
+  Wi-Fi while the session is in front.
 - Remora now checks the data directory layout correctly when the path contains spaces or other shell characters.
+- The phone asks for Nearby devices access on Android 17 before connecting to a
+  computer. If you decline, you can retry without scanning the code again.
+- Android phone sessions now track both fingers through a drag, either release
+  order, and a cancelled gesture. The agent also accepts older phones' touch events.
+- Android 17 apps on software-rendered guests can draw directly with Skia Vulkan.
+  When the display falls behind, Android's UI renderer can replace a waiting frame
+  with a newer one so taps show up sooner at Full resolution.
+- Android 17 software graphics can skip a second rendering pass for an opaque
+  full-screen phone app. The headless desktop also avoids redrawing unused frames,
+  and small guests leave more CPU time for the video encoder.
+- On Windows guests that render Android in software, *Full* phone sessions can stream
+  the phone's native resolution past the previous 2048-pixel limit. The lower-delay
+  H.264 encoder requires the updated phone app and Android image.
+- Phone sessions send the latest touch positions when the link falls behind. Android's
+  software H.264 encoder skips stale frames, and resizing a session keeps the app awake.
+  The new *Fast* session size limits the long side to 720 pixels for slower computers.
+- Intel VA-API can open phone sessions at the requested size when the encoder needs to
+  read the frame layout. Previously these sessions could shrink or fail to open.
 - `remora plan`, `remora check` and deployment now explain when CPU compatibility could not be checked.
 - Mirroring a CPU-tuned build of the public Android 17 image now uses the same hardware
   H.265 and software H.264 encoders as the portable build, including with Google Play or add-ons.
+- The phone app reuses launcher icons when you reopen a computer or Android profile,
+  even after restarting the phone app.
+- On a fresh Windows install, paired phones can now open the default Android profile
+  started by `remora up` without first saving it in the desktop app.
+- The phone link restores a lost ADB connection on the first app open after a guest restart.
+- The phone app now displays decoded video frames as soon as they are ready, so a tap
+  on a still screen no longer has to wait for another video packet.
+- Fixed an Android 17 launcher crash when a delayed bubble update arrived after
+  the taskbar was torn down during startup.
 - `remora check --ssh-host` now checks CPU compatibility and the data directory on the
   same remote host you selected for readiness checks.
 - A dropped SSH connection, failed image inspection or failed CPU check no longer causes
@@ -31,6 +80,33 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - The Image page's description of the `no_lineage_sepolicy` source patch no longer says the
   LineageOS SELinux policy is unnecessary. SELinux is off only inside a container, so an
   installed system still needs that policy.
+- A phone session that asks for an empty video encoder now still gets an encoder that works on
+  the device, instead of one that may not start and leaves the session without video.
+- `remora doctor` now shows the same "no bare-only GPU settings" row that `remora check` shows
+  when a remote profile with `gpu_mode=host` asks for `venus=true`, `host_encode=true` or
+  `host_decode=true`. Before, doctor's readiness section left it out, although `remora up` refuses
+  such a profile.
+- When the macvlan host route is refused because its address is already taken or its shape cannot
+  be worked out, the connect hint now names the network's own interface, not the Wi-Fi card seen
+  at login.
+- Saving a profile that still says `backend=vm` (recording an app mode, or the workspace saving on
+  exit) no longer rewrites it as a local profile. It keeps `backend=vm`, so `remora up` goes on
+  refusing it with the migration instructions instead of deploying it on this machine with
+  different defaults. Choosing `remote` for such a profile is still saved as `remote`.
+- When a bare macvlan container cannot be reached, the shim command the failure message suggests
+  now names every block the automatic shim routes, including the pool of automatic addresses, not
+  only the container's own address.
+- Containers on an existing macvlan network stay reachable from the host when, at login, the
+  host's default route was on another subnet (Wi-Fi up before the wired NIC). The host shim used
+  to take an address and route from that other subnet; a pool or shim address outside the
+  network's own subnet is now derived from it instead.
+- Saving a profile no longer copies a `gpu_mode` that Remora does not recognise from
+  `[Defaults]` into that profile, so fixing the typo in `[Defaults]` fixes every profile again.
+  A `gpu_mode` that Remora does not recognise in the profile itself is kept as you wrote it, so
+  deployment still refuses it rather than quietly using a different mode.
+- A `network_mode` written with spaces around it (for example `" macvlan "`) is now read as the
+  mode it names, instead of silently deploying a bridged container. A blank `network_mode` means
+  the default, bridge.
 
 ## [2026.12.6] - 2026-12-19
 

@@ -122,6 +122,7 @@ public:
     // "missing" — a host with nothing on it yet, which is what the rest of this fake models and
     // what a first deploy sees, so no existing test acquires a shape it never declared.
     QString dataDirShape = QStringLiteral("missing");
+    QHash<QString, ProcResult> mkdirResults;
     // The arch-variant guard's two facts (bd remora-bm7.13): the remora.arch_variant label the image
     // carries, and the target host's /proc/cpuinfo flags line. BOTH empty by default, deliberately —
     // that pair describes an image built before the stamp existed on a host whose cpuinfo the probe
@@ -392,7 +393,7 @@ public:
             return R(0, containerStale ? "sha256:new" : "sha256:img");
         if (argv.mid(0, 3) == QStringList{"docker", "image", "inspect"})
             return imagePresent ? R(0, "present") : R(1, {}, "No such image");
-        if (argv.value(0) == "mkdir") return R(0);
+        if (argv.value(0) == "mkdir") return mkdirResults.value(argv.last());
         if (argv.value(0) == "scp") return scpOk ? R(0) : R(1, {}, "scp: connection closed");
         if (argv.mid(0, 2) == QStringList{"docker", "start"})
             return startOk ? R(0) : R(1, {}, "No such container");
@@ -832,9 +833,11 @@ class RecordingSink : public LogSink {
 public:
     QVector<QPair<QString, StepState>> states;
     QStringList details;
-    void state(const QString &step, StepState st, const QString &detail, const QString &) override {
+    QString failureStderr;
+    void state(const QString &step, StepState st, const QString &detail, const QString &err) override {
         states.append({step, st});
         if (!detail.isEmpty()) details << step + ": " + detail;
+        if (st == StepState::Failed) failureStderr = err;
     }
     StepState of(const QString &step) const {
         StepState r = StepState::Pending;
@@ -1408,12 +1411,16 @@ esac
         for (const bool testSsh : {true, false}) {
             const QByteArray stage = testSsh ? "ssh-" : "docker-";
             QTest::newRow(stage + "nonzero") << testSsh << 1 << QStringLiteral("ok\n") << false;
+            QTest::newRow(stage + "exit-255") << testSsh << 255 << QStringLiteral("ok\n") << false;
             QTest::newRow(stage + "timeout") << testSsh << 124 << QStringLiteral("ok\n") << false;
             QTest::newRow(stage + "empty") << testSsh << 0 << QString() << false;
             QTest::newRow(stage + "partial") << testSsh << 0 << QStringLiteral("o") << false;
             QTest::newRow(stage + "longer") << testSsh << 0 << QStringLiteral("okay\n") << false;
             QTest::newRow(stage + "multiline") << testSsh << 0 << QStringLiteral("ok\nextra\n")
                                                 << false;
+            QTest::newRow(stage + "banner") << testSsh << 0 << QStringLiteral("banner\nok\n")
+                                             << false;
+            QTest::newRow(stage + "no-newline") << testSsh << 0 << QStringLiteral("ok") << true;
             QTest::newRow(stage + "success") << testSsh << 0 << QStringLiteral("ok\n") << true;
         }
     }
@@ -1437,6 +1444,43 @@ esac
         }
         QCOMPARE(hasCall(sp, "docker info >/dev/null 2>&1 && echo ok"), sshPasses);
         QCOMPARE(hasCall(sp, "docker info --format"), passes);
+    }
+
+    void remoteDeployPreflightRequiresSuccessfulMarkers_data() {
+        remoteReadinessProbeRequiresSuccessAndMarker_data();
+    }
+
+    void remoteDeployPreflightRequiresSuccessfulMarkers() {
+        QFETCH(bool, testSsh);
+        QFETCH(int, rc);
+        QFETCH(QString, out);
+        QFETCH(bool, passes);
+
+        FakeSpawner sp;
+        (testSsh ? sp.sshProbeResult : sp.remoteDockerProbeResult) = ProcResult{rc, out, {}};
+        // A deliberate mismatch stops the successful controls at the first remote layout check.
+        sp.dataDirShape = QStringLiteral("flat\n");
+        RemoraConfig cfg = withGuest();
+        cfg.advanced.useOverlayfs = true;
+        const auto ctx = makeContext(cfg, Backend::Remote);
+        RecordingSink sink;
+        QVERIFY(!runChain(makeDeployer(Backend::Remote, sp, 24, 0)->steps(ctx), sink));
+        QCOMPARE(sink.of("preflight"), StepState::Failed);
+        const QString detail = sink.details.join(QLatin1Char(' '));
+        if (passes) {
+            QVERIFY2(detail.contains(QStringLiteral("unlayered /data")), qPrintable(detail));
+        } else {
+            const QString reason = testSsh ? QStringLiteral("not reachable over ssh")
+                                           : QStringLiteral("docker not usable on the remote");
+            QVERIFY2(detail.contains(reason), qPrintable(detail));
+        }
+
+        QVERIFY(sp.calls.contains(Spawner::sshArgv(ctx.guest, "echo ok").join(QLatin1Char(' '))));
+        QCOMPARE(hasCall(sp, "docker info >/dev/null 2>&1 && echo ok"), !testSsh || passes);
+        QCOMPARE(hasCall(sp, "-d \"$D/upper\""), passes);
+        for (const char *cmd : {"docker image inspect", "docker inspect", "docker rm",
+                                "docker start", "docker run"})
+            QVERIFY2(!hasCall(sp, QLatin1String(cmd)), cmd);
     }
 
     // The readiness display asks the TARGET daemon, once, with a deadline, and only once that
@@ -1883,6 +1927,96 @@ esac
                               "ashmem-node", "play-spoof", "connect"})
             QCOMPARE(sink.of(s), StepState::Ok);
         QVERIFY(hasCall(sp, "mirror -s"));
+    }
+
+    void bareDataDirectoryPreparationFailureStopsProvision_data() {
+        QTest::addColumn<bool>("base");
+        QTest::addColumn<bool>("overlay");
+        QTest::addColumn<QString>("path");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("error");
+
+        for (bool base : {false, true}) {
+            const QByteArray prefix = base ? "shared-" : "private-";
+            const QString dir = QStringLiteral("/srv/profile data");
+            QTest::newRow(prefix + "file")
+                << base << true << dir << 1 << QStringLiteral("File exists");
+            QTest::newRow(prefix + "dangling-symlink")
+                << base << true << (dir + "\nlink") << 1
+                << QStringLiteral("No such file or directory");
+            QTest::newRow(prefix + "permission")
+                << base << true << dir << 1 << QStringLiteral("Permission denied");
+            QTest::newRow(prefix + "empty-path")
+                << base << true << QStringLiteral("") << 1
+                << QStringLiteral("No such file or directory");
+            QTest::newRow(prefix + "partial-error")
+                << base << true << (dir + "-old") << 1 << QStringLiteral("mkdir: cannot create");
+            QTest::newRow(prefix + "default-path-timeout")
+                << base << true << QString() << 124 << QString();
+        }
+        QTest::newRow("plain-bind-private")
+            << false << false << QStringLiteral("/srv/data") << 1 << QStringLiteral("Permission denied");
+    }
+
+    void bareDataDirectoryPreparationFailureStopsProvision() {
+        QFETCH(bool, base);
+        QFETCH(bool, overlay);
+        QFETCH(QString, path);
+        QFETCH(int, rc);
+        QFETCH(QString, error);
+        const ScopedLocalDockerIsGuest daemon(false);
+        RemoraConfig cfg;
+        cfg.advanced.useOverlayfs = overlay;
+        if (!path.isNull()) (base ? cfg.backend.dataBaseDir : cfg.backend.dataDir) = path;
+        const auto resolved = resolve(cfg, Backend::Bare);
+        const QString failedDir = base ? resolved.dataBaseDir : resolved.dataDir;
+        for (bool replace : {false, true}) {
+            FakeSpawner sp;
+            sp.containerRunning = replace;
+            sp.containerStale = replace;
+            if (replace) sp.localPs = resolved.containerName + '\n';
+            sp.mkdirResults[failedDir] = {rc, {}, error};
+            RecordingSink sink;
+            QVERIFY(!smartRun(Backend::Bare, cfg, sink, sp));
+            QCOMPARE(sink.of("preflight"), StepState::Ok);
+            QCOMPARE(sink.of("host-prereqs"), StepState::Failed);
+            QCOMPARE(sink.of("provision"), StepState::Skipped);
+            const QString detail = base ? QStringLiteral("could not create the shared base directory %1")
+                                        : QStringLiteral("could not create the data directory %1");
+            QVERIFY2(sink.details.contains("host-prereqs: " + detail.arg(failedDir)),
+                     qPrintable(sink.details.join('\n')));
+            QCOMPARE(sink.failureStderr, error);
+            QCOMPARE(sp.calls.count("mkdir -p " + resolved.dataDir), 1);
+            QCOMPARE(sp.calls.count("mkdir -p " + resolved.dataBaseDir), base ? 1 : 0);
+            for (const char *cmd : {"docker rm", "docker start", "docker run"})
+                QVERIFY2(!hasCall(sp, QLatin1String(cmd)), cmd);
+        }
+    }
+
+    void barePreparesRequiredDataDirectoriesBeforeReplacement() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        for (bool overlay : {false, true}) {
+            RemoraConfig cfg = withDataDir(QStringLiteral("/srv/profile data"));
+            cfg.backend.dataBaseDir = QStringLiteral("/srv/profile data-base");
+            cfg.advanced.useOverlayfs = overlay;
+            FakeSpawner sp;
+            sp.localPs = QStringLiteral("remora-bm\n");
+            sp.containerStale = true;
+            if (!overlay) sp.mkdirResults[*cfg.backend.dataBaseDir] = {1, {}, "Permission denied"};
+            RecordingSink sink;
+            QVERIFY(smartRun(Backend::Bare, cfg, sink, sp));
+            QCOMPARE(sink.of("host-prereqs"), StepState::Ok);
+            QCOMPARE(sink.of("provision"), StepState::Ok);
+            const int data = sp.calls.indexOf("mkdir -p " + *cfg.backend.dataDir);
+            const int base = sp.calls.indexOf("mkdir -p " + *cfg.backend.dataBaseDir);
+            const int remove = sp.calls.indexOf("docker rm -f remora-bm");
+            QVERIFY(data >= 0 && data < remove);
+            if (overlay)
+                QVERIFY(base > data && base < remove);
+            else
+                QCOMPARE(base, -1);
+            QVERIFY(hasCall(sp, "docker run -d"));
+        }
     }
 
     // bd remora-6279 — the trimmed cpufreq tree must be built BEFORE the container is created,
@@ -4332,6 +4466,37 @@ exit "$CPU_RC"
         QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
     }
 
+    // The early refusals report the network's parent too: the connect hint falls back to the
+    // resolved one otherwise, which in the login race is the Wi-Fi card.
+    void hostRouteRefusalNamesTheNetworksParent() {
+        FakeSpawner sp;
+        sp.shimIpAnswers = true;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const HostRouteResult r =
+            ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
+        QVERIFY(!r.ok);
+        QCOMPARE(r.parent, QStringLiteral("UMN"));
+        QVERIFY(sp.shimRuns.isEmpty());
+    }
+
+    // A network that names its parent but no subnet, on a host with no route at resolve time:
+    // no shim address can be derived, and the refusal still names the parent it adopted.
+    void hostRouteUnresolvedShapeNamesTheNetworksParent() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = QStringLiteral("UMN|||");
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare));
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QStringLiteral("unresolved")), qPrintable(r.detail));
+        QCOMPARE(r.parent, QStringLiteral("UMN"));
+        QVERIFY(sp.shimRuns.isEmpty());
+    }
+
     // A configured pool and shim address are the operator's: the network supplies the parent, not
     // replacements for what was stated.
     void hostRouteKeepsAConfiguredShimAddress() {
@@ -4345,6 +4510,84 @@ exit "$CPU_RC"
             ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
         QVERIFY2(r.ok, qPrintable(r.detail));
         QVERIFY(sp.shimRuns.first().contains(QStringLiteral("ip addr replace 192.168.0.200/32")));
+    }
+
+    // The login race with the Wi-Fi on ANOTHER subnet: the resolver derived pool and shim address
+    // from it, and the shim went onto the right parent with an address and route nobody on the
+    // network's subnet answers. Both are derived again from the network's own subnet.
+    void hostRouteRederivesAPoolAndShimFromAnotherSubnet() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const ResolvedConfig rc =
+            resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("10.20.0.0/24")));
+        QCOMPARE(rc.macvlanShimIp.value_or(QString()), QStringLiteral("10.20.0.239"));  // the race
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, rc);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(sp.shimRuns.size(), 1);
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip link add remora-shim0 link UMN")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("10.20.0.")), qPrintable(run));
+    }
+
+    // The same applies to a configured pool and shim address outside the network's subnet: they
+    // cannot work on it, so they are replaced rather than routed to nowhere.
+    void hostRouteReplacesAConfiguredPoolAndShimOutsideTheNetwork() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        cfg.network.macvlanRange = QStringLiteral("10.20.0.64/28");
+        cfg.network.macvlanShimIp = QStringLiteral("10.20.0.63");
+        const HostRouteResult r = ensureMacvlanHostRoute(
+            sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("10.20.0.0/24"))));
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.240/28 192.168.0.78'")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("10.20.0.")), qPrintable(run));
+    }
+
+    // A pool outside the network whose "one below" happens to land inside it (here the broadcast
+    // address of 192.168.0.0/24): that shim address came from the replaced pool and moves with it.
+    void hostRouteMovesAShimDerivedFromAReplacedPool() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        const ResolvedConfig rc =
+            resolve(cfg, Backend::Bare, wifiOnlyAtLogin(QStringLiteral("192.168.1.0/28")));
+        QCOMPARE(rc.macvlanShimIp.value_or(QString()), QStringLiteral("192.168.0.255"));
+        const HostRouteResult r = ensureMacvlanHostRoute(sp, rc);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.239/32")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("192.168.0.255")), qPrintable(run));
+        QVERIFY2(!run.contains(QStringLiteral("192.168.1.")), qPrintable(run));
+    }
+
+    // A configured pool inside the network's subnet is the operator's, and so is the shim address
+    // derived from it: neither is moved to the top /28.
+    void hostRouteKeepsAConfiguredPoolInsideTheNetwork() {
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        cfg.network.macvlanRange = QStringLiteral("192.168.0.64/28");
+        const HostRouteResult r =
+            ensureMacvlanHostRoute(sp, resolve(cfg, Backend::Bare, wifiOnlyAtLogin()));
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString run = sp.shimRuns.first();
+        QVERIFY2(run.contains(QStringLiteral("ip addr replace 192.168.0.63/32")), qPrintable(run));
+        // the pin 192.168.0.78 is inside the pool, so the pool route alone carries it
+        QVERIFY2(run.contains(QStringLiteral("want='192.168.0.64/28'")), qPrintable(run));
     }
 
     // The deploy-time check judges a pinned address against the subnet the container will really
@@ -4386,6 +4629,25 @@ exit "$CPU_RC"
         QVERIFY(!r.ok);
         QVERIFY2(r.detail.contains(QStringLiteral("own NIC (UMN)")), qPrintable(r.detail));
         QVERIFY2(!r.detail.contains(QStringLiteral("(wlp6s0)")), qPrintable(r.detail));
+    }
+
+    // …and the blocks it prints are the ones the shim was built with, from the network's shape.
+    // With no default route at resolve time the resolved config has no subnet, so its own routes
+    // were the pinned address alone and the remedy left out the auto-IP pool.
+    void connectFailureHintNamesTheShimsRoutes() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        FakeSpawner sp;
+        sp.macvlanNetShape = umnNetwork();
+        sp.adbStates = QStringList{QStringLiteral("unknown")};  // nothing ever answers
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanIp = QStringLiteral("192.168.0.78");
+        auto ctx = makeContext(cfg, Backend::Bare);
+        RecordingSink sink;
+        const StepResult r = doConnect(sp, ctx, sink, 2, 0, 0, 1);
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QStringLiteral("install UMN 192.168.0.240/28 192.168.0.78")),
+                 qPrintable(r.detail));
     }
 
     void hostRouteRespectsTheOptOut() {
@@ -4531,6 +4793,29 @@ exit "$CPU_RC"
             QVERIFY2(rep.contains(QLatin1String(sec)), sec);
         QVERIFY(hasCall(sp, "logcat"));  // recent logcat captured
         QVERIFY(rep.contains(QStringLiteral("192.168.0.90:5556")));  // live target resolved
+    }
+
+    // doctor's readiness section carries the same bare-only row `check` shows and preflight refuses
+    // on; the profile goes through the resolver, which is what fills the list.
+    void doctorReportNamesBareOnlyGpuSettings() {
+        RemoraConfig cfg = withGuest();
+        cfg.gpu.mode = GpuMode::Host;
+        cfg.mirror.hostEncode = true;
+        FakeSpawner sp;
+        const QString rep = doctorReport(sp, cfg, Backend::Remote, QStringLiteral("default"));
+        const qsizetype ready = rep.indexOf(QLatin1String("## readiness"));
+        const qsizetype versions = rep.indexOf(QLatin1String("## versions"));
+        QVERIFY(ready >= 0 && versions > ready);
+        const QString section = rep.mid(ready, versions - ready);
+        QVERIFY2(section.contains(
+                     QLatin1String("[MISSING] no bare-only GPU settings (host_encode=true)")),
+                 qPrintable(section));
+
+        // The same request in guest mode never took effect, so there is nothing to report.
+        cfg.gpu.mode.reset();
+        FakeSpawner guestSp;
+        QVERIFY(!doctorReport(guestSp, cfg, Backend::Remote, QStringLiteral("default"))
+                     .contains(QLatin1String("bare-only")));
     }
 
     void doctorReportSurvivesDeadTarget() {

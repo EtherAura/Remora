@@ -49,13 +49,16 @@ static QString commaJoined(const QVariant &v) {
                                                   : v.toString();
 }
 
-QStringList listInstances(const QString &path) {
-    QSettings s(path, QSettings::IniFormat);
+static QStringList listInstances(const QSettings &s) {
     QStringList out;
     for (const QString &g : s.childGroups())
         if (g.startsWith(QLatin1String("Instance-"))) out << g.mid(9);
     out.sort();
     return out;
+}
+
+QStringList listInstances(const QString &path) {
+    return listInstances(QSettings(path, QSettings::IniFormat));
 }
 
 QString activeInstance(const QString &path, const QString &fallback) {
@@ -79,17 +82,35 @@ RemoraConfig newProfileConfig(int androidVersion) {
     return cfg;
 }
 
+static bool freshGuestStore(const QString &path) {
+    // The first Windows launch needs a deployable image. Saved configurations can have Android
+    // data even when their image and Android version are implicit, so only seed a fresh store.
+    return localDockerIsGuest() && !QFileInfo::exists(path);
+}
+
+static auto guestStarterIdentity() {
+    // A reinstall can keep the guest disk after losing remorarc. Keep the starter separate
+    // from the old Android 16 default container and its ~/remora-data directory.
+    return allocateInstanceIdentity(QStringLiteral("default-android-17"), QStringLiteral("~"), {});
+}
+
+QStringList linkInstances(const QString &path,
+                          const std::function<bool(const QString &container)> &guestRunning) {
+    if (!freshGuestStore(path)) return listInstances(path);
+    if (!guestRunning(guestStarterIdentity().containerName)) return {};
+    return {QStringLiteral("default")};
+}
+
+static QString derivedContainerName(const QString &name) {
+    return QStringLiteral("remora-%1").arg(profileSlug(name));
+}
+
 RemoraConfig loadInstance(const QString &path, const QString &name) {
     QSettings s(path, QSettings::IniFormat);
     RemoraConfig c;
-    // The first Windows launch needs a deployable image. Saved configurations can have Android
-    // data even when their image and Android version are implicit, so only seed a fresh store.
-    if (localDockerIsGuest() && name == QLatin1String("default") && !QFileInfo::exists(path)) {
+    if (name == QLatin1String("default") && freshGuestStore(path)) {
         c = newProfileConfig(kPublicImageAndroidVersion);
-        // A reinstall can keep the guest disk after losing remorarc. Keep the starter separate
-        // from the old Android 16 default container and its ~/remora-data directory.
-        const auto identity = allocateInstanceIdentity(QStringLiteral("default-android-17"),
-                                                        QStringLiteral("~"), {});
+        const auto identity = guestStarterIdentity();
         c.backend.containerName = identity.containerName;
         c.backend.dataDir = identity.dataDir;
     }
@@ -280,7 +301,7 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
     // never pinned a name and already runs a pre-rename container, provision's
     // adoptLegacyContainer carries that container across the flip.
     if (!c.backend.containerName.has_value())
-        c.backend.containerName = QStringLiteral("remora-%1").arg(profileSlug(name));
+        c.backend.containerName = derivedContainerName(name);
     return c;
 }
 
@@ -294,6 +315,8 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     // (bd remora-9hvy). The price is that keys RETIRED from the model linger in remorarc
     // instead of evaporating on the next save; loaders already ignore what they don't read.
     // "Unset optional deletes the key" still holds — for keys the model knows.
+    // Read as the loader reads it, before the group opens: the gpu_mode write below needs it.
+    const QString defaultsGpuMode = s.value(QStringLiteral("Defaults/gpu_mode")).toString().trimmed();
     s.beginGroup(QStringLiteral("Instance-") + name);
     const auto wStr = [&](const char *k, const std::optional<QString> &v) {
         if (v) s.setValue(k, *v);
@@ -311,8 +334,21 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
         if (!v.isEmpty()) s.setValue(k, v.join(QLatin1Char(' ')));
         else s.remove(k);
     };
-    if (c.backend.backend) s.setValue("backend", backendToString(*c.backend.backend));
-    else s.remove("backend");
+    // A retired backend=vm loads as the local backend plus the retiredVmBackend flag, so writing the
+    // loaded value back would turn the vm profile into a local one and preflight would deploy it
+    // instead of refusing it. Keep the vm value while the model still holds what it loaded as; a
+    // backend changed since the load (remote) is written as usual.
+    const QString rawBackend = s.value("backend").toString();
+    const bool keepRetiredVm = c.backend.retiredVmBackend && c.backend.backend &&
+                               s.contains("backend") && isRetiredVmBackend(rawBackend) &&
+                               *c.backend.backend == backendFromString(rawBackend);
+    if (keepRetiredVm) {
+        // Untouched: still the retired vm value.
+    } else if (c.backend.backend) {
+        s.setValue("backend", backendToString(*c.backend.backend));
+    } else {
+        s.remove("backend");
+    }
     wStr("ssh_host", c.backend.sshHost);
     wStr("container_name", c.backend.containerName);
     wStr("data_dir", c.backend.dataDir);
@@ -330,11 +366,21 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wInt("max_fps", c.display.maxFps);
     wBool("use_memfd", c.display.useMemfd);
     wStr("timezone", c.display.timezone);
-    // An unrecognised instance mode can coexist with a valid inherited mode. An explicit
-    // correction clears the diagnostic so the selected valid mode is saved instead.
-    if (c.gpu.unrecognisedMode) s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
-    else if (c.gpu.mode) s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
-    else s.remove("gpu_mode");
+    // While an unrecognised mode is held for preflight to refuse, gpu_mode is left exactly as the
+    // file has it, neither written nor removed, wherever the file already yields that diagnostic:
+    // a typo in this section survives byte for byte (the loader kept it trimmed), and one that
+    // lives only in [Defaults] is not copied in. Only a diagnostic the file cannot reproduce, as
+    // when a renamed profile is saved under a section with no gpu_mode, is written out, so that
+    // section is still refused rather than deploying an inherited mode. An explicit correction
+    // clears the diagnostic, and the selected valid mode is saved instead.
+    if (c.gpu.unrecognisedMode) {
+        if (!s.contains("gpu_mode") && defaultsGpuMode != *c.gpu.unrecognisedMode)
+            s.setValue("gpu_mode", *c.gpu.unrecognisedMode);
+    } else if (c.gpu.mode) {
+        s.setValue("gpu_mode", gpuModeToString(*c.gpu.mode));
+    } else {
+        s.remove("gpu_mode");
+    }
     wStr("gpu_node", c.gpu.gpuNode);
     wStr("gpu_driver", c.gpu.gpuDriver);
     wStr("gralloc", c.gpu.gralloc);
@@ -457,20 +503,25 @@ QList<Deployment> loadDeployments(const QString &path) {
     return out;
 }
 
+// Removes every `prefix`-group whose name (the part after the prefix, compared exactly) is not in
+// keptNames. Kept groups are left alone so the caller can write its known keys into them one by
+// one: a whole-group rewrite would drop keys a newer binary added.
+static void removeGoneGroups(QSettings &s, QLatin1String prefix, const QStringList &keptNames) {
+    for (const QString &g : s.childGroups()) {
+        if (!g.startsWith(prefix)) continue;
+        if (!keptNames.contains(g.mid(prefix.size()), Qt::CaseSensitive)) s.remove(g);
+    }
+}
+
 void saveDeployments(const QString &path, const QList<Deployment> &deployments) {
     QSettings s(path, QSettings::IniFormat);
     // an explicitly saved list — even an empty one — must never be re-seeded
     s.setValue(QStringLiteral("Remora/deployments_initialized"), true);
     // Remove only groups whose deployment is GONE; rewriting kept groups whole would destroy
     // keys a newer binary added to them (bd remora-9hvy, same idiom as saveInstance).
-    for (const QString &g : s.childGroups()) {
-        if (!g.startsWith(QLatin1String("Deployment-"))) continue;
-        const QString name = g.mid(11);
-        bool kept = false;
-        for (const Deployment &d : deployments)
-            if (d.name == name) { kept = true; break; }
-        if (!kept) s.remove(g);
-    }
+    QStringList keptNames;
+    for (const Deployment &d : deployments) keptNames << d.name;
+    removeGoneGroups(s, QLatin1String("Deployment-"), keptNames);
     for (const Deployment &d : deployments) {
         s.beginGroup(QStringLiteral("Deployment-") + d.name);
         s.setValue(QStringLiteral("profile"), d.profile);
@@ -489,6 +540,63 @@ void deleteInstance(const QString &path, const QString &name) {
     s.sync();
 }
 
+ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
+                                  const QString &newName,
+                                  const std::function<void(const QString &)> &beforeRename) {
+    const QFileInfo file(path);
+    const auto sharedWrite = QFile::WriteGroup | QFile::WriteOther;
+    if (file.isSymLink() && (QFileInfo(file.absolutePath()).permissions() & sharedWrite))
+        return {false, QStringLiteral("Cannot rename profiles through a settings link "
+                                      "in a shared directory.")};
+    if (!file.isFile())
+        return {false, QStringLiteral("Could not find the profile settings file.")};
+
+    QSettings s(path, QSettings::IniFormat);
+    const QStringList saved = listInstances(s);
+    if (s.status() != QSettings::NoError)
+        return {false, QStringLiteral("Could not read the saved profiles.")};
+    if (!saved.contains(oldName))
+        return {false, QStringLiteral("Profile '%1' does not exist.").arg(oldName)};
+    // QSettings treats '/' as a group separator, so even "b/" would write into profile "b".
+    if (newName.trimmed().isEmpty() || newName.contains(QLatin1Char('/')))
+        return {false, QStringLiteral("Enter a non-empty profile name without '/'.")};
+
+    const QString oldGroup = QStringLiteral("Instance-") + oldName;
+    const QString newGroup = QStringLiteral("Instance-") + newName;
+    const auto groupKeys = [&](const QString &group) {
+        s.beginGroup(group);
+        const QStringList keys = s.allKeys();
+        s.endGroup();
+        return keys;
+    };
+    // On Windows a differently cased name can still address the same INI group.
+    if (saved.contains(newName) || !groupKeys(newGroup).isEmpty())
+        return {false, QStringLiteral("Profile '%1' already exists.").arg(newName)};
+    const QString oldPrefix = oldGroup + QLatin1Char('/');
+    const QString newPrefix = newGroup + QLatin1Char('/');
+    const QStringList keys = groupKeys(oldGroup);
+    // A hand-written profile may have no pin. Keep it attached to the same running container.
+    const bool pinContainer = !s.contains(oldPrefix + QStringLiteral("container_name")) &&
+                              !s.contains("Defaults/container_name");
+    const bool active = activeInstance(path) == oldName;
+    if (!s.isWritable())
+        return {false, QStringLiteral("Could not write the saved profiles.")};
+
+    if (beforeRename) beforeRename(oldName);
+    // Move the stored keys directly. A load/save round trip would discard unknown keys and
+    // copy inherited defaults into the renamed profile.
+    for (const QString &key : keys)
+        s.setValue(newPrefix + key, s.value(oldPrefix + key));
+    if (pinContainer)
+        s.setValue(newPrefix + QStringLiteral("container_name"), derivedContainerName(oldName));
+    s.remove(oldGroup);
+    if (active) s.setValue(QStringLiteral("Remora/active_instance"), newName);
+    s.sync();
+    if (s.status() != QSettings::NoError)
+        return {false, QStringLiteral("Could not save the renamed profile '%1'.").arg(newName)};
+    return {true, {}};
+}
+
 QList<ImageSource> loadImageSources(const QString &path) {
     QSettings s(path, QSettings::IniFormat);
     QList<ImageSource> out;
@@ -499,7 +607,7 @@ QList<ImageSource> loadImageSources(const QString &path) {
         ImageSource src;
         src.name = name;
         src.enabled = s.value("enabled", true).toBool();
-        src.tags = s.value("tags").toString().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        src.tags = splitList(s.value("tags").toString());
         src.location = s.value("location").toString().trimmed();
         s.endGroup();
         // A record with neither tags nor a location describes nothing. Real ones exist: the
@@ -518,14 +626,9 @@ void saveImageSources(const QString &path, const QList<ImageSource> &sources) {
     // Remove only groups whose source is GONE (deleting stays possible); kept groups get their
     // known keys written individually, so keys a newer binary added survive an older one's save
     // (bd remora-9hvy — location= was one save away from exactly that).
-    for (const QString &g : s.childGroups()) {
-        if (!g.startsWith(QLatin1String("Source-"))) continue;
-        const QString name = g.mid(7);
-        bool kept = false;
-        for (const ImageSource &src : sources)
-            if (src.name == name) { kept = true; break; }
-        if (!kept) s.remove(g);
-    }
+    QStringList keptNames;
+    for (const ImageSource &src : sources) keptNames << src.name;
+    removeGoneGroups(s, QLatin1String("Source-"), keptNames);
     for (const ImageSource &src : sources) {
         s.beginGroup(QStringLiteral("Source-") + src.name);
         s.setValue("enabled", src.enabled);

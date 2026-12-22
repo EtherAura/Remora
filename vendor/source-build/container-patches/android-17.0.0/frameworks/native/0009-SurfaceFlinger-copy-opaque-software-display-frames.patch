@@ -1,0 +1,119 @@
+From: Remora <remora@localhost>
+Date: Sun, 20 Dec 2026 15:04:00 -0500
+Subject: [PATCH] SurfaceFlinger: copy opaque software display frames directly
+
+SwiftShader already rasterized the app into shared memory. Avoid another
+full-screen GPU pass for a CPU-readable Remora display when the pixels
+only need an opaque alpha channel. Keep both fences and the original
+composition path for everything else.
+
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -51,6 +51,7 @@
+ #include <SkString.h>
+ #include <SkSurface.h>
+ #include <SkTileMode.h>
++#include <android-base/properties.h>
+ #include <android-base/stringprintf.h>
+ #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
+ #include <common/FlagManager.h>
+@@ -68,6 +69,7 @@
+ #include <pthread.h>
+ #include <src/core/SkTraceEventCommon.h>
+ #include <sync/sync.h>
++#include <unistd.h>
+ #include <ui/BlurRegion.h>
+ #include <ui/DebugUtils.h>
+ #include <ui/GraphicBuffer.h>
+@@ -882,6 +884,77 @@
+     waitFenceImpl(context, fenceFd);
+ }
+ 
++// A single opaque fullscreen app can already have the final pixels. Restrict
++// CPU access to Remora's linear shared-memory allocator and software guest.
++// Anything requiring composition, including colour correction, stays in Skia.
++static bool copyRemoraFrame(const DisplaySettings& display,
++                            const std::vector<LayerSettings>& layers,
++                            const ExternalTexture& output, int outputFence) {
++    if (layers.size() != 1 || !display.namePlusId.starts_with("remora-display (") ||
++        !(output.getUsage() & GRALLOC_USAGE_SW_READ_MASK)) return false;
++    static const bool software = access("/dev/.remora-container", F_OK) == 0 &&
++            base::GetProperty("ro.hardware.gralloc", "") == "remora" &&
++            base::GetProperty("ro.boot.remora_gpu_mode", "") == "guest";
++    if (!software || !base::GetBoolProperty("debug.remora.blit", true)) return false;
++
++    const auto& layer = layers.front();
++    const auto& g = layer.geometry;
++    const auto& source = layer.source.buffer;
++    const auto& input = source.buffer;
++    const int w = output.getWidth(), h = output.getHeight();
++    if (w <= 0 || h <= 0) return false;
++    const Rect screen(w, h);
++    const FloatRect full(0, 0, w, h);
++    if (!input || !(input->getUsage() & GraphicBuffer::USAGE_HW_TEXTURE) ||
++        !source.isOpaque || layer.alpha != half(1.f) || layer.skipContentDraw ||
++        source.useTextureFiltering || display.orientation != ui::Transform::ROT_0 ||
++        display.physicalDisplay != screen || display.clip != screen ||
++        g.boundaries != full || g.positionTransform != mat4() || source.textureTransform != mat4() ||
++        !g.roundedCornersRadii.isEmpty() || !g.otherRoundedCornersRadii.isEmpty() ||
++        (!g.otherCrop.isEmpty() && !g.otherCrop.contains(full))) return false;
++
++    if (layer.sourceDataspace != ui::Dataspace::V0_SRGB ||
++        display.outputDataspace != ui::Dataspace::UNKNOWN ||
++        layer.colorTransform != mat4() || display.colorTransform != mat4() ||
++        display.targetLuminanceNits >= 0 || layer.whitePointNits >= 0 ||
++        layer.luts || layer.renderCommandBuffer || layer.postProcessEffect ||
++        layer.backgroundBlurRadius || !layer.blurRegions.empty() ||
++        layer.stretchEffect.hasEffect() || layer.edgeExtensionEffect.hasEffect() ||
++        layer.shadow.length > 0 || !layer.boxShadowSettings.boxShadows.empty() ||
++        layer.borderSettings.strokeWidth > 0) return false;
++
++    if (input->getWidth() != output.getWidth() || input->getHeight() != output.getHeight() ||
++        input->getPixelFormat() != PIXEL_FORMAT_RGBA_8888 ||
++        output.getPixelFormat() != PIXEL_FORMAT_RGBA_8888 ||
++        ((input->getUsage() | output.getUsage()) & GRALLOC_USAGE_PROTECTED)) return false;
++    const auto& src = input->getBuffer();
++    const auto& dst = output.getBuffer();
++    if (src->getId() == dst->getId() || src->getStride() < output.getWidth() ||
++        dst->getStride() < output.getWidth()) return false;
++    // Leave fences intact for the usual GPU wait if either buffer is busy.
++    if ((outputFence >= 0 && sync_wait(outputFence, 0) != 0) ||
++        (source.fence && source.fence->get() >= 0 && source.fence->wait(0) != OK)) return false;
++
++    SFTRACE_NAME("RemoraOpaqueCopy");
++    void* in = nullptr;
++    void* out = nullptr;
++    if (src->lock(GRALLOC_USAGE_SW_READ_OFTEN, &in) != OK) return false;
++    if (dst->lock(GRALLOC_USAGE_SW_WRITE_OFTEN, &out) != OK) {
++        src->unlock();
++        return false;
++    }
++    // isOpaque means ignore the stored alpha. Never copy row padding.
++    const size_t inStride = src->getStride(), outStride = dst->getStride();
++    for (int y = 0; y < h; ++y) {
++        const auto* from = static_cast<const uint32_t*>(in) + y * inStride;
++        auto* to = static_cast<uint32_t*>(out) + y * outStride;
++        for (int x = 0; x < w; ++x) to[x] = from[x] | 0xff000000u;
++    }
++    const status_t written = dst->unlock();
++    const status_t read = src->unlock();
++    return written == OK && read == OK;
++}
++
+ void SkiaRenderEngine::drawLayersInternal(
+         const std::shared_ptr<std::promise<FenceResult>>&& resultPromise,
+         const DisplaySettings& display, const std::vector<LayerSettings>& layers,
+@@ -904,6 +977,12 @@
+     auto context = getActiveContext();
+     LOG_ALWAYS_FATAL_IF(context->isAbandonedOrDeviceLost(),
+                         "Context is abandoned/device lost at start of %s", __func__);
++    if (!mInProtectedContext && !mRenderDocCaptureNextFrame && !mCapture->isCaptureRunning() &&
++        copyRemoraFrame(display, layers, *buffer, bufferFence.get())) {
++        // Both CPU locks are released. There is no GPU work left to fence.
++        resultPromise->set_value(Fence::NO_FENCE);
++        return;
++    }
+ 
+     // Only dump settings on crashes that occur after the more specific validations above, which
+     // aren't affected by the settings logged here.

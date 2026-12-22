@@ -576,6 +576,16 @@ target_link_libraries(test_store PRIVATE remora_store remora_core Qt6::Test)
 target_compile_definitions(test_store PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
 remora_suite_test(store)
 
+# The image's software AVC rate control against a model encoder. Plain C, as the image
+# builds the header, with no Qt and no encoder behind it.
+add_executable(test_avc_rate tests/test_avc_rate.c)
+set_target_properties(test_avc_rate PROPERTIES AUTOMOC OFF)
+target_include_directories(test_avc_rate PRIVATE vendor/source-build/features/remora_agent)
+if(UNIX)
+    target_link_libraries(test_avc_rate PRIVATE m)
+endif()
+add_test(NAME avc_rate COMMAND test_avc_rate)
+
 # --- fuzz targets (off by default; Clang only, in a build directory of their own; bd remora-fdcv) ---
 # The parser under test is compiled again, instrumented, into a library of its own: linking the
 # harness against remora_core would fuzz an uninstrumented parser. Every sanitizer flag is set on
