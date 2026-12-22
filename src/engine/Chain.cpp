@@ -1217,14 +1217,32 @@ QString adoptMacvlanNetworkShape(ResolvedConfig &rc, const MacvlanNetworkShape &
     }
     if (!shape.subnet.isEmpty()) rc.macvlanSubnet = shape.subnet;
     if (!shape.gateway.isEmpty()) rc.macvlanGateway = shape.gateway;
-    // Only what nothing provided. A configured or already-derived pool and shim address stay as
-    // they are; a host that had NO default route at resolve time had neither, and without them the
-    // shim cannot be built at all. Derived exactly as the resolver does: the top /28, one below it.
-    if (!rc.macvlanRange.has_value() && rc.macvlanSubnet.has_value()) {
+    // A pool and shim address inside the network's subnet stay as they are, configured or derived.
+    // One that is missing (no default route at resolve time) or outside it (derived from another
+    // NIC's subnet in the login race) is derived from the network's subnet, exactly as the resolver
+    // does: the top /28, one below it. Without that the shim lands on the right parent with an
+    // address and route on the wrong subnet, and the containers stay unreachable from the host.
+    const auto outside = [&](const std::optional<QString> &addr) {
+        return addr.has_value() && rc.macvlanSubnet.has_value() &&
+               !ipv4InSubnet(addr->section(QLatin1Char('/'), 0, 0), *rc.macvlanSubnet);
+    };
+    const std::optional<QString> oldRange = rc.macvlanRange;
+    bool rangeRederived = false;
+    if ((!rc.macvlanRange.has_value() || outside(rc.macvlanRange)) && rc.macvlanSubnet.has_value()) {
         const QString range = ipv4TopRange(*rc.macvlanSubnet, 28);
-        if (!range.isEmpty()) rc.macvlanRange = range;
+        if (!range.isEmpty()) {
+            rangeRederived = rc.macvlanRange != range;
+            rc.macvlanRange = range;
+        } else {
+            rc.macvlanRange.reset();  // docker assigns from the whole subnet, as the resolver does
+        }
     }
-    if (rc.macvlanHostRoute && !rc.macvlanShimIp.has_value() && rc.macvlanRange.has_value()) {
+    // A shim address still equal to "one below the replaced pool" was derived from it, even when
+    // that one address happens to fall inside the network's subnet; it moves with the pool.
+    const bool shimFromOldRange = rangeRederived && oldRange.has_value() &&
+                                  rc.macvlanShimIp == ipv4Offset(*oldRange, -1);
+    if (rc.macvlanHostRoute && rc.macvlanRange.has_value() &&
+        (!rc.macvlanShimIp.has_value() || outside(rc.macvlanShimIp) || shimFromOldRange)) {
         const QString shimIp = ipv4Offset(*rc.macvlanRange, -1);
         if (!shimIp.isEmpty()) rc.macvlanShimIp = shimIp;
     }
@@ -1310,7 +1328,8 @@ HostRouteResult ensureMacvlanHostRoute(Spawner &sp, const ResolvedConfig &resolv
                                "shim address=%2) — set macvlan_shim_ip=, or macvlan_host_route="
                                "false to manage host routing yourself")
                     .arg(rc.macvlanParent.value_or(QStringLiteral("?")),
-                         rc.macvlanShimIp.value_or(QStringLiteral("?")))};
+                         rc.macvlanShimIp.value_or(QStringLiteral("?"))),
+                false, rc.macvlanParent.value_or(QString())};
 
     if (!present) {
         // The shim carries a REAL address on a REAL segment, so hand it one nobody answers to.
@@ -1321,7 +1340,8 @@ HostRouteResult ensureMacvlanHostRoute(Spawner &sp, const ResolvedConfig &resolv
                 .rc == 0)
             return {false, QStringLiteral("macvlan host route: %1 is already answering on the LAN "
                                           "— set macvlan_shim_ip= to a free address")
-                               .arg(ip)};
+                               .arg(ip),
+                    false, rc.macvlanParent.value_or(QString())};
         // Say what is about to happen to host networking BEFORE it happens. This needs no sudo —
         // the docker group is root-equivalent — which makes it exactly the sort of change that
         // should be announced rather than discovered later in `ip link`.
@@ -1346,18 +1366,17 @@ HostRouteResult ensureMacvlanHostRoute(Spawner &sp, const ResolvedConfig &resolv
             .rc == 0;
 
     const QString parent = rc.macvlanParent.value_or(QString());
+    const QStringList routes = macvlanShimRoutes(rc);
     const ProcResult r = sp.run(argv, {}, log);
     if (r.rc != 0)
         return {false,
                 QStringLiteral("macvlan host route: could not configure %1 (%2). Run it by hand: "
                                "sudo sh vendor/host-prereqs/macvlan-shim/remora-macvlan-shim "
                                "install %3 %4")
-                    .arg(shim, r.stderrTail.trimmed(), parent,
-                         macvlanShimRoutes(rc).join(QLatin1Char(' '))),
-                true, parent};
+                    .arg(shim, r.stderrTail.trimmed(), parent, routes.join(QLatin1Char(' '))),
+                true, parent, routes};
     QString detail = QStringLiteral("host route via %1 on %2 (%3 -> %4)")
-                         .arg(shim, parent, *rc.macvlanShimIp,
-                              macvlanShimRoutes(rc).join(QLatin1Char(' ')));
+                         .arg(shim, parent, *rc.macvlanShimIp, routes.join(QLatin1Char(' ')));
     // Said in the step detail, not just the log: the operator's config or the host's routing
     // disagrees with the network the container is on, and that is worth knowing even when the
     // shim works because of it.
@@ -1367,7 +1386,7 @@ HostRouteResult ensureMacvlanHostRoute(Spawner &sp, const ResolvedConfig &resolv
                                  "owns this interface now, so remove it (sudo systemctl disable "
                                  "--now remora-macvlan-shim.service) or set "
                                  "macvlan_host_route=false to hand ownership back");
-    return {true, detail, !present || rivalOwner || !adopted.isEmpty(), parent};
+    return {true, detail, !present || rivalOwner || !adopted.isEmpty(), parent, routes};
 }
 
 // "<network>=<ip> " per attachment. Both halves are needed: the NAME decides whether the container
@@ -1886,9 +1905,12 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
     // The NIC the shim was actually built on, which is the container network's parent and not
     // necessarily the resolved one (bd remora-8pts). The failure hint below names this one.
     QString shimParent;
+    // …and the blocks it routes, from that same network's shape rather than the resolved one.
+    QStringList shimRoutes;
     if (ctx.backend == Backend::Bare) {
         const HostRouteResult hr = ensureMacvlanHostRoute(sp, ctx.rc, log);
         shimParent = hr.parent;
+        shimRoutes = hr.routes;
         if (!hr.detail.isEmpty()) {
             log(hr.ok ? QStringLiteral("stdout") : QStringLiteral("stderr"), hr.detail);
             // Carried into the step's own detail when it is worth seeing: ConsoleSink prints step
@@ -2081,9 +2103,10 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
             // (bd remora-400).
             if (ctx.backend == Backend::Bare && !endpointAnswered &&
                 ctx.rc.networkMode == QLatin1String("macvlan")) {
-                // Same blocks the automatic shim would route — one definition, so the manual
-                // remedy and the automatic path can never disagree about what needs a route.
-                QStringList blocks = macvlanShimRoutes(ctx.rc);
+                // Same blocks the automatic shim routes — one definition (macvlanShimRoutes), and
+                // the shim's own result when it got that far, so the manual remedy and the
+                // automatic path can never disagree about what needs a route.
+                QStringList blocks = !shimRoutes.isEmpty() ? shimRoutes : macvlanShimRoutes(ctx.rc);
                 if (blocks.isEmpty()) blocks << subnet;
                 hint += QStringLiteral(
                             " NOTE: %1 is a macvlan container on THIS host's own NIC (%2), and a "

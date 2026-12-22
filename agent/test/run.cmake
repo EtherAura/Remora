@@ -56,12 +56,25 @@ set(classes "${TEST_CLASSES}/${run_id}")
 file(MAKE_DIRECTORY "${classes}")
 execute_process(
     COMMAND "${JAVAC}" -d "${classes}"
+        "${AGENT_DIR}/src/com/remora/agent/ControlMessage.java"
+        "${AGENT_DIR}/src/com/remora/agent/ControlReader.java"
+        "${AGENT_DIR}/src/com/remora/agent/Records.java"
+        "${AGENT_DIR}/test/ControlReaderTest.java"
+        "${AGENT_DIR}/src/com/remora/agent/CpuFrameInput.java"
         "${AGENT_DIR}/src/com/remora/agent/EncoderWatchdog.java"
+        "${AGENT_DIR}/src/com/remora/agent/EncoderInputMode.java"
         "${AGENT_DIR}/test/EncoderWatchdogTest.java"
     RESULT_VARIABLE compile_result)
 if(NOT compile_result STREQUAL "0" OR NOT EXISTS "${classes}/com/remora/agent/EncoderWatchdogTest.class")
     file(REMOVE_RECURSE "${classes}")
     message(FATAL_ERROR "Encoder watchdog test compilation failed (${compile_result})")
+endif()
+execute_process(
+    COMMAND "${JAVA}" -ea -cp "${classes}" com.remora.agent.ControlReaderTest
+    RESULT_VARIABLE control_result)
+if(NOT control_result STREQUAL "0")
+    file(REMOVE_RECURSE "${classes}")
+    message(FATAL_ERROR "Control reader test failed (${control_result})")
 endif()
 execute_process(
     COMMAND "${JAVA}" -ea -cp "${classes}" com.remora.agent.EncoderWatchdogTest

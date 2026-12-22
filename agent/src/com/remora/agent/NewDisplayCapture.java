@@ -56,7 +56,7 @@ public final class NewDisplayCapture implements Capture {
     private VirtualDisplay display;
     private Surface lastSurface;
     // Written by the control thread (requestResize) and read by the video thread (prepare, the
-    // rebuild after a reflow) — volatile is the whole synchronization, single writer per field.
+    // rebuild after a reflow). Serialize both writers when applying size and density together.
     private volatile int width, height, dpi;
     // Anchors for density rescaling; a RESIZE that names its density moves them (control thread).
     private volatile int refWidth, refHeight, refDpi;
@@ -121,15 +121,20 @@ public final class NewDisplayCapture implements Capture {
     }
 
     @Override
-    public int[] prepare(int alignment, int maxSize) {
+    public synchronized int[] prepare(int alignment, int maxSize) {
         // OUR size fields are authoritative, not a DisplayInfo read-back: this capture is the
         // display's only resizer, and DisplayManagerGlobal's cache can still hold the old size
         // right after requestResize() — the rebuild would latch that stale size with nothing
         // left to trigger a second rebuild once the resize lands.
         int[] size = Sizes.constrain(width, height, alignment, maxSize, Integer.MAX_VALUE,
                                      Integer.MAX_VALUE, 0);
-        width = size[0];
-        height = size[1];
+        if (size[0] != width || size[1] != height) {
+            // If a new consumer has a lower limit, reflow the display as well as its buffer.
+            width = size[0];
+            height = size[1];
+            dpi = scaleDpi(width, height);
+            if (display != null) display.resize(width, height, dpi);
+        }
         return size;
     }
 
@@ -235,7 +240,7 @@ public final class NewDisplayCapture implements Capture {
      * the client names one ({@code dpi} &gt; 0, the phone app's scale): that one is used, and is
      * the anchor for later resizes. True when the size changed, not only the density.
      */
-    public boolean requestResize(int w, int h, int newDpi) {
+    public synchronized boolean requestResize(int w, int h, int newDpi) {
         VirtualDisplay vd = display;
         if (vd == null || w <= 0 || h <= 0) return false;
         lastResizeMs = System.currentTimeMillis();
