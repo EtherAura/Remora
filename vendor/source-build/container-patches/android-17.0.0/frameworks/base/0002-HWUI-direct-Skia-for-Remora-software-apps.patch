@@ -1,0 +1,155 @@
+From: Remora <remora@localhost>
+Subject: [PATCH] HWUI: use direct Vulkan and replace pending software frames on Remora
+
+diff --git a/libs/hwui/Properties.h b/libs/hwui/Properties.h
+--- a/libs/hwui/Properties.h
++++ b/libs/hwui/Properties.h
+@@ -311,6 +311,8 @@
+
+     static ProfileType getProfileType();
+     static RenderPipelineType peekRenderPipelineType();
++    static bool remoraSoftwareVulkan();
++    static bool remoraSoftwareApp();
+     static RenderPipelineType getRenderPipelineType();
+
+     static bool enableHighContrastText;
+diff --git a/libs/hwui/Properties.cpp b/libs/hwui/Properties.cpp
+--- a/libs/hwui/Properties.cpp
++++ b/libs/hwui/Properties.cpp
+@@ -19,6 +19,10 @@
+ #include <android-base/properties.h>
+ #include <com_android_graphics_hwui_flags.h>
+ #include <cutils/compiler.h>
++#ifdef __ANDROID__
++#include <private/android_filesystem_config.h>
++#include <unistd.h>
++#endif
+ #include <log/log.h>
+
+ #include <algorithm>
+@@ -213,12 +217,38 @@
+     return sProfileType;
+ }
+
++// Android's SwiftShader driver has no sync-file semaphores. Use the direct
++// Skia path only where the software driver and CPU fence handling ship together.
++bool Properties::remoraSoftwareVulkan() {
++#ifdef __ANDROID__
++    static const bool enabled = base::GetProperty("ro.boot.remora_gpu_mode", "") == "guest" &&
++            base::GetProperty("ro.hardware.vulkan", "") == "pastel" &&
++            access("/dev/.remora-container", F_OK) == 0;
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++// Zygote loads HWUI before it forks apps. Check the current UID and boot
++// state here so neither the system renderer nor early boot changes behavior.
++bool Properties::remoraSoftwareApp() {
++#ifdef __ANDROID__
++    const uid_t app = getuid() % AID_USER_OFFSET;
++    return app >= AID_APP_START && app <= AID_APP_END && remoraSoftwareVulkan() &&
++            base::GetBoolProperty("sys.boot_completed", false);
++#else
++    return false;
++#endif
++}
++
+ RenderPipelineType Properties::peekRenderPipelineType() {
+     // If sRenderPipelineType has been locked, just return the locked type immediately.
+     if (sRenderPipelineType != RenderPipelineType::NotInitialized) {
+         return sRenderPipelineType;
+     }
+     bool useVulkan = use_vulkan().value_or(false);
++    if (remoraSoftwareApp()) useVulkan = true;
+     std::string rendererProperty = base::GetProperty(PROPERTY_RENDERER, useVulkan ? "skiavk" : "skiagl");
+     if (rendererProperty == "skiavk") {
+         return RenderPipelineType::SkiaVulkan;
+diff --git a/libs/hwui/renderthread/VulkanManager.cpp b/libs/hwui/renderthread/VulkanManager.cpp
+--- a/libs/hwui/renderthread/VulkanManager.cpp
++++ b/libs/hwui/renderthread/VulkanManager.cpp
+@@ -597,7 +597,9 @@
+             isSignalPending = finfo->status != 1;
+             sync_file_info_free(finfo);
+         }
+-        if (isSignalPending) {
++        if (isSignalPending && Properties::remoraSoftwareVulkan()) {
++            sync_wait(bufferInfo->dequeue_fence, -1);
++        } else if (isSignalPending) {
+             int fence_clone = dup(bufferInfo->dequeue_fence);
+             if (fence_clone == -1) {
+                 ALOGE("dup(fence) failed, stalling until signalled: %s (%d)", strerror(errno),
+@@ -683,7 +685,9 @@
+     sp<SharedSemaphoreInfo> sharedSemaphore;
+     GrFlushInfo flushInfo;
+
+-    {
++    // SwiftShader can export opaque FDs, not Android sync files. Complete the
++    // graphics queue before publishing a buffer without a present fence.
++    if (!Properties::remoraSoftwareVulkan()) {
+         VkExportSemaphoreCreateInfo exportInfo;
+         exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+         exportInfo.pNext = nullptr;
+@@ -754,7 +758,8 @@
+         ALOGE_IF(VK_SUCCESS != err, "VulkanManager::finishFrame(): Failed to get semaphore Fd");
+         drawResult.presentFence.reset(fenceFd);
+     } else {
+-        ALOGE("VulkanManager::finishFrame(): Semaphore submission failed");
++        ALOGE_IF(!Properties::remoraSoftwareVulkan(),
++                 "VulkanManager::finishFrame(): Semaphore submission failed");
+         mQueueWaitIdle(mGraphicsQueue);
+     }
+
+@@ -803,6 +808,10 @@
+         return INVALID_OPERATION;
+     }
+
++    if (Properties::remoraSoftwareVulkan()) {
++        return sync_wait(fence, -1) == 0 ? OK : -errno;
++    }
++
+     // Block GPU on the fence.
+     int fenceFd = ::dup(fence);
+     if (fenceFd == -1) {
+@@ -854,6 +863,11 @@
+         return INVALID_OPERATION;
+     }
+
++    if (Properties::remoraSoftwareVulkan()) {
++        grContext->flushAndSubmit(GrSyncCpu::kYes);
++        return OK;
++    }
++
+     VkExportSemaphoreCreateInfo exportInfo;
+     exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+     exportInfo.pNext = nullptr;
+diff --git a/libs/hwui/renderthread/VulkanSurface.cpp b/libs/hwui/renderthread/VulkanSurface.cpp
+--- a/libs/hwui/renderthread/VulkanSurface.cpp
++++ b/libs/hwui/renderthread/VulkanSurface.cpp
+@@ -23,6 +23,7 @@
+
+ #include <algorithm>
+
++#include "Properties.h"
+ #include "VulkanManager.h"
+ #include "utils/Color.h"
+
+@@ -86,11 +87,14 @@
+         return false;
+     }
+
+-    // this will match what we do on GL so pick that here.
+-    err = window->setSwapInterval(window, 1);
++    // Choreographer still paces the app. Allow BufferQueue to replace a
++    // pending software frame when the compositor falls behind. Otherwise
++    // a transient stall can leave several frames queued even at 60 fps.
++    const int interval = Properties::remoraSoftwareApp() ? 0 : 1;
++    err = window->setSwapInterval(window, interval);
+     if (err != 0) {
+-        ALOGE("native_window->setSwapInterval(1) failed: %s (%d)", strerror(-err), err);
++        ALOGE("native_window->setSwapInterval(%d) failed: %s (%d)", interval, strerror(-err), err);
+         return false;
+     }
+
+     err = native_window_set_shared_buffer_mode(window, false);

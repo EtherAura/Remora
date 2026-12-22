@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Sun, 20 Dec 2026 11:36:00 -0500
+Subject: [PATCH] A17 Launcher3: ignore taskbar layout after teardown
+
+During boot a bubble update queued before taskbar recreation can still
+run after TaskbarNavButtonController.onDestroy clears mControllers.
+With cueBarAceMigration enabled the late recents layout crashes Home.
+
+Drop the old taskbar's update on the UI thread before it can change
+shared state or notify the per-display navigation controller. Ignore
+recents layout while that controller is detached, and resume reporting
+bounds when the new taskbar attaches (remora-h5dl).
+---
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarNavButtonController.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarNavButtonController.java
+index ad01218..5c5f5d3 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarNavButtonController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarNavButtonController.java
+@@ -289,6 +289,10 @@ public class TaskbarNavButtonController implements TaskbarControllers.LoggableTa
+      * Notifies SystemUI of the new bounds of the recents button in screen coordinates.
+      */
+     public void onRecentsButtonLayoutChanged(Rect bounds) {
++        // A detached taskbar no longer owns the recents bounds reported to SystemUI.
++        if (mControllers == null) {
++            return;
++        }
+         mSystemUiProxy.notifyRecentsButtonPositionChanged(bounds);
+         if (cueBarAceMigration() && mControllers.cueBarController != null) {
+             mControllers.cueBarController.onRecentsButtonLayoutChanged(bounds);
+diff --git a/quickstep/src/com/android/launcher3/taskbar/bubbles/BubbleBarController.java b/quickstep/src/com/android/launcher3/taskbar/bubbles/BubbleBarController.java
+index 7f23d03..59a5fcb 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/bubbles/BubbleBarController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/bubbles/BubbleBarController.java
+@@ -412,6 +412,11 @@ public class BubbleBarController {
+     }
+ 
+     private void applyViewChanges(BubbleBarViewUpdate update) {
++        // Unregistering the listener cannot cancel work already queued on the UI thread.
++        // The per-display navigation controller may already belong to a new taskbar.
++        if (mContext instanceof TaskbarActivityContext taskbar && taskbar.isDestroyed()) {
++            return;
++        }
+         if (update.initialState) {
+             // it is possible that we tried to notify shell too early with the bubble bar bounds,
+             // so force update shell about the bubble bar bounds in the initial handshake.
+diff --git a/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/TaskbarNavButtonControllerTest.java b/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/TaskbarNavButtonControllerTest.java
+index ba148d4..63e458e 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/TaskbarNavButtonControllerTest.java
++++ b/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/TaskbarNavButtonControllerTest.java
+@@ -529,6 +529,18 @@ public class TaskbarNavButtonControllerTest {
+         verify(mockSystemUiProxy).notifyRecentsButtonPositionChanged(eq(rect));
+     }
+ 
++    @Test
++    public void testRecentsLayoutAfterDestroyIgnoredUntilReinitialized() {
++        Rect rect = new Rect(10, 20, 30, 40);
++        mNavButtonController.onDestroy();
++        mNavButtonController.onRecentsButtonLayoutChanged(rect);
++        verify(mockSystemUiProxy, never()).notifyRecentsButtonPositionChanged(any());
++
++        mNavButtonController.init(mockTaskbarControllers);
++        mNavButtonController.onRecentsButtonLayoutChanged(rect);
++        verify(mockSystemUiProxy).notifyRecentsButtonPositionChanged(eq(rect));
++    }
++
+     private void verifyKeyEvent(KeyEvent keyEvent, int action, boolean isCancelled) {
+         assertEquals(isCancelled, keyEvent.isCanceled());
+         assertEquals(action, keyEvent.getAction());

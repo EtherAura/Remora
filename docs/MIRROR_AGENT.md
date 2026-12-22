@@ -109,8 +109,9 @@ The current version is 3. Each side states its own version and there is no negot
 version is a record format, and a peer that speaks another one is refused. The agent drops a
 client that does not state 3; the client refuses an agent that does not, naming the side to update
 — an older agent means rebuilding the image, a newer one means updating Remora. Records skip
-unknown types, so additions that fit the format need no new version. Capability bits announce
-optional features so the client never guesses; none are defined yet.
+unknown types, so additions that fit the format need no new version. The agent sets bit 0
+(`0x0001`) when a guest using software graphics has loaded the native `remora.x264` encoder.
+Clients ignore unknown bits.
 
 ### Connection role
 
@@ -137,9 +138,98 @@ u16 optLen     then optLen bytes of UTF-8 "key=value\n" lines
 The options the agent reads: `video_codec` (`h264`, `h265`, `av1`; default h264),
 `video_encoder`, `video_bit_rate`, `max_size`, `max_fps`, `display_id`, `new_display`
 (`WxH[/dpi]`, or empty to follow the main display), `start_app`, `close_on_app_exit`, `taskbar`,
-`video_compose` and `audio_bit_rate`. Unknown keys are ignored, so new options are
+`video_compose`, `low_latency` and `audio_bit_rate`. Unknown keys are ignored, so new options are
 forward-compatible. Because the block is length-prefixed, values carry none of the shell-escaping
 limits of a command line.
+
+On a software guest advertising bit 0, the phone selects `video_codec=h264` and
+`video_encoder=remora.x264` for a new Android display. The explicit selection lets the
+display and later resizes pass through the link at their requested size. The agent accepts
+even dimensions up to 4096 per side. The ImageReader callback converts the latest RGBA image
+to I420 with libyuv while x264 compresses the previous picture. The callback releases the
+display buffer before handing off the picture. Three native pictures cover conversion,
+encoding and a single waiting frame. At 1080 × 2404 they use about 11.1 MiB in total.
+If the encoder falls behind, a completed conversion replaces only the waiting picture.
+An empty callback leaves the last good picture intact. On resize or shutdown the video
+thread joins the callback thread before releasing the pictures.
+
+x264's bitrate modes analyse a half-size copy of every picture first, which took a third of
+the encode time. The encoder runs at a constant quantizer instead, and `avc_rate.h` sets it
+for each frame from the bits the last three frames cost and the bitrate still owed: finer by
+at most 6 a frame, coarser at once, from 18 to 51. The first frame, a key frame and the first
+frame after a quarter second without one start no finer than 24. A key frame is sent every
+600 frames and sized to fit a fifth of a second of the bitrate. When the picture stops
+changing and the stream is within its bitrate, the agent encodes the held picture again,
+6 finer each pass, until it reaches 18 or a new picture arrives. `tests/test_avc_rate.c` runs the rate control against a model
+encoder.
+
+Only raw pictures can be replaced. The agent sends every encoded frame in order so the
+decoder keeps its references. Update the agent and `libremoracpu.so` together. The stream carries
+the usual H.264 CONFIG and FRAME records. Each resize starts a new configuration on the
+same virtual display. If startup fails or the display stays silent, the agent switches to
+platform AVC and fits the display and density within its 2048-pixel limit.
+
+Android 17 apps on Remora's software guest can render through Skia Vulkan
+directly, skipping the OpenGL translation step. The HWUI and SwiftShader
+patches ship together. Android needs separate graphics and bitmap upload
+queues. SwiftShader provides both, and a semaphore one queue waits on can be
+signalled by the other. HWUI waits for rendering to complete
+before it hands off a buffer because this driver cannot export Android sync
+files. The app default applies after boot to regular app UIDs in a Remora
+container with guest graphics and the pastel driver. An explicit
+`debug.hwui.renderer` still takes precedence. Check the active pipeline with
+`adb shell dumpsys gfxinfo PACKAGE` after launching the app.
+
+On that same software path, HWUI sets the Vulkan window's swap interval to
+zero. Choreographer still schedules drawing at the display rate. If the
+compositor falls behind, Android's BufferQueue can replace a pending frame
+with a newer one instead of showing every old frame in sequence. This happens
+before encoding, so it preserves the video stream's reference frames. It
+doesn't change the swap interval of an app's own OpenGL or Vulkan surface.
+
+To check latency, alternate builds at the same resolution and bitrate. Use a
+moving scene with a visible frame counter and a color change on touch down.
+Time each tap to the first matching color on the phone, and count distinct
+frames. Pause the animation and check that a single tap still updates the
+screen. Repeat with an app that draws into its own OpenGL surface before
+drawing conclusions about games.
+
+On Android 17 with Remora's software graphics, SurfaceFlinger can copy an opaque
+full-screen app directly into this reader. The app and output must be the same
+size, with ready fences, linear RGBA buffers and no transform or effect. Skia
+still handles overlays, scaling, rotation and color corrections. A graphics trace
+shows `RemoraOpaqueCopy` for eligible frames. For a comparison on a test guest,
+`adb shell setprop debug.remora.blit 0` disables the copy. Set it to `1` to
+restore the default.
+
+The headless primary stays awake. Remora's composer skips drawing device layers
+into an unused desktop buffer when software graphics are active. Desktop mirrors
+still compose their own output, and frame export still requests a composed primary.
+With up to eight logical CPUs, idle SwiftShader workers spin for a shorter time
+to leave CPU time for the compositor and encoder. These changes preserve the
+requested display size, density and video bitrate.
+
+With `low_latency=true` a new display using `c2.android.avc.encoder` without a frame rate
+cap feeds the codec one image at a time. On release it acquires the newest available image,
+so a slow encoder can skip intermediate frames and still send the last change on an idle
+screen. This path disables automatic repeats, which would hold the single image until its
+replacement arrived. Rate-limited streams keep repeats for the final change, and recovery
+can still use the codec surface directly if the image transfer fails.
+
+When frames pass through the agent, the reader inherits the encoder surface's CPU read
+requirements. For a CPU-readable surface the reader and writer both use RGBA. This lets
+VA-API inspect the allocation layout on Intel. Hardware-only surfaces stay opaque.
+
+A cold start with a pinned encoder passes frames through the agent to learn when the first
+one arrives. Each frame passed this way reaches the codec in a newly allocated buffer, which
+a hardware encoder has to import. Once a hardware encoder has sent its first picture, the
+agent ends that codec run and starts the next one with the display attached to the codec's
+surface. The client sees a second FORMAT of the same size and a new CONFIG. If no picture
+follows, the recovery deadline applies. Software encoders keep the transfer, which hands on
+only the newest frame when the encoder falls behind.
+
+A RESIZE that arrives while a codec is being configured cannot interrupt it. The agent
+checks for one before the codec's first FORMAT and starts over at the new size.
 
 The agent replies `u8 status  u32 sessionId`; a non-zero status is followed by a u16-prefixed UTF-8
 reason. On success the connection then *is* the session's control socket: control messages flow

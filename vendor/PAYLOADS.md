@@ -35,7 +35,15 @@ excluded along with the binaries, and come back with the payload.
 | `widevine/` | `widevine_l3` | L3 DRM service + HAL | **NO — proprietary Google/Widevine.** | **RECOVERED, PROVEN BY HASH**: the GitHub source archive `vendor_google_proprietary_widevine-prebuilt` at commit `679552343d8b2e8d7a19b6df61c7a03963d0c75b` (archive sha256 `ba7b0ceb9152df3b00f0a5893a52fe954edcbd8b95693c0e65105a34f4c519c2`). Four vendored files are byte-identical to `prebuilts/` in that archive: `libwvaidl.so`, `android.hardware.drm-service-lazy.widevine`, its `.rc` and its VINTF manifest. The other three — `android.hardware.drm-V1-ndk.so`, `android.hardware.drm.common-V1-ndk.so` and `libprotobuf-cpp-lite-3.9.1.so` — are the service's AOSP dependency closure, harvested from an earlier working image rather than taken from the archive. The CDM reports version `4.1.11129.4`. Only the fetch URL (the GitHub org serving that repo) is unwritten; the archive is fully identified without it. |
 | `zygisk_pif/` | `play_spoof`, `shamiko` | ReZygisk (patched) + PlayIntegrityFork + Shamiko | **Audited per component**: ReZygisk GPL-3.0 and PlayIntegrityFork GPL-3.0, both live upstreams — clear. **Shamiko has NO published source or licence** (LSPosed publish none), so it cannot be redistributed at all: none of its files are in the public tree, and mirrored images exclude the whole stack. | **RECORDED.** ReZygisk is pinned exactly: **build 537, commit `e42886f4`** of `PerformanC/ReZygisk`, taken from its CI artifact and checksum-verified (all 98 shipped `.sha256`). The 64-bit binaries are ours, built from source (bd remora-4ei.98): `vendor/host-prereqs/rezygisk/build-rezygisk.sh` fetches commit `e42886f4`, applies Remora's bounded-append patch (`zygisk_pif/upstream/`) and installs `zygisk-ptrace64`, `zygiskd64` and `lib64/libzygisk.so`. The 32-bit binaries remain upstream CI artifacts of the same commit (the abort is 64-bit only). **PlayIntegrityFork by osm0sis, v17**, chosen over KOWX712's build because it ships `zygisk/x86_64.so`. **Shamiko v1.2.5 (414)**, LSPosed, closed-source — provenance and hash in `zygisk_pif/shamiko/REMORA.md`; supply it yourself. |
 
-**Ours, and public** — no third-party payload, nothing to audit: `remora_agent/`, `remora_updater/`,
+**Source-built agent** — `remora_agent/` builds the software AVC encoder from x264
+(GPL-2.0-or-later). The Linux build host needs NASM, Make, curl, tar and bzip2.
+`stage-x264.sh` verifies the VideoLAN source archive against `x264.sha256`, caches it
+under `$XDG_CACHE_HOME/remora` (default `~/.cache/remora`) and uses the tree's Clang and
+Bionic headers to produce a static library for Android x86_64. Set `REMORA_X264_ARCHIVE`
+to the same archive for an offline build. Soong links it into `libremoracpu.so`.
+Release packaging verifies and includes the original archive alongside the image.
+
+**Ours, and public** — no third-party payload, nothing to audit: `remora_updater/`,
 `camera_external/`, `device_compat/`, `hw_features/`, `usb_audio/`, and every `.mk`, `Android.bp`,
 manifest and README inside the payload dirs above. Two of ours still produce a binary that the
 public tree does not carry:

@@ -5,6 +5,8 @@
     package="io.github.etheraura.remora.phone">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- WifiLock for interactive video while SessionActivity is in the foreground. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The computer's link service is on the local network, and from Android 17 an app that
          lacks this permission has its local network traffic dropped without an error. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />

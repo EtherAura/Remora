@@ -7117,23 +7117,18 @@ void MainWindow::onRenameProfile() {
                                               &ok);
     if (!ok || neu.trimmed().isEmpty() || neu.trimmed() == name) return;
     const QString clean = neu.trimmed();
-    RemoraConfig cfg = loadInstance(path_, name);
-    // Drop the OLD name's menu folder first. The folder, its per-app .desktop entries and its
-    // applications-merged fragment are all keyed on the profile name, so a rename would otherwise
-    // strand them — and `apps <profile> --remove` cannot reach them afterwards because the profile
-    // it needs no longer exists (bd remora-4ei.77). Done before the rename while `name` still
-    // resolves; the new folder is created by the next refresh/connect.
-    removeAppMenuFolder(name);
-    saveInstance(path_, clean, cfg);
-    noteRemorarcWritten();
-    deleteInstance(path_, name);
+    // The old menu is keyed on the profile name and can only be removed while it still resolves.
+    const ProfileRenameResult result = renameProfile(
+        path_, name, clean, [this](const QString &profile) { removeAppMenuFolder(profile); });
+    if (!result.ok) {
+        QMessageBox::warning(this, QStringLiteral("Rename profile"), result.error);
+        return;
+    }
     noteRemorarcWritten();
     // the certification verdict cache is keyed on the name — carry it across the rename
     if (profileCert_.contains(name)) profileCert_.insert(clean, profileCert_.take(name));
     if (instance_ == name) {
         instance_ = clean;
-        setActiveInstance(path_, instance_);
-        noteRemorarcWritten();
         setWindowTitle(QStringLiteral("Remora"));
     }
     syncProfileWidgets();

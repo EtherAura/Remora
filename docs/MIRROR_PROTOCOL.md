@@ -52,8 +52,9 @@ Order:
 - **START** is the first record of every stream, or **END** comes in its place. Nothing but those
   two is valid before START.
 - A **video** stream sends FORMAT after START and before any CONFIG or FRAME, and again whenever
-  the encoder restarts — a size change (rotation, a resized new display) or an error recovery — so
-  a FORMAT may repeat the current size. A new CONFIG follows it before the next FRAME. Audio
+  the encoder restarts — a size change (rotation, a resized new display), an error recovery, or
+  a hardware encoder's switch to direct display input after its first picture — so a FORMAT may
+  repeat the current size. A new CONFIG follows it before the next FRAME. Audio
   streams never carry FORMAT.
 - **END** is the last record: the sender closes after it. It may come at any point, so an agent
   that loses its encoder says why instead of just closing.
@@ -100,6 +101,15 @@ On the session's control connection. Every type here is one the agent acts on.
   connection all map the same way. A drag past the edge may carry values outside [0, 1].
 - **tool**: 0 finger, 1 mouse; the agent treats an unknown tool as a finger. `action` is an Android `MotionEvent` action; `pressure` is in
   [0, 1]. A mouse POINTER with no buttons held moves the hover cursor.
+- A finger sends DOWN (0), MOVE (2) and UP (1) with its own stable `pointerId`. The agent
+  builds Android's indexed POINTER_DOWN and POINTER_UP from the currently active IDs.
+  It accepts masked actions 5 and 6 from older clients as DOWN and UP. One CANCEL (3)
+  ends all active contacts in the gesture.
+- During multi-touch, the agent combines consecutive finger MOVE records already in its
+  read buffer into one Android event with the latest position of each active contact.
+  It never waits for another record to complete a sample. A partial record, a different
+  control or a change to the active contacts ends the batch. Single-finger moves keep
+  their original order and granularity.
 - **Scroll** amounts are in Android's `AXIS_HSCROLL`/`AXIS_VSCROLL` units — one notch is 1.0,
   positive up and to the right.
 - **RESIZE's density** is optional, and 0 means the same as leaving it out: the density then

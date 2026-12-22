@@ -19,18 +19,28 @@ QStringList buildGuestQemuArgv(const GuestLaunch &g) {
     const bool winqWhpx = video && g.accel == QLatin1String("whpx");
     QStringList a{g.qemu, QStringLiteral("-name"),
                   video ? QStringLiteral("remora-guest-video") : QStringLiteral("remora-guest")};
-    // WINQ uses WHPX's default interrupt controller. The stock Windows QEMU guest uses a
-    // userspace irqchip. TCG uses one thread per vCPU.
-    if (g.accel == QLatin1String("whpx") && !winqWhpx)
+    // WHPX's own interrupt controller keeps timers and wakes between CPUs inside the hypervisor.
+    // QEMU's takes each one out to QEMU: on the WHPX test fixture a wake on another CPU cost
+    // 400 us, timers ran 1-2 ms late, and a phone session at its native size held 35 frames a
+    // second where this one holds 60. QEMU's remains for a guest the hypervisor's does not boot.
+    // TCG uses one thread per vCPU.
+    const bool qemuIrqchip = g.accel == QLatin1String("whpx") && !winqWhpx && g.qemuIrqchip;
+    if (qemuIrqchip)
         a << QStringLiteral("-accel") << QStringLiteral("whpx,kernel-irqchip=off");
     else if (g.accel == QLatin1String("tcg"))
         a << QStringLiteral("-accel") << QStringLiteral("tcg,thread=multi");
     else
         a << QStringLiteral("-accel") << g.accel;
     // KVM and WINQ provide CPU passthrough. Android needs at least x86-64-v2 (SSE4.2, POPCNT).
+    // With its own interrupt controller WHPX offers the guest nested virtualization too, and
+    // SeaBIOS then writes the VMX control register that Hyper-V has already locked: the guest
+    // resets before Linux starts. The guest runs containers, so it is given neither VMX nor SVM.
+    const QString cpu = winqWhpx || g.accel == QLatin1String("kvm") ? QStringLiteral("host")
+                        : g.accel == QLatin1String("whpx") && !qemuIrqchip
+                              ? QStringLiteral("max,vmx=off,svm=off")
+                              : QStringLiteral("max");
     a << QStringLiteral("-machine") << QStringLiteral("q35")
-      << QStringLiteral("-cpu") << (winqWhpx || g.accel == QLatin1String("kvm")
-                                         ? QStringLiteral("host") : QStringLiteral("max"))
+      << QStringLiteral("-cpu") << cpu
       << QStringLiteral("-smp") << QString::number(g.cpus)
       << QStringLiteral("-m") << QString::number(g.memoryMb)
       // Nothing QEMU would add on its own: no VGA (its BIOS is not shipped), no default serial
