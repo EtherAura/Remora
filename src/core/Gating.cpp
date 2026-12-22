@@ -85,6 +85,25 @@ QVector<Gate> featureGates(const QSet<QString> &requested) {
     return gates;
 }
 
+namespace {
+
+// Each requested feature whose requiresPatches are not all in `available`, with the absent keys.
+// Registry order, so the report reads like the feature list; keys in requiresPatches order.
+template <typename Gap>
+QVector<Gap> requiredPatchGaps(const QSet<QString> &feats, const QSet<QString> &available) {
+    QVector<Gap> gaps;
+    for (const Feature &f : buildFeatures()) {
+        if (!feats.contains(f.key)) continue;
+        QStringList absent;
+        for (const QString &p : f.requiresPatches)
+            if (!available.contains(p)) absent << p;
+        if (!absent.isEmpty()) gaps.append({f.key, absent});
+    }
+    return gaps;
+}
+
+}  // namespace
+
 QVector<FeaturePatchGap> featurePatchGaps(const QSet<QString> &enabledFeatures,
                                           const QStringList &enabledPatches, int androidVersion) {
     // Resolve both "unset" cases before comparing — see the header for why an empty patch list
@@ -94,16 +113,7 @@ QVector<FeaturePatchGap> featurePatchGaps(const QSet<QString> &enabledFeatures,
     const QStringList patches =
         enabledPatches.isEmpty() ? defaultSourcePatchSet(androidVersion) : enabledPatches;
     const QSet<QString> have(patches.begin(), patches.end());
-
-    QVector<FeaturePatchGap> gaps;  // registry order, so the report reads like the feature list
-    for (const Feature &f : buildFeatures()) {
-        if (!feats.contains(f.key)) continue;
-        QStringList missing;
-        for (const QString &p : f.requiresPatches)
-            if (!have.contains(p)) missing << p;
-        if (!missing.isEmpty()) gaps.append({f.key, missing});
-    }
-    return gaps;
+    return requiredPatchGaps<FeaturePatchGap>(feats, have);
 }
 
 QVector<FeatureVersionGap> featureVersionGaps(const QSet<QString> &enabledFeatures,
@@ -115,15 +125,7 @@ QVector<FeatureVersionGap> featureVersionGaps(const QSet<QString> &enabledFeatur
     // cannot drift apart (bd remora-82c.3).
     const QStringList applicableList = applicableSourcePatchKeys(androidVersion, read);
     const QSet<QString> applicable(applicableList.begin(), applicableList.end());
-    QVector<FeatureVersionGap> gaps;  // registry order, so the report reads like the feature list
-    for (const Feature &f : buildFeatures()) {
-        if (!feats.contains(f.key)) continue;
-        QStringList bad;
-        for (const QString &pk : f.requiresPatches)
-            if (!applicable.contains(pk)) bad << pk;
-        if (!bad.isEmpty()) gaps.append({f.key, bad});
-    }
-    return gaps;
+    return requiredPatchGaps<FeatureVersionGap>(feats, applicable);
 }
 
 QMap<QString, QString> featureRequiredPatchOwners(const QSet<QString> &enabledFeatures) {

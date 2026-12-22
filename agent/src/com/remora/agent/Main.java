@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class Main {
     static final int PROTO_VERSION = 3;
-    static final int CAPABILITIES = 0;  // capability bits — none yet
+    static final int CAPABILITIES = CpuAvc.available() ? CpuAvc.CAPABILITY : 0;
     static final String SOCKET_NAME = "remora_agent";
     private static final byte[] MAGIC = {'R', 'M', 'R', 'A'};
 

@@ -119,6 +119,7 @@ if [ "$WITH_AGENT" = true ]; then
     stage "Remora agent"     remora_agent    vendor/remora_agent/agent.mk
     rm -rf "$TREE/vendor/remora_agent/src"
     cp -a "$FEATDIR/../../../agent/src" "$TREE/vendor/remora_agent/src"
+    bash "$FEATDIR/remora_agent/stage-x264.sh" "$TREE" "$TREE/vendor/remora_agent/x264"
 fi
 # WITH_CAMERA builds AOSP's external (UVC/V4L2) camera provider into the image. The image ships
 # cameraserver but no provider, so Android reports zero cameras; this supplies one. The container
