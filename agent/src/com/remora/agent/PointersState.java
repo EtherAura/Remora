@@ -29,6 +29,31 @@ public final class PointersState {
 
     private final List<Pointer> pointers = new ArrayList<>();
 
+    /** A canceled touchscreen stream has no more UP events to free its slots. */
+    void clear() {
+        pointers.clear();
+    }
+
+    boolean isEmpty() {
+        return pointers.isEmpty();
+    }
+
+    boolean hasMultiplePointers() {
+        return pointers.size() > 1;
+    }
+
+    /** A buffered MOVE can update a live contact, never introduce one. */
+    boolean moveActive(long id, float x, float y, float pressure) {
+        for (Pointer p : pointers) {
+            if (p.id != id) continue;
+            p.x = x;
+            p.y = y;
+            p.pressure = pressure;
+            return true;
+        }
+        return false;
+    }
+
     private boolean isLocalIdUsed(int localId) {
         for (Pointer p : pointers) {
             if (p.localId == localId) return true;

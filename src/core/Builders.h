@@ -119,9 +119,14 @@ QString companionAppsRemoteRefusal(const QStringList &companionApps);
 // env map is empty today (the client took its configuration as flags) but stays in the signature
 // for the spawn sites, which layer the Alt+D toggle variables on top. argv[0] is the literal
 // "remora"; spawn sites substitute the running binary's absolute path.
-// fullscreenDisplay=true selects the fullscreen-display mode: a separate Android display via
-// --new-display at cfg.fullscreenDisplay (+ --start-app), and window geometry is dropped.
-// Default false = the windowed main-display mirror.
+// Default fullscreenDisplay=false = the windowed main-display mirror: --window-width/-height/-x/-y
+// each when set, and --fullscreen when cfg.windowFullscreen.
+// fullscreenDisplay=true has two modes, chosen by cfg.fullscreenSeparateDisplay:
+//  - false: the main display mirrored with --fullscreen, and no window geometry at all;
+//  - true: a separate Android display via --new-display=<cfg.fullscreenDisplay, or auto>, with
+//    --server-param=flex_display=true and --start-app when cfg.fullscreenApp is set. It opens
+//    windowed, keeping --window-width/--window-height and dropping --window-x/--window-y, and
+//    takes its video from the device encoder, never the host encoder.
 std::pair<QMap<QString, QString>, QStringList> buildMirrorArgv(const ResolvedConfig &cfg,
                                                                const QString &target,
                                                                bool fullscreenDisplay = false);

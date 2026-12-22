@@ -1,6 +1,5 @@
 package io.github.etheraura.remora.phone;
 
-import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -20,7 +19,7 @@ import java.util.concurrent.Executors;
  * The paired computers and what each offers: this computer's own apps, and every running Remora
  * profile's Android. With nothing paired yet, how to pair.
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends NetworkActivity {
     private final ExecutorService net = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout list;
@@ -39,9 +38,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        render();
+    protected boolean needsNetwork() {
+        return !Link.hosts(this).isEmpty();
     }
 
     @Override
@@ -50,7 +48,8 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    private void render() {
+    @Override
+    protected void resumeContent() {
         list.removeAllViews();
         List<Link.Host> hosts = Link.hosts(this);
         if (hosts.isEmpty()) {
@@ -115,11 +114,9 @@ public final class MainActivity extends Activity {
         }
     }
 
-    // Full, Balanced, Light: the remote display's long side (SessionActivity.remoteSize), also
+    // The remote display's long side (SessionActivity.remoteSize), also
     // changed from inside a session.
     private static final int[] SIZES = SessionActivity.SIZES;
-    private static final String[] SIZE_NAMES = {"Full (this screen's size)", "Balanced (1920 px)",
-                                                "Light (1280 px)"};
 
     private Button sessionSizeButton() {
         android.content.SharedPreferences p = getSharedPreferences("session", MODE_PRIVATE);
@@ -129,7 +126,9 @@ public final class MainActivity extends Activity {
             int cur = p.getInt(SessionActivity.PREF_MAX_LONG_SIDE, 0);
             int i = 0;
             while (i < SIZES.length && SIZES[i] != cur) i++;
-            b.setText("Session size: " + SIZE_NAMES[i < SIZES.length ? i : 0]);
+            if (i == SIZES.length) i = 0;
+            String size = SIZES[i] == 0 ? "this screen's size" : SIZES[i] + " px";
+            b.setText("Session size: " + SessionActivity.SIZE_NAMES[i] + " (" + size + ")");
         };
         label.run();
         b.setOnClickListener(v -> {

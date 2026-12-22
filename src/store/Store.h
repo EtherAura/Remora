@@ -12,12 +12,25 @@ namespace remora {
 // [Defaults] group. Layered read: dataclass defaults < [Defaults] < [Instance-<name>].
 QString defaultRemorarcPath();
 QStringList listInstances(const QString &path);
+// The phone link can also reach the Windows starter before its first save. Only offer it
+// when its own container is running. Saved profiles still go through the usual adb check.
+QStringList linkInstances(const QString &path,
+                          const std::function<bool(const QString &container)> &guestRunning);
 QString activeInstance(const QString &path, const QString &fallback = QStringLiteral("default"));
 void setActiveInstance(const QString &path, const QString &name);
 RemoraConfig loadInstance(const QString &path, const QString &name);
 RemoraConfig newProfileConfig(int androidVersion);
 void saveInstance(const QString &path, const QString &name, const RemoraConfig &cfg);
 void deleteInstance(const QString &path, const QString &name);
+
+struct ProfileRenameResult {
+    bool ok = false;
+    QString error;
+};
+// Run menu cleanup only after checking both names, while the old profile still resolves.
+ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
+                                  const QString &newName,
+                                  const std::function<void(const QString &)> &beforeRename);
 
 // A user-configured image source — there are no built-ins any more (bd remora-2ylt): the
 // upstream catalogs are retired, and self-built images need no source entry because the library

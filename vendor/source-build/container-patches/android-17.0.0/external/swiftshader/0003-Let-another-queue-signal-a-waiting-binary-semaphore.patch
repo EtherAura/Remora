@@ -1,0 +1,28 @@
+From: Remora <remora@localhost>
+Subject: [PATCH] SwiftShader: let another queue signal a waiting binary semaphore
+
+BinarySemaphore::wait() held the semaphore's mutex while it waited, and
+signal() takes that mutex. With one queue the signal is always submitted
+first, so the wait never blocks. With the two queues of the previous patch
+a wait can begin before the other queue's thread signals, and both threads
+then stop for good: SurfaceFlinger's ANGLE context uses both queues, and it
+stalled during boot in five of seven starts on a 24-thread host.
+
+Release the mutex for the wait, as the external-semaphore branch already
+does. The event is its own synchronization. With one queue nothing changes.
+
+diff --git a/src/Vulkan/VkSemaphore.cpp b/src/Vulkan/VkSemaphore.cpp
+--- a/src/Vulkan/VkSemaphore.cpp
++++ b/src/Vulkan/VkSemaphore.cpp
+@@ -167,7 +167,11 @@
+ 	}
+ 	else
+ 	{
++		// The signal may come from another queue's thread after this wait has begun,
++		// and signal() takes the mutex.
++		lock.unlock_no_tsa();
+ 		internal.wait();
++		lock.lock_no_tsa();
+ 	}
+ }
+ 

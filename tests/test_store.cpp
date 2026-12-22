@@ -53,6 +53,7 @@ class TestStore : public QObject {
     Q_OBJECT
 
     QString rc(const QTemporaryDir &dir) const { return dir.filePath(QStringLiteral("remorarc")); }
+    QString renameDirTemplate_;
 
     // Where the default remorarc must resolve for the suite to run. On Linux, the HOME and XDG_*
     // ctest sets, inside the build tree. Windows asks the known-folder API, which no environment
@@ -75,6 +76,48 @@ class TestStore : public QObject {
     }
 
 private slots:
+    void phoneLinkIncludesOnlyARunningWindowsStarterBeforeFirstSave() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString starter = QStringLiteral("default");
+        QStringList probes;
+        bool running = false;
+        const auto discover = [&] {
+            return linkInstances(path, [&](const QString &container) {
+                probes << container;
+                return running;
+            });
+        };
+        {
+            const ScopedLocalDockerIsGuest guest(false);
+            QVERIFY(discover().isEmpty());
+            QVERIFY(probes.isEmpty());
+        }
+        const ScopedLocalDockerIsGuest guest(true);
+        QVERIFY(discover().isEmpty());
+        running = true;
+        QCOMPARE(discover(), QStringList{starter});
+        running = false;
+        QVERIFY(discover().isEmpty());
+        QCOMPARE(probes, QStringList(3, QStringLiteral("remora-default-android-17")));
+        QVERIFY(listInstances(path).isEmpty());
+        QVERIFY(!QFileInfo::exists(path));
+
+        // Even a settings-only file ends the first-run special case. A running starter
+        // must never be added to the user's saved list or replace an explicit default.
+        probes.clear();
+        running = true;
+        setActiveInstance(path, starter);
+        QVERIFY(discover().isEmpty());
+        saveInstance(path, QStringLiteral("Work"), newProfileConfig(17));
+        QCOMPARE(discover(), QStringList{QStringLiteral("Work")});
+        saveInstance(path, starter, newProfileConfig(16));
+        QCOMPARE(discover(), listInstances(path));
+        QCOMPARE(loadInstance(path, starter).image.androidVersion, std::optional<int>(16));
+        QVERIFY(probes.isEmpty());
+    }
+
     void firstWindowsProfileUsesThePublicImage() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -168,6 +211,15 @@ private slots:
             QFAIL(qPrintable(QStringLiteral("default remorarc %1 is not inside the isolated root "
                                             "%2; run the suite through ctest")
                                  .arg(path, root)));
+
+        const bool testMode = QStandardPaths::isTestModeEnabled();
+        QStandardPaths::setTestModeEnabled(true);
+        const QString config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+        QStandardPaths::setTestModeEnabled(testMode);
+        QVERIFY(config.contains(QLatin1String("qttest")));
+        QVERIFY(QDir().mkpath(config));
+        renameDirTemplate_ = config + QStringLiteral("/rename-XXXXXX");
+        QVERIFY(within(renameDirTemplate_, root));
     }
 
     // The guard above is only as good as within(): a symlinked leaf, a sibling whose name merely
@@ -1180,6 +1232,166 @@ private slots:
         QVERIFY(c.backend.retiredVmBackend);
     }
 
+    // Pins today's behaviour, not a wish: the loader hands the raw backend= value to
+    // backendFromString, which trims it and then matches "remote" case-sensitively. A padded
+    // " remote " is therefore remote, but a blank, capitalised or misspelt value loads as an
+    // EXPLICIT bare. Because the key is explicit, inferBackend never looks at ssh_host, and such a
+    // profile deploys locally even though it names a remote host. The retired-vm check trims too,
+    // so " vm " is still flagged. The last group is the contrast: with no backend key at all, the
+    // same ssh_host infers remote.
+    void loadInstancePinsOddBackendSpellings() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("[Instance-a]\nbackend=\nssh_host=me@nas\n"
+                    "[Instance-b]\nbackend=\" remote \"\nssh_host=me@nas\n"
+                    "[Instance-c]\nbackend=Remote\nssh_host=me@nas\n"
+                    "[Instance-d]\nbackend=remotee\nssh_host=me@nas\n"
+                    "[Instance-e]\nbackend=\" vm \"\nssh_host=me@nas\n"
+                    "[Instance-f]\nssh_host=me@nas\n");
+        }
+        {
+            // The raw values really reach the loader in these forms: QSettings keeps a quoted
+            // value's padding and an empty value is still a present key.
+            QSettings s(path, QSettings::IniFormat);
+            QVERIFY(s.contains("Instance-a/backend"));
+            QCOMPARE(s.value("Instance-a/backend").toString(), QString());
+            QCOMPARE(s.value("Instance-b/backend").toString(), QStringLiteral(" remote "));
+            QCOMPARE(s.value("Instance-c/backend").toString(), QStringLiteral("Remote"));
+            QCOMPARE(s.value("Instance-d/backend").toString(), QStringLiteral("remotee"));
+            QCOMPARE(s.value("Instance-e/backend").toString(), QStringLiteral(" vm "));
+            QVERIFY(!s.contains("Instance-f/backend"));
+        }
+        for (const char *name : {"a", "c", "d"}) {
+            const RemoraConfig c = loadInstance(path, QString::fromLatin1(name));
+            QVERIFY2(c.backend.backend == std::optional<Backend>(Backend::Bare), name);
+            QVERIFY2(!c.backend.retiredVmBackend, name);
+            QVERIFY2(c.backend.sshHost == std::optional<QString>(QStringLiteral("me@nas")), name);
+            QVERIFY2(inferBackend(c) == Backend::Bare, name);
+        }
+        const RemoraConfig padded = loadInstance(path, QStringLiteral("b"));
+        QCOMPARE(padded.backend.backend, std::optional<Backend>(Backend::Remote));
+        QVERIFY(!padded.backend.retiredVmBackend);
+        QCOMPARE(inferBackend(padded), Backend::Remote);
+
+        const RemoraConfig vm = loadInstance(path, QStringLiteral("e"));
+        QCOMPARE(vm.backend.backend, std::optional<Backend>(Backend::Bare));
+        QVERIFY(vm.backend.retiredVmBackend);
+        QCOMPARE(inferBackend(vm), Backend::Bare);
+
+        const RemoraConfig inferred = loadInstance(path, QStringLiteral("f"));
+        QVERIFY(!inferred.backend.backend.has_value());
+        QVERIFY(!inferred.backend.retiredVmBackend);
+        QCOMPARE(inferred.backend.sshHost, std::optional<QString>(QStringLiteral("me@nas")));
+        QCOMPARE(inferBackend(inferred), Backend::Remote);
+    }
+
+    // backend=vm loads as the local backend plus the retired marker. A load-modify-save that
+    // touches some other field (an app mode, the GUI's save on exit) must leave the raw vm value
+    // in place, or the next up would deploy the profile locally instead of being refused at
+    // preflight. A backend the user really changed (remote) is still written, and drops the marker.
+    // With a local docker daemon, where vm loads as bare and remote is a real change; a Windows
+    // client loads vm as remote, its own guest, which the case below covers.
+    void retiredVmBackendSurvivesLoadModifySave() {
+        const ScopedLocalDockerIsGuest daemon(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QStringList modes{QStringLiteral("app.a=desktop")};
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-x/backend", QStringLiteral("vm"));
+            s.sync();
+        }
+        RemoraConfig c = loadInstance(path, name);
+        QVERIFY(c.backend.retiredVmBackend);
+        c.integration.appModes = modes;
+        saveInstance(path, name, c);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), QStringLiteral("vm"));
+        }
+        RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(reloaded.backend.retiredVmBackend);
+        QCOMPARE(reloaded.integration.appModes, modes);
+
+        reloaded.backend.backend = Backend::Remote;
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), QStringLiteral("remote"));
+        }
+        const RemoraConfig switched = loadInstance(path, name);
+        QCOMPARE(switched.backend.backend, std::optional<Backend>(Backend::Remote));
+        QVERIFY(!switched.backend.retiredVmBackend);
+    }
+
+    // The keep rests on the key saveInstance is about to overwrite, not on the in-memory marker
+    // alone: a config still flagged from an earlier load, saved over a group whose backend is no
+    // longer vm (or is absent), writes its backend as usual.
+    void retiredVmMarkerAloneDoesNotKeepANonVmBackend() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        RemoraConfig c;
+        c.backend.backend = backendFromString(QStringLiteral("vm"));
+        c.backend.retiredVmBackend = true;
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-x/backend", QStringLiteral("remote"));
+            s.setValue("Instance-y/width", 1280);
+            s.sync();
+        }
+        saveInstance(path, QStringLiteral("x"), c);
+        saveInstance(path, QStringLiteral("y"), c);
+        QSettings s(path, QSettings::IniFormat);
+        const QString local = backendToString(*c.backend.backend);
+        QCOMPARE(s.value("Instance-x/backend").toString(), local);
+        QCOMPARE(s.value("Instance-y/backend").toString(), local);
+    }
+
+    // The vm value is kept as the file spells it, quoted padding included, on a client whose local
+    // docker is a daemon (vm loads as bare) and on one whose local docker is its own guest (vm
+    // loads as remote). A vm that only [Defaults] says is not in the profile's section to keep:
+    // the local backend is written there, and the marker still comes back from [Defaults].
+    void retiredVmBackendKeepsItsSpellingOnEitherLocalDocker() {
+        for (const bool guest : {false, true}) {
+            const ScopedLocalDockerIsGuest localDocker(guest);
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString path = rc(dir);
+            const QString padded = QStringLiteral(" vm ");
+            const QStringList modes{QStringLiteral("app.a=desktop")};
+            {
+                QSettings s(path, QSettings::IniFormat);
+                s.setValue("Instance-x/backend", padded);
+                s.setValue("Defaults/backend", QStringLiteral("vm"));
+                s.setValue("Instance-y/width", 1280);
+                s.sync();
+            }
+            for (const QString &name : {QStringLiteral("x"), QStringLiteral("y")}) {
+                RemoraConfig c = loadInstance(path, name);
+                QVERIFY(c.backend.retiredVmBackend);
+                c.integration.appModes = modes;
+                saveInstance(path, name, c);
+                const RemoraConfig reloaded = loadInstance(path, name);
+                QVERIFY(reloaded.backend.retiredVmBackend);
+                QCOMPARE(reloaded.backend.backend, c.backend.backend);
+                QCOMPARE(reloaded.integration.appModes, modes);
+            }
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value("Instance-x/backend").toString(), padded);
+            QCOMPARE(s.value("Instance-y/backend").toString(),
+                     backendToString(backendFromString(QStringLiteral("vm"))));
+            QCOMPARE(s.value("Defaults/backend").toString(), QStringLiteral("vm"));
+        }
+    }
+
     // Each display size key layers on its own: a profile that overrides one of width, height and
     // dpi keeps the other two from [Defaults]. A loader that reset the display per group, or read
     // the trio as one unit, would drop the sizes the user already set.
@@ -1503,6 +1715,166 @@ private slots:
         const RemoraConfig corrected = loadInstance(path, name);
         QCOMPARE(corrected.gpu.mode, std::optional<GpuMode>(GpuMode::Guest));
         QVERIFY(!corrected.gpu.unrecognisedMode.has_value());
+    }
+
+    // A typo that lives only in [Defaults] is refused for every profile that inherits it, but
+    // saving one profile must not copy it into that profile's section: [Instance-x] keeps the
+    // gpu_mode it had, missing or blank, and fixing [Defaults] later fixes the profile too.
+    void resaveDefaultsOnlyUnrecognisedGpuMode_data() {
+        QTest::addColumn<QString>("defaultsMode");
+        QTest::addColumn<bool>("instanceBlank");
+        QTest::addColumn<QString>("expectedUnrecognised");
+
+        QTest::newRow("no-instance-key") << QStringLiteral("auto") << false << QStringLiteral("auto");
+        QTest::newRow("blank-instance-key") << QStringLiteral("auto") << true << QStringLiteral("auto");
+        QTest::newRow("padded-default") << QStringLiteral(" hots ") << false << QStringLiteral("hots");
+    }
+
+    void resaveDefaultsOnlyUnrecognisedGpuMode() {
+        QFETCH(QString, defaultsMode);
+        QFETCH(bool, instanceBlank);
+        QFETCH(QString, expectedUnrecognised);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/gpu_mode");
+        const QString modeKey = QStringLiteral("Instance-x/gpu_mode");
+        const QString widthKey = QStringLiteral("Instance-x/width");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(defaultsKey, defaultsMode);
+            if (instanceBlank) s.setValue(modeKey, QString());
+            s.setValue(widthKey, 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+            QCOMPARE(s.contains(modeKey), instanceBlank);
+            QVERIFY(s.value(modeKey).toString().isEmpty());
+        }
+
+        RemoraConfig loaded = loadInstance(path, name);
+        QVERIFY(!loaded.gpu.mode.has_value());
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(expectedUnrecognised));
+        QCOMPARE(loaded.display.width, std::optional<int>(1024));
+
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QCOMPARE(s.contains(modeKey), instanceBlank);
+            QVERIFY(s.value(modeKey).toString().isEmpty());
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+        }
+
+        RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(!reloaded.gpu.mode.has_value());
+        QCOMPARE(reloaded.gpu.unrecognisedMode, std::optional<QString>(expectedUnrecognised));
+        QCOMPARE(reloaded.display.width, std::optional<int>(1280));
+
+        // Picking a mode for this profile writes it to the profile, which then overrides the
+        // [Defaults] typo, and leaves [Defaults] alone.
+        reloaded.gpu.mode = GpuMode::Host;
+        reloaded.gpu.unrecognisedMode.reset();
+        saveInstance(path, name, reloaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral("host"));
+            QCOMPARE(s.value(defaultsKey).toString(), defaultsMode);
+        }
+        const RemoraConfig corrected = loadInstance(path, name);
+        QCOMPARE(corrected.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
+        QVERIFY(!corrected.gpu.unrecognisedMode.has_value());
+    }
+
+    // The loader trims an unrecognised gpu_mode before keeping it aside, so writing that back would
+    // drop the padding the user wrote. The key stays as written, and the reload still refuses it.
+    // The raw value is checked first, or the comparison after the save proves nothing.
+    void resavePaddedUnrecognisedGpuModeKeepsTheRawValue() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("y");
+        const QString modeKey = QStringLiteral("Instance-y/gpu_mode");
+        const QString widthKey = QStringLiteral("Instance-y/width");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue(modeKey, QStringLiteral(" hots "));
+            s.setValue(widthKey, 1024);
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral(" hots "));
+        }
+
+        RemoraConfig loaded = loadInstance(path, name);
+        QVERIFY(!loaded.gpu.mode.has_value());
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value(widthKey).toInt(), 1280);
+            QCOMPARE(s.value(modeKey).toString(), QStringLiteral(" hots "));
+            QVERIFY(!s.contains(QStringLiteral("Defaults/gpu_mode")));
+        }
+
+        const RemoraConfig reloaded = loadInstance(path, name);
+        QVERIFY(!reloaded.gpu.mode.has_value());
+        QCOMPARE(reloaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+        QCOMPARE(reloaded.display.width, std::optional<int>(1280));
+    }
+
+    // Renaming a profile loads it and saves it under a section with no gpu_mode, from which the
+    // file cannot reproduce the diagnostic. The typo is written there, so the renamed profile is
+    // still refused instead of deploying as whatever [Defaults] names.
+    void renamedProfileKeepsUnrecognisedGpuMode_data() {
+        QTest::addColumn<QString>("defaultsMode");
+        QTest::newRow("valid-default") << QStringLiteral("host");
+        QTest::newRow("no-default") << QString();
+        QTest::newRow("other-unrecognised-default") << QStringLiteral("auto");
+    }
+
+    void renamedProfileKeepsUnrecognisedGpuMode() {
+        QFETCH(QString, defaultsMode);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            if (!defaultsMode.isNull()) s.setValue("Defaults/gpu_mode", defaultsMode);
+            s.setValue("Instance-old/gpu_mode", QStringLiteral(" hots "));
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        const RemoraConfig loaded = loadInstance(path, QStringLiteral("old"));
+        QCOMPARE(loaded.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
+
+        saveInstance(path, QStringLiteral("new"), loaded);
+        {
+            QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.status(), QSettings::NoError);
+            QCOMPARE(s.value("Instance-new/gpu_mode").toString(), QStringLiteral("hots"));
+            QCOMPARE(s.value("Instance-old/gpu_mode").toString(), QStringLiteral(" hots "));
+            QCOMPARE(s.contains("Defaults/gpu_mode"), !defaultsMode.isNull());
+        }
+        const RemoraConfig renamed = loadInstance(path, QStringLiteral("new"));
+        const auto expectedMode = defaultsMode == QStringLiteral("host")
+            ? std::optional<GpuMode>(GpuMode::Host) : std::nullopt;
+        QCOMPARE(renamed.gpu.mode, expectedMode);
+        QCOMPARE(renamed.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
     }
 
     // A blank gpu_mode is no value: it neither sets a mode nor clears an unrecognised one, so a
@@ -2012,6 +2384,89 @@ private slots:
         QCOMPARE(s.value("Remora/deployments_initialized").toBool(), true);
     }
 
+    void deploymentNamesRoundTripAndRemoveExactMatch() {
+        // Run-dialog names are typed freely and the INI backend escapes group names: a space,
+        // non-ASCII, '%', '=' and ';' must come back unchanged, with their own profile, host and
+        // image, and removing "a" must not touch its prefix "ab".
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        struct Fields { QString profile, host, image; };
+        const QHash<QString, Fields> fieldsOf{
+            {QStringLiteral("my runner"),
+             {QStringLiteral("p-space"), QStringLiteral("h-space"), QStringLiteral("i-space")}},
+            {QString::fromUtf8("caf\xc3\xa9"),
+             {QStringLiteral("p-accent"), QStringLiteral("h-accent"), QStringLiteral("i-accent")}},
+            {QStringLiteral("50%"),
+             {QStringLiteral("p-percent"), QStringLiteral("h-percent"), QStringLiteral("i-percent")}},
+            {QStringLiteral("k=v;x"),
+             {QStringLiteral("p-separators"), QStringLiteral("h-separators"),
+              QStringLiteral("i-separators")}},
+            {QStringLiteral("a"),
+             {QStringLiteral("p-short"), QStringLiteral("h-short"), QStringLiteral("i-short")}},
+            {QStringLiteral("ab"),
+             {QStringLiteral("p-prefixed"), QStringLiteral("h-prefixed"), QStringLiteral("i-prefixed")}},
+        };
+        QList<Deployment> deps;
+        for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it) {
+            Deployment d;
+            d.name = it.key();
+            d.profile = it.value().profile;
+            d.host = it.value().host;
+            d.image = it.value().image;
+            deps << d;
+        }
+        saveDeployments(path, deps);
+
+        const auto checkLoaded = [&](const QList<Deployment> &got, const QString &skip) {
+            QHash<QString, Deployment> byName;
+            for (const Deployment &d : got) byName.insert(d.name, d);
+            QCOMPARE(byName.size(), got.size());
+            for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it) {
+                if (it.key() == skip) {
+                    QVERIFY2(!byName.contains(it.key()), qPrintable(it.key()));
+                    continue;
+                }
+                QVERIFY2(byName.contains(it.key()), qPrintable(it.key()));
+                const Deployment &d = byName[it.key()];
+                QCOMPARE(d.name, it.key());
+                QCOMPARE(d.profile, it.value().profile);
+                QCOMPARE(d.host, it.value().host);
+                QCOMPARE(d.image, it.value().image);
+            }
+        };
+
+        QList<Deployment> loaded = loadDeployments(path);
+        QCOMPARE(loaded.size(), 6);
+        checkLoaded(loaded, QString());
+        if (QTest::currentTestFailed()) return;
+
+        // Remove only "a" and save the rest back over the same file.
+        const qsizetype removed = loaded.removeIf([](const Deployment &d) {
+            return d.name == QLatin1String("a");
+        });
+        QCOMPARE(removed, qsizetype(1));
+        saveDeployments(path, loaded);
+
+        const QList<Deployment> reloaded = loadDeployments(path);
+        QCOMPARE(reloaded.size(), 5);
+        checkLoaded(reloaded, QStringLiteral("a"));
+        if (QTest::currentTestFailed()) return;
+
+        // The file holds the Remora group (the initialised flag) and one group per kept runner.
+        QSettings s(path, QSettings::IniFormat);
+        QStringList groups = s.childGroups();
+        QVERIFY(!groups.contains(QStringLiteral("Deployment-a")));
+        QVERIFY(groups.contains(QStringLiteral("Deployment-ab")));
+        QCOMPARE(groups.size(), 6);
+        QStringList expected{QStringLiteral("Remora")};
+        for (auto it = fieldsOf.cbegin(); it != fieldsOf.cend(); ++it)
+            if (it.key() != QLatin1String("a")) expected << QStringLiteral("Deployment-") + it.key();
+        groups.sort();
+        expected.sort();
+        QCOMPARE(groups, expected);
+    }
+
     // The Run table is seeded from listInstances, so every other section sharing the file must
     // stay out of it: a filter regression would offer Defaults or a deployment as a profile.
     void listInstancesReturnsOnlyProfilesSorted() {
@@ -2148,6 +2603,197 @@ private slots:
         QCOMPARE(groups, (QStringList{QStringLiteral("Instance-a"), QStringLiteral("Instance-b"),
                                       QStringLiteral("Remora")}));
         QVERIFY(!s.contains(QStringLiteral("active_instance")));
+    }
+
+    void renameRefusesExistingProfile() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString a = QStringLiteral("a"), b = QStringLiteral("b"), bb = QStringLiteral("bb");
+        {
+            QSettings s(path, QSettings::IniFormat);
+            s.setValue("Instance-a/width", 720);
+            s.setValue("Instance-a/container_name", QStringLiteral("pinned"));
+            s.setValue("Instance-a/future/option", QStringLiteral("one\ntwo"));
+            s.setValue("Instance-b/width", 1024);
+            s.setValue("Instance-b/from_the_future", QStringLiteral("keep me"));
+            s.setValue("Defaults/fps", 60);
+            s.setValue("Remora/active_instance", a);
+            s.setValue("Remora/other", QStringLiteral("untouched"));
+            s.sync();
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        const QByteArray before = read(path);
+        QVERIFY(!before.isEmpty());
+        QStringList calls;
+        const auto removeMenu = [&](const QString &name) {
+            calls << name;
+            QCOMPARE(read(path), before);
+            QCOMPARE(listInstances(path), (QStringList{a, b}));
+        };
+        const ProfileRenameResult refused = renameProfile(path, a, b, removeMenu);
+        QVERIFY(!refused.ok);
+        QVERIFY2(refused.error.contains(QStringLiteral("'b' already exists")),
+                 qPrintable(refused.error));
+        QVERIFY(calls.isEmpty());
+        QCOMPARE(read(path), before);
+        QCOMPARE(activeInstance(path), a);
+
+        const ProfileRenameResult renamed = renameProfile(path, a, bb, removeMenu);
+        QVERIFY2(renamed.ok, qPrintable(renamed.error));
+        QVERIFY(renamed.error.isEmpty());
+        QCOMPARE(calls, QStringList{a});
+        QCOMPARE(listInstances(path), (QStringList{b, bb}));
+        QCOMPARE(activeInstance(path), bb);
+        QVERIFY(read(path).contains("[Instance-bb]"));
+        QSettings s(path, QSettings::IniFormat);
+        QCOMPARE(s.value("Instance-bb/width").toInt(), 720);
+        QCOMPARE(s.value("Instance-bb/container_name").toString(), QStringLiteral("pinned"));
+        QCOMPARE(s.value("Instance-bb/future/option").toString(), QStringLiteral("one\ntwo"));
+        QVERIFY(!s.contains("Instance-bb/fps"));
+        QCOMPARE(s.value("Defaults/fps").toInt(), 60);
+        QCOMPARE(s.value("Remora/other").toString(), QStringLiteral("untouched"));
+        s.beginGroup(QStringLiteral("Instance-b"));
+        QCOMPARE(s.allKeys(),
+                 (QStringList{QStringLiteral("from_the_future"), QStringLiteral("width")}));
+        QCOMPARE(s.value("width").toInt(), 1024);
+        QCOMPARE(s.value("from_the_future").toString(), QStringLiteral("keep me"));
+    }
+
+    void renameRefusesInvalidNames_data() {
+        QTest::addColumn<QString>("source");
+        QTest::addColumn<QString>("destination");
+        QTest::newRow("missing source") << QStringLiteral("aa") << QStringLiteral("new");
+        QTest::newRow("empty source") << QString() << QStringLiteral("new");
+        QTest::newRow("same name") << QStringLiteral("a") << QStringLiteral("a");
+        QTest::newRow("empty destination") << QStringLiteral("a") << QString();
+        QTest::newRow("blank destination") << QStringLiteral("a") << QStringLiteral("  ");
+        QTest::newRow("trailing separator") << QStringLiteral("a") << QStringLiteral("b/");
+        QTest::newRow("nested group") << QStringLiteral("a") << QStringLiteral("a/new");
+        QTest::newRow("unknown keys only") << QStringLiteral("a") << QStringLiteral("b");
+    }
+
+    void renameRefusesInvalidNames() {
+        QFETCH(QString, source);
+        QFETCH(QString, destination);
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QByteArray before = "[Instance-a]\nwidth=720\n\n[Instance-b]\nfuture_key=\n";
+        write(path, before);
+        expectRenameRefused(path, source, destination);
+        QCOMPARE(read(path), before);
+    }
+
+    void renameRespectsIniCaseSensitivity() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QByteArray before = "[Instance-a]\nwidth=720\n[Instance-b]\nwidth=800\n";
+        write(path, before);
+        const bool alias = QSettings(path, QSettings::IniFormat).contains("Instance-B/width");
+        bool called = false;
+        const auto result = renameProfile(path, QStringLiteral("a"), QStringLiteral("B"),
+                                          [&](const QString &) { called = true; });
+        QCOMPARE(result.ok, !alias);
+        QCOMPARE(called, !alias);
+        if (alias) {
+            QVERIFY(!result.error.isEmpty());
+            QCOMPARE(read(path), before);
+        } else {
+            QCOMPARE(loadInstance(path, QStringLiteral("B")).display.width, std::optional<int>(720));
+            QCOMPARE(loadInstance(path, QStringLiteral("b")).display.width, std::optional<int>(800));
+        }
+    }
+
+    void renameRefusesUnavailableStore_data() {
+        QTest::addColumn<bool>("directory");
+        QTest::addColumn<QByteArray>("contents");
+        QTest::newRow("missing") << false << QByteArray();
+        QTest::newRow("empty") << false << QByteArray("");
+        QTest::newRow("malformed") << false << QByteArray("[Instance-a]\nwidth=720\n[broken\n");
+        QTest::newRow("directory") << true << QByteArray();
+    }
+
+    void renameRefusesUnavailableStore() {
+        QFETCH(bool, directory);
+        QFETCH(QByteArray, contents);
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        if (directory) {
+            QVERIFY(QDir().mkdir(path));
+        } else if (!contents.isNull()) {
+            write(path, contents);
+        }
+        expectRenameRefused(path, QStringLiteral("a"), QStringLiteral("b"));
+        if (directory) {
+            QVERIFY(QFileInfo(path).isDir());
+        } else {
+            QCOMPARE(QFileInfo::exists(path), !contents.isNull());
+            QCOMPARE(read(path), contents);
+        }
+    }
+
+    void renameRefusesSettingsLinkInSharedDirectory() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QByteArray before = "[Instance-a]\nwidth=720\n";
+        write(path, before);
+        const QString shared = dir.filePath(QStringLiteral("shared"));
+        QVERIFY(QDir().mkdir(shared));
+        QVERIFY(QFile::setPermissions(shared, QFileInfo(shared).permissions() | QFile::WriteGroup));
+        const QString link = shared + QStringLiteral("/settings.lnk");
+        QVERIFY(QFile::link(path, link));
+        expectRenameRefused(link, QStringLiteral("a"), QStringLiteral("b"));
+        QCOMPARE(read(path), before);
+    }
+
+    void renameInactiveProfileKeepsSelectionAndContainer() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        write(path, "[Instance-a]\nwidth=720\n[Instance-b]\nwidth=800\n[Remora]\nactive_instance=b\n");
+        const QString oldName = QStringLiteral("a"), newName = QStringLiteral("My Tablet");
+        const auto container = loadInstance(path, oldName).backend.containerName;
+        const auto result = renameProfile(path, oldName, newName, {});
+        QVERIFY2(result.ok, qPrintable(result.error));
+        QCOMPARE(activeInstance(path), QStringLiteral("b"));
+        QCOMPARE(loadInstance(path, newName).backend.containerName, container);
+        QCOMPARE(loadInstance(path, newName).display.width, std::optional<int>(720));
+    }
+
+    void renameMovesImplicitDefaultSelection() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        write(path, "[Instance-default]\nwidth=720\n[Defaults]\ncontainer_name=inherited\n");
+        const auto result = renameProfile(path, QStringLiteral("default"), QStringLiteral("new"), {});
+        QVERIFY2(result.ok, qPrintable(result.error));
+        QCOMPARE(activeInstance(path), QStringLiteral("new"));
+        QSettings s(path, QSettings::IniFormat);
+        QVERIFY(!s.contains("Instance-new/container_name"));
+        QCOMPARE(s.value("Defaults/container_name").toString(), QStringLiteral("inherited"));
+    }
+
+    void renameReportsFailedWrite() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString backup = dir.filePath(QStringLiteral("original"));
+        const QByteArray before = "[Instance-a]\nwidth=720\n";
+        write(path, before);
+        // Make the destination unwritable after validation, even for a privileged test process.
+        const auto result = renameProfile(path, QStringLiteral("a"), QStringLiteral("b"),
+                                          [&](const QString &) {
+            QVERIFY(QFile::rename(path, backup));
+            QVERIFY(QDir().mkdir(path));
+        });
+        QVERIFY(!result.ok);
+        QVERIFY(!result.error.isEmpty());
+        QCOMPARE(read(backup), before);
+        QVERIFY(QFileInfo(path).isDir());
     }
 
     void deleteInstanceRemovesOnlyItsOwnGroup() {
@@ -2637,6 +3283,16 @@ private slots:
     }
 
 private:
+    static void expectRenameRefused(const QString &path, const QString &source,
+                                    const QString &destination) {
+        bool called = false;
+        const auto result = renameProfile(path, source, destination,
+                                          [&](const QString &) { called = true; });
+        QVERIFY(!result.ok);
+        QVERIFY(!result.error.isEmpty());
+        QVERIFY(!called);
+    }
+
     // Profiles p (to delete) and other, [Defaults], p's three units each with a drop-in, other's
     // units, and lookalikes that must survive.
     static void seedProfiles(const QString &path, const QString &unitDir) {
