@@ -57,7 +57,7 @@ u8 status (0 ok)  u32 length  payload
 |---|---|---|
 | pair | the name the device was saved under (a number is added to a name already taken) | closed |
 | sources | a JSON array of `{"id", "name", "kind"}` | closed |
-| connect | empty | **the connection is the source's**: bytes pass both ways untouched, but for one amendment (below) |
+| connect | empty | **the connection is the source's**: bytes pass both ways untouched, but for two amendments to an Android session's control connection: the video encoder and the display fit (below) |
 
 A refusal's payload is a UTF-8 reason fit to show the person, and the connection closes after it.
 A request with the wrong magic, another version or an unknown kind is refused the same way.
@@ -77,12 +77,29 @@ After a *connect*, the phone speaks protocol v3 as if it had reached the agent d
 (control, video, audio) is its own TLS connection with its own *connect*. A phone may send its
 hello right behind the *connect*; it is delivered once the source is reached.
 
-The one amendment: on an `android` source, a *mirror* or *new-display* session request that names
-no `video_encoder` gets the `video_codec` and `video_encoder` this computer resolves for that
+There are two amendments, both on an `android` source and both on the control connection only.
+
+The first is the encoder: a *mirror* or *new-display* session request that names no
+`video_encoder` gets the `video_codec` and `video_encoder` this computer resolves for that
 profile's own app windows (what `remora app` asks for). The image's automatic pick can be an
 encoder that cannot start: the VA-API AVC entry the `-hwc2` image ranks first, or any VA-API one
 in a guest with no GPU, as on Windows. The agent then ends the stream, so a phone that named no
 encoder got no picture. The phone reads the codec from the stream's `START` record, so it decodes
 whichever it gets. The hello passes at once, because the phone waits for the agent's reply to it.
 A request that names its encoder, and every other connection, passes as it came.
-`src/core/LinkProto` (`amendSessionRequest`) does it, and `tests/test_link.cpp` pins it.
+
+The second is the display fit, and it follows from the first. Some encoders take no side past a
+largest one (the software AVC encoder, `c2.android.avc.encoder`, none past 2048), and the agent
+would stream a display asked larger at that size with the rest of it cut off. So when the encoder
+this computer picked has a largest side, a `new_display=WxH[/dpi]` in the amended request whose
+larger side passes it is scaled down to fit: the same shape, both sides rounded to even, and the
+density scaled by the same factor so the app lays out as it would have, while a request that gave
+no density still gives none. Every later `RESIZE` control record on that connection is fitted the
+same way, a record split across reads once the whole of it is in. A size that already fits, an
+empty `new_display=` (which follows the main display), every other record, and every connection
+whose request was not amended pass as they came. A record whose size field is 0 or larger than
+any control record is not read: it passes on with whatever is held behind it.
+
+`src/core/LinkProto` does both (`amendSessionRequest`, `fitDisplay`, `fitResizeRecord`; the
+engine's splice applies the last to the records that follow the request), and
+`tests/test_link.cpp` pins them.

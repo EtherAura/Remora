@@ -5,13 +5,13 @@
 // WHAT THE PREBUILT ACTUALLY DOES, measured from the live A17 image rather than assumed: 49 KB,
 // exports exactly one symbol (HMI), and links only libcutils/libsync/liblog/libc++/libdl/libc —
 // ZERO GPU libraries, no EGL, no GL, no DRM, no GBM, no gralloc, no Vulkan. It therefore performs
-// NO COMPOSITION AT ALL. SurfaceFlinger does 100% CLIENT composition on the GPU and hands the HAL
+// NO COMPOSITION AT ALL. When a composed frame is needed, SurfaceFlinger hands the HAL
 // the client target and its acquire fence. The HAL advertises a display, paces it with vsync,
 // and reports when the composed frame is ready.
 //
 // The normal primary path requests a composed client target, including when a host encoder
-// publishes it. A mirror-only VirGL profile can skip drawing device layers on the headless
-// primary since its virtual display draws them.
+// publishes it. Software-rendered containers and mirror-only VirGL profiles can skip drawing
+// device layers on the headless primary since their virtual displays draw them.
 //
 // PHASE 1 IS BEHAVIOURAL PARITY. Frame export (owning the point where the composed client target
 // lands, so pick_display in remora-frame-encoder.c can stop guessing which publisher is the
@@ -60,6 +60,19 @@ int propInt(const char *name, int fallback) {
     char buf[PROPERTY_VALUE_MAX] = {0};
     if (property_get(name, buf, nullptr) > 0) return atoi(buf);
     return fallback;
+}
+
+// A launcher clock tick can otherwise force a full desktop-sized SwiftShader pass
+// while a game runs on a separate phone display. Keep the primary awake for input,
+// vsync, screenshots and mirrors. Only the unused scanout can be omitted.
+bool skipPrimaryScanout() {
+    static const bool headless = [] {
+        if (property_get_bool("ro.boot.remora_mirror_only", false)) return true;
+        char mode[PROPERTY_VALUE_MAX] = {};
+        property_get("ro.boot.remora_gpu_mode", mode, "");
+        return strcmp(mode, "guest") == 0 && access("/dev/.remora-container", F_OK) == 0;
+    }();
+    return headless && !remora::frameExportEnabled();
 }
 
 struct Layer {
@@ -128,8 +141,7 @@ public:
     void validate(std::vector<hwc2_layer_t> *changedLayers) {
         std::lock_guard<std::mutex> lk(mutex_);
         pendingChanges_.clear();
-        const bool mirrorOnly = !remora::frameExportEnabled() &&
-                                property_get_bool("ro.boot.remora_mirror_only", false);
+        const bool mirrorOnly = skipPrimaryScanout();
         for (const auto &kv : layers_) {
             const int32_t type = kv.second.compositionType;
             if (type == HWC2_COMPOSITION_CLIENT) continue;
@@ -350,8 +362,9 @@ void dump(hwc2_device_t *dev, uint32_t *outSize, char *outBuffer) {
     const Display &d = self(dev)->display;
     char buf[256];
     const int n = snprintf(buf, sizeof(buf),
-                           "Remora hwcomposer: %dx%d @%d fps, density %d, all layers CLIENT\n",
-                           d.width(), d.height(), d.fps(), d.density());
+                           "Remora hwcomposer: %dx%d @%d fps, density %d, %s\n",
+                           d.width(), d.height(), d.fps(), d.density(),
+                           skipPrimaryScanout() ? "headless primary" : "all layers CLIENT");
     if (!outBuffer) {
         *outSize = static_cast<uint32_t>(n);
         return;

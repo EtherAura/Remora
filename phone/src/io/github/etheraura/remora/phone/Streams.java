@@ -58,10 +58,11 @@ final class Streams {
     static void video(InputStream socket, Surface surface, Ended ended) {
         DataInputStream in = new DataInputStream(socket);
         MediaCodec codec = null;
+        VideoOutput output = null;
         String mime = null;
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         try {
             for (Proto.Record r; (r = Proto.readRecord(in, Proto.STREAM_LIMIT)) != null; ) {
+                if (output != null && output.failure() != null) throw output.failure();
                 ByteBuffer b = ByteBuffer.wrap(r.body);
                 switch (r.type) {
                     case Proto.START:
@@ -74,25 +75,27 @@ final class Streams {
                         // A new size (the first, or a reflow): a decoder configured for it.
                         int w = b.getInt(), h = b.getInt();
                         if (codec != null) {
-                            codec.stop();
+                            output.close();
                             codec.release();
+                            codec = null;
                         }
                         codec = MediaCodec.createDecoderByType(mime);
                         MediaFormat f = MediaFormat.createVideoFormat(mime, w, h);
                         if (lowLatency(codec, mime)) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                         codec.configure(f, surface, null, 0);
                         codec.start();
+                        output = videoOutput(codec, socket);
                         break;
                     }
                     case Proto.CONFIG:
                         if (codec != null)
-                            queue(codec, r.body, 0, r.body.length, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, info);
+                            queue(codec, output, r.body, 0, r.body.length, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
                         break;
                     case Proto.FRAME: {
                         if (codec == null) break;
                         long pts = b.getLong();
                         int flags = (b.get() & 1) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                        queue(codec, r.body, 9, r.body.length - 9, pts, flags, info);
+                        queue(codec, output, r.body, 9, r.body.length - 9, pts, flags);
                         break;
                     }
                     case Proto.END:
@@ -102,37 +105,43 @@ final class Streams {
                         break;  // a record from a newer agent: skipped
                 }
             }
+            if (output != null && output.failure() != null) throw output.failure();
             ended.ended("the computer closed the video");
         } catch (IOException | RuntimeException e) {
-            ended.ended("video: " + e.getMessage());
+            Exception cause = output != null && output.failure() != null ? output.failure() : e;
+            ended.ended("video: " + cause.getMessage());
         } finally {
-            if (codec != null) {
-                try {
-                    codec.stop();
-                } catch (RuntimeException ignored) {
-                }
-                codec.release();
-            }
+            if (output != null) output.close();
+            if (codec != null) codec.release();
         }
     }
 
-    /** One sample in, and every finished frame out to the surface. */
-    private static void queue(MediaCodec codec, byte[] data, int off, int len, long pts, int flags,
-                              MediaCodec.BufferInfo info) {
+    private static void queue(MediaCodec codec, VideoOutput output, byte[] data, int off, int len,
+                              long pts, int flags) {
         int idx;
-        while ((idx = codec.dequeueInputBuffer(10_000)) < 0) drain(codec, info, true);
+        while ((idx = codec.dequeueInputBuffer(10_000)) < 0) {
+            if (output.failure() != null) throw output.failure();
+        }
         ByteBuffer buf = codec.getInputBuffer(idx);
         buf.clear();
         buf.put(data, off, len);
         codec.queueInputBuffer(idx, 0, len, pts, flags);
-        drain(codec, info, true);
     }
 
-    private static void drain(MediaCodec codec, MediaCodec.BufferInfo info, boolean render) {
-        int out;
-        while ((out = codec.dequeueOutputBuffer(info, 0)) >= 0 || out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-            if (out >= 0) codec.releaseOutputBuffer(out, render);
-        }
+    // The decoder may finish just after queueInputBuffer. On a still screen the next packet
+    // can be seconds away, so wait for output independently of the socket.
+    private static VideoOutput videoOutput(MediaCodec codec, InputStream socket) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        VideoOutput.Decoder decoder = new VideoOutput.Decoder() {
+            public int dequeue(long timeoutUs) {
+                return codec.dequeueOutputBuffer(info, timeoutUs);
+            }
+
+            public void release(int index, boolean render) {
+                codec.releaseOutputBuffer(index, render);
+            }
+        };
+        return new VideoOutput(() -> VideoOutput.present(decoder), socket);
     }
 
     /** The audio connection to the speaker, until it ends. Opus only: what the agents send. */

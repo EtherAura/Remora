@@ -1,7 +1,9 @@
 package com.remora.agent;
 
 import android.graphics.ImageFormat;
+import android.graphics.PixelFormat;
 import android.hardware.HardwareBuffer;
+import android.hardware.camera2.utils.SurfaceUtils;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.ImageWriter;
@@ -10,13 +12,14 @@ import android.os.HandlerThread;
 import android.view.Surface;
 
 /**
- * For a watched encoder, transfer the display's opaque buffers to the codec's surface.
+ * Transfer the display's buffers to the codec's surface. In LATEST mode the codec
+ * holds one input. Its release callback picks up the newest available image, including
+ * the final image of a gesture even if the display has stopped changing.
  * A successful queue is the input signal. Attaching the display or requesting composition
  * only changes display state and can precede the first buffer by many seconds.
  */
 final class EncoderInput implements AutoCloseable {
-    private static final int MAX_IN_FLIGHT = 3;
-
+    private final int maxInFlight;
     private final ImageReader reader;
     private final ImageWriter writer;
     private final HandlerThread thread = new HandlerThread("encoder-input");
@@ -25,11 +28,17 @@ final class EncoderInput implements AutoCloseable {
     private volatile boolean stopping;
     private int inFlight;
 
-    EncoderInput(Surface target, int width, int height) {
-        reader = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 2,
-                HardwareBuffer.USAGE_VIDEO_ENCODE | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT);
+    EncoderInput(Surface target, int width, int height, EncoderInputMode mode) {
+        maxInFlight = mode.maxInFlight;
+        // The reader replaces the codec as the display's consumer. Preserve the CPU read bits
+        // requested by codecs that map the buffer to inspect its layout (including Intel VA-API).
+        // Such images need an explicit format, and the writer must agree about opacity.
+        long readUsage = SurfaceUtils.getSurfaceUsage(target) & HardwareBuffer.USAGE_CPU_READ_OFTEN;
+        int format = readUsage == 0 ? ImageFormat.PRIVATE : PixelFormat.RGBA_8888;
+        reader = ImageReader.newInstance(width, height, format, 2,
+                HardwareBuffer.USAGE_VIDEO_ENCODE | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT | readUsage);
         try {
-            writer = ImageWriter.newInstance(target, MAX_IN_FLIGHT, ImageFormat.PRIVATE);
+            writer = ImageWriter.newInstance(target, maxInFlight, format);
         } catch (RuntimeException e) {
             reader.close();
             throw e;
@@ -54,7 +63,7 @@ final class EncoderInput implements AutoCloseable {
     }
 
     private void forward(Runnable onFailure) {
-        if (stopping || failure != null || inFlight >= MAX_IN_FLIGHT) return;
+        if (stopping || failure != null || inFlight >= maxInFlight) return;
         try (Image image = reader.acquireLatestImage()) {
             if (image == null) return;
             writer.queueInputImage(image);

@@ -1,16 +1,17 @@
 package io.github.etheraura.remora.phone;
 
-import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -31,7 +32,6 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -55,11 +55,12 @@ import javax.net.ssl.SSLSocket;
  * computer. If the connection was lost meanwhile, the app is opened again in a new session.
  * SessionService is what keeps the connections and the sound alive meanwhile.
  */
-public final class SessionActivity extends Activity implements SurfaceHolder.Callback {
+public final class SessionActivity extends NetworkActivity implements SurfaceHolder.Callback {
     static final String HOST = "host", SOURCE = "source", APP = "app", APP_NAME = "appName",
             KIND = "kind";
 
-    private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final ControlWriter writer = new ControlWriter(Executors.newSingleThreadExecutor(),
+                                                           this::writeControl);
     private SessionView view;
     private SessionControls controls;
     private TextView inputItem, sizeItem, scaleValue, windowValue, fitItem, deskItem, bypassItem,
@@ -86,6 +87,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private volatile boolean away;  // the surface is gone; the session waits for it
     private volatile boolean lost;  // and its connection went meanwhile: a new one on return
     private boolean service;  // SessionService runs for this session
+    private WifiManager.WifiLock interactiveWifi;
 
     // The session size setting (MainActivity): the remote display's long side, or 0 for the
     // view's own size. A smaller display at proportionally lower density lays the app out the
@@ -96,9 +98,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     // session that is still open, is then not shown.
     private static final String PREF_ASKED_NOTIFICATIONS = "askedNotifications";
 
-    // Full, Balanced, Light: the remote display's long side, 0 for the view's own.
-    static final int[] SIZES = {0, 1920, 1280};
-    private static final String[] SIZE_NAMES = {"Full", "Balanced", "Light"};
+    // Remote display's long side, 0 for the view's own.
+    static final int[] SIZES = {0, 1920, 1280, 720};
+    static final String[] SIZE_NAMES = {"Full", "Balanced", "Light", "Fast"};
 
     // The app's scale, per source, in percent of the phone's own density: smaller fits more of a
     // desktop app on the phone, larger reads more easily. Browser zoom's steps, as far as a
@@ -245,9 +247,44 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             finish();  // the notification's way back, after the session it named had ended
             return;
         }
+    }
+
+    // Wi-Fi power saving can hold a burst of frames for the next radio wakeup. Only
+    // request low latency while interacting with the session, even if audio stays on.
+    private void requestInteractiveWifi() {
+        if (interactiveWifi != null) return;
+        try {
+            WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
+            if (wifi == null) return;
+            WifiManager.WifiLock lock = wifi.createWifiLock(
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Remora:video");
+            lock.acquire();
+            interactiveWifi = lock;
+        } catch (RuntimeException ignored) {
+            // The device may lack Wi-Fi support or refuse the hint. Keep streaming.
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (interactiveWifi != null) {
+            try {
+                interactiveWifi.release();
+            } catch (RuntimeException ignored) {
+                // The Wi-Fi service may have gone away.
+            }
+            interactiveWifi = null;
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void resumeContent() {
+        requestInteractiveWifi();
+        if (view != null) return;
         FrameLayout root = new FrameLayout(this);
         view = new SessionView(this);
-        view.setInput(this::send);
+        view.setInput(writer::send);
         view.setPointerMode(pointerMode());
         view.getHolder().addCallback(this);
         root.setBackgroundColor(Color.BLACK);
@@ -331,14 +368,16 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         // The service posted its notification before the answer, unseen: posted again now.
-        if (service && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED)
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == 0 && service && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED)
             startSessionService();
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        sendBack();  // before Android 13; later releases call the callback above instead
+        if (controls == null) finish();
+        else sendBack();  // before Android 13; later releases call the callback above instead
     }
 
     private void sendBack() {
@@ -434,7 +473,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         view.setPointerMode(next);
     }
 
-    /** Full → Balanced → Light → Full. The main screen's setting, so the next session keeps it. */
+    /** Cycle through the same sizes as the main screen. The next session keeps the choice. */
     private void nextSize() {
         int next = SIZES[(indexOf(SIZES, maxLongSide(), 0) + 1) % SIZES.length];
         prefs().edit().putInt(PREF_MAX_LONG_SIDE, next).apply();
@@ -511,7 +550,22 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     // --- the surface decides the remote display's size ----------------------------------------
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {}
+    public void surfaceCreated(SurfaceHolder holder) {
+        // The stream's frames do not arrive on the phone's clock. Left alone, the phone settles
+        // its screen at the stream's own rate, where a frame a few milliseconds late shares a
+        // refresh with the next one and only the newer of the two is shown: a Pixel 10 Pro XL
+        // lost one frame in six that way. At the screen's fastest rate a late frame takes the
+        // next refresh, half as far away.
+        if (Build.VERSION.SDK_INT < 30) return;
+        float fastest = 0;
+        for (Display.Mode m : getDisplay().getSupportedModes())
+            fastest = Math.max(fastest, m.getRefreshRate());
+        try {
+            holder.getSurface().setFrameRate(fastest, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (RuntimeException ignored) {
+            // The surface was taken back already: the next one asks again.
+        }
+    }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
@@ -585,7 +639,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 control = c;
                 InputStream in = c.getInputStream();
                 OutputStream out = c.getOutputStream();
-                Proto.hello(in, out);
+                int capabilities = Proto.hello(in, out);
                 Map<String, String> opts = new LinkedHashMap<>();
                 int[] r = remoteSize(w, h);
                 asked = r;
@@ -600,7 +654,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     opts.put("extend_desk", String.valueOf(extendDesk()));
                 }
                 opts.put("taskbar", String.valueOf(taskbarShown()));
-                opts.put("video_codec", Streams.hasHevcDecoder() ? "h265" : "h264");
+                Proto.videoOptions(opts, capabilities, computer(), Streams.hasHevcDecoder());
                 out.write(Proto.sessionRequest(Proto.KIND_NEW_DISPLAY, opts));
                 out.flush();
                 int id = Proto.readSessionReply(in);
@@ -691,7 +745,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) return;
+        if (!hasFocus || view == null) return;
         immersive();
         // The phone's clipboard, offered to the remote app when the session comes back to the
         // front — the one moment an app may read it.
@@ -705,19 +759,20 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void send(byte[] message) {
-        if (writer.isShutdown()) return;
-        writer.execute(() -> {
-            SSLSocket c = control;
-            // Nothing before the agent's answer: input written then would land in the middle of
-            // the session request, and the agent would read it as part of one.
-            if (c == null || sessionId < 0) return;
-            try {
-                c.getOutputStream().write(message);
-                c.getOutputStream().flush();
-            } catch (IOException ignored) {
-                // The reader sees the same broken connection and ends the session.
-            }
-        });
+        writer.send(message, false);
+    }
+
+    private void writeControl(byte[] message) {
+        SSLSocket c = control;
+        // Nothing before the agent's answer: input written then would land in the middle of
+        // the session request, and the agent would read it as part of one.
+        if (c == null || sessionId < 0) return;
+        try {
+            c.getOutputStream().write(message);
+            c.getOutputStream().flush();
+        } catch (IOException ignored) {
+            // The reader sees the same broken connection and ends the session.
+        }
     }
 
     private void end(String why) {
@@ -735,7 +790,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         ui.removeCallbacks(awayTooLong);
         ui.removeCallbacks(resizeLater);
         if (service) stopService(new Intent(this, SessionService.class));
-        writer.shutdownNow();
+        writer.close();
         // Closing the control connection is what ends the session on the computer.
         new Thread(() -> {
             for (Closeable s : new Closeable[] {control, video, audio}) {

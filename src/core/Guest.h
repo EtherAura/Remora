@@ -13,6 +13,7 @@ struct GuestLaunch {
     QString accel;          // whpx | kvm | tcg
     QString videoDisplay;   // QEMU's GL display backend for the video prototype
     bool disableXsave = false; // retry after a WHPX XSAVE initialization panic
+    bool qemuIrqchip = false;  // retry after WHPX's own interrupt controller did not boot the guest
     int memoryMb = 0;
     int cpus = 0;
     QString kernel, initrd, cmdline;  // initrd may be empty: Remora's kernel needs none

@@ -35,7 +35,7 @@ final class Proto {
     private Proto() {}
 
     /** "RMRA" u16 version u16 flags; then reads and checks the agent's. */
-    static void hello(InputStream in, OutputStream out) throws IOException {
+    static int hello(InputStream in, OutputStream out) throws IOException {
         out.write(new byte[] {'R', 'M', 'R', 'A', 0, VERSION, 0, 0});
         out.flush();
         byte[] reply = new byte[8];
@@ -46,6 +46,20 @@ final class Proto {
         if (version != VERSION)
             throw new IOException("the agent speaks protocol v" + version + " and this app v" + VERSION
                     + " — update " + (version > VERSION ? "the app" : "Remora on the computer"));
+        return ((reply[6] & 0xff) << 8) | (reply[7] & 0xff);
+    }
+
+    static void videoOptions(Map<String, String> options, int capabilities,
+                             boolean computer, boolean hevc) {
+        if (!computer) options.put("low_latency", "true");
+        if (!computer && (capabilities & 1) != 0) {
+            // This guest can encode the full display. An explicit encoder also tells
+            // older desktop links to leave the original display and RESIZEs intact.
+            options.put("video_codec", "h264");
+            options.put("video_encoder", "remora.x264");
+        } else {
+            options.put("video_codec", hevc ? "h265" : "h264");
+        }
     }
 
     /** role 0, kind, u16-prefixed "key=value\n" lines. */
@@ -142,6 +156,12 @@ final class Proto {
      */
     static byte[] pointer(int action, int tool, int pointerId, float x, float y, float pressure,
                           int actionButton, int buttons) {
+        // One record describes one contact, identified by ID. Only the receiver knows
+        // its index among the other live contacts in the injected MotionEvent.
+        if (tool == TOOL_FINGER) {
+            if (action == 5) action = 0;  // ACTION_POINTER_DOWN -> ACTION_DOWN
+            if (action == 6) action = 1;  // ACTION_POINTER_UP -> ACTION_UP
+        }
         ByteBuffer b = ByteBuffer.allocate(26);
         b.put((byte) action).put((byte) tool).putInt(pointerId).putFloat(x).putFloat(y)
                 .putFloat(pressure).putInt(actionButton).putInt(buttons);
