@@ -98,6 +98,17 @@ with `disable` before running it manually. If you build the APK from source,
 `appearance/build.sh <Android SDK or AOSP source tree>` produces a debug-signed APK under
 `appearance/out`. Android requires the same signing key for APK updates.
 
+### The taskbar on another home app
+
+If you use a home app other than the built-in launcher, **Remora Appearance** in Android also has
+**Show the taskbar on the home screen**. It is on by default. Turn it off to keep the home screen
+clear and see the taskbar only in apps. The navigation buttons stay either way, and the taskbar
+is always hidden in Recents. The option works whether or not the app follows your desktop's
+wallpaper. It needs an Android image that supports it, and says so if yours does not.
+
+With gesture navigation, Android tucks the taskbar away until you swipe up. There the option
+decides whether a swipe up on the home screen brings it out.
+
 ## Sleep and wake
 
 ```sh

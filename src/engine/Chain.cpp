@@ -1432,6 +1432,15 @@ bool containerDevicesStale(const QStringList &devices, const ResolvedConfig &rc)
     return false;
 }
 
+static QString inspectedIpv4(const ProcResult &reply) {
+    if (reply.rc != 0) return {};
+    const QString addr = reply.out.trimmed();
+    // A zero offset formats the address in dotted decimal. Require an exact match because
+    // ipv4Offset also accepts a subnet suffix and inspect can join several network addresses.
+    if (addr == QLatin1String("0.0.0.0") || ipv4Offset(addr, 0) != addr) return {};
+    return addr;
+}
+
 QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const LineSink &log) {
     if (!ctx.rc.target.isEmpty()) return ctx.rc.target;
     const ProcResult ip = sp.run(
@@ -1440,7 +1449,7 @@ QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const
                                       "{{.IPAddress}}{{end}}' %1")
                            .arg(ctx.rc.containerName)),
         {}, log);
-    const QString addr = ip.out.trimmed();
+    const QString addr = inspectedIpv4(ip);
     if (addr.isEmpty()) {
         if (err)
             *err = QStringLiteral("no macvlan IP was pinned and the container's assigned IP could "
@@ -1497,19 +1506,47 @@ bool captureScreenshot(Spawner &sp, const QString &target, const QString &outPat
     return true;
 }
 
+namespace {
+
+struct ContainerState {
+    bool running;
+    bool paused;
+};
+
+std::optional<ContainerState> parseContainerState(const ProcResult &st, const QString &name) {
+    // Connect and wipe both treat confirmed absence as stopped. Any other failed
+    // inspect is inconclusive even if it printed a plausible state before failing.
+    if (st.rc != 0) {
+        if (st.out.trimmed().isEmpty() && dockerReportsMissing(st, QLatin1String("container"), name))
+            return ContainerState{false, false};
+        return std::nullopt;
+    }
+    static const QRegularExpression reply(
+        QStringLiteral(R"(\A(true|false) (true|false)(?:\r?\n)?\z)"));
+    const auto state = reply.match(st.out);
+    if (!state.hasMatch()) return std::nullopt;
+    return ContainerState{state.captured(1) == QLatin1String("true"),
+                          state.captured(2) == QLatin1String("true")};
+}
+
+}  // namespace
+
 // Host-side encoder for the mirror (bd remora-e5x.6). Like the render server this is host state
 // the mirror depends on but the container does not own, so it is ensured at connect rather than
 // only in the deploy chain — reconnect and GUI runners skip that chain entirely.
 StepResult wipeDataDir(Spawner &sp, const ResolvedConfig &rc, const LineSink &log) {
     if (rc.dataDir.isEmpty()) return StepResult::fail("this profile has no data dir to remove");
-    // Refuse while the container is up: removing the tree under a live Android is how you get a
-    // half-wiped instance that still boots. The caller gets to stop it and retry.
-    // Two-field probe to match the shape used everywhere else in the engine (a lone
-    // {{.State.Running}} would be the only single-field variant and reads as an oversight).
     const ProcResult st = sp.run(
         {"docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", rc.containerName}, {},
         log);
-    if (st.out.simplified().split(QLatin1Char(' ')).value(0) == QLatin1String("true"))
+    const auto state = parseContainerState(st, rc.containerName);
+    if (!state) {
+        QString detail = QStringLiteral("Could not read the device's state. Nothing was removed.");
+        const QString diagnostic = st.stderrTail.trimmed();
+        if (!diagnostic.isEmpty()) detail += QLatin1Char('\n') + diagnostic;
+        return StepResult::fail(detail, st.stderrTail);
+    }
+    if (state->running || state->paused)
         return StepResult::fail(
             QStringLiteral("%1 is still running — stop it before wiping its data")
                 .arg(rc.containerName));
@@ -1526,15 +1563,21 @@ StepResult wipeDataDir(Spawner &sp, const ResolvedConfig &rc, const LineSink &lo
     // The tree is mounted one level down (/wipe/target) so the container removes its CONTENTS and
     // the directory itself survives, still owned by the user — mounting it as the target and
     // deleting that would leave the next deploy to recreate it root-owned, inverting the problem.
-    const QString sh = QStringLiteral("rm -rf /wipe/target/* /wipe/target/.[!.]* 2>/dev/null; true");
+    // Check the mount before globbing: rm -f can succeed on missing paths, and a symlink would
+    // redirect the wipe. The last glob requires a character after "..", excluding both dot entries.
+    const QString sh = QStringLiteral(
+        "[ -d /wipe/target ] && [ ! -L /wipe/target ] && "
+        "rm -rf /wipe/target/* /wipe/target/.[!.]* /wipe/target/..?*");
     const QStringList argv{"docker", "run", "--rm", "--privileged", "-v",
                            rc.dataDir + ":/wipe/target", "busybox", "sh", "-c", sh};
-    if (sp.run(argv, {}, log).rc != 0)
-        return StepResult::fail(
-            QStringLiteral("could not remove the contents of %1 — the removal runs in a privileged "
-                           "busybox container (that is what avoids needing sudo), so check that "
-                           "docker works and that the busybox image can be pulled")
-                .arg(rc.dataDir));
+    const ProcResult removal = sp.run(argv, {}, log);
+    if (removal.rc != 0) {
+        QString detail = QStringLiteral("could not clear %1 — some data may be left behind")
+                             .arg(rc.dataDir);
+        const QString diagnostic = removal.stderrTail.trimmed();
+        if (!diagnostic.isEmpty()) detail += QLatin1Char('\n') + diagnostic;
+        return StepResult::fail(detail, removal.stderrTail);
+    }
     return StepResult::good(QStringLiteral("wiped %1").arg(rc.dataDir));
 }
 
@@ -1857,8 +1900,12 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                 ? sp.run({"docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}",
                           ctx.rc.containerName}, {}, log)
                 : sp.run(Spawner::sshArgv(ctx.guest, inspect), {}, log);
-        const QStringList state = st.out.simplified().split(QLatin1Char(' '));
-        if (state.value(0) != QLatin1String("true"))
+        const auto state = parseContainerState(st, ctx.rc.containerName);
+        if (!state)
+            return StepResult::fail(
+                QStringLiteral("Could not read the device's state (docker inspect failed)."),
+                st.stderrTail);
+        if (!state->running)
             return StepResult::fail(
                 QStringLiteral("container %1 is not running%2 — it exited or was removed; "
                                "Connect again to redeploy it")
@@ -1866,7 +1913,7 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                          ctx.backend == Backend::Bare ? QString()
                                                       : QStringLiteral(" on %1").arg(ctx.guest)),
                 st.stderrTail);
-        if (state.value(1) == QLatin1String("true")) {
+        if (state->paused) {
             log(QStringLiteral("stdout"),
                 QStringLiteral("device is asleep (paused) — waking it"));
             const QString unpause =
@@ -2014,12 +2061,11 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
         // this image is not one of them, so switch the session to the container IP and move on.
         // Port 5555 here is adbd's OWN port — containerAdbPort is the shim's.
         if (ctx.backend == Backend::Bare && i == 2 && target.startsWith(QLatin1String("localhost"))) {
-            const QString cip =
+            const QString cip = inspectedIpv4(
                 sp.run({"docker", "inspect", "-f",
                         "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                         ctx.rc.containerName},
-                       {}, log)
-                    .out.trimmed();
+                       {}, log));
             if (!cip.isEmpty()) {
                 const QString direct = cip + QStringLiteral(":5555");
                 sp.run({"adb", "connect", direct}, {}, log);

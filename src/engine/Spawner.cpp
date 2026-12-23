@@ -384,6 +384,57 @@ QVector<MirrorEntry> RealSpawner::mirrors() {
     return all;
 }
 
+HostFact cpuVirtualization(HostFact platform, bool firmwareFlag, bool hypervisorRunning) {
+    if (firmwareFlag || platform == HostFact::On) return HostFact::On;
+    if (platform == HostFact::Unknown || hypervisorRunning) return HostFact::Unknown;
+    return HostFact::Off;
+}
+
+#ifdef Q_OS_WIN
+// The Windows Hypervisor Platform, asked through its own DLL, which is there only with the Windows
+// feature. Loaded by hand, from the system directory alone, so that Remora starts without it.
+static HostFact hypervisorPlatform() {
+    // WHvGetCapability and WHvCapabilityCodeHypervisorPresent, spelled out: not every SDK has
+    // WinHvPlatform.h.
+    using GetCapability = HRESULT(WINAPI *)(int code, void *buffer, UINT32 size, UINT32 *written);
+    constexpr int kHypervisorPresent = 0;
+
+    const HMODULE dll =
+        ::LoadLibraryExW(L"WinHvPlatform.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll)
+        return ::GetLastError() == ERROR_MOD_NOT_FOUND ? HostFact::Off : HostFact::Unknown;
+    HostFact answer = HostFact::Unknown;
+    const auto ask = reinterpret_cast<GetCapability>(
+        reinterpret_cast<void *>(::GetProcAddress(dll, "WHvGetCapability")));
+    // Room for any capability, as the API's own union has; this one is a BOOL at its start.
+    BOOL present[32] = {};
+    UINT32 written = 0;
+    if (ask && SUCCEEDED(ask(kHypervisorPresent, present, sizeof(present), &written)) &&
+        written >= sizeof(BOOL))
+        answer = present[0] ? HostFact::On : HostFact::Off;
+    ::FreeLibrary(dll);
+    return answer;
+}
+
+// CPUID leaf 1, ECX bit 31: this Windows runs on a hypervisor, its own or a virtual machine's.
+static bool hypervisorRunning() {
+    quint32 leaf = 1, features = 0;
+    __asm__ volatile("cpuid" : "+a"(leaf), "+c"(features) : : "ebx", "edx");
+    return features >> 31;
+}
+#endif
+
+VirtualizationState RealSpawner::virtualization() {
+#ifdef Q_OS_WIN
+    const HostFact platform = hypervisorPlatform();
+    return {platform, cpuVirtualization(platform,
+                                        ::IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED),
+                                        hypervisorRunning())};
+#else
+    return {};
+#endif
+}
+
 #ifdef Q_OS_WIN
 // PKEY_AppUserModel_ID, spelled out: libuuid carries the interface ids but not the property keys.
 static const PROPERTYKEY kAppUserModelId = {

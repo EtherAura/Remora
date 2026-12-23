@@ -293,7 +293,11 @@ static void applyNetwork(ResolvedConfig &r, const NetworkConfig &n,
     if (n.macvlanRange.has_value())
         r.macvlanRange = n.macvlanRange;
     else if (r.macvlanSubnet.has_value())
-        r.macvlanRange = ipv4TopRange(*r.macvlanSubnet, 28);
+    {
+        // Empty for a subnet that does not parse or is smaller than the pool: that is no range.
+        const QString derived = ipv4TopRange(*r.macvlanSubnet, 28);
+        r.macvlanRange = derived.isEmpty() ? std::nullopt : std::make_optional(derived);
+    }
     else
         r.macvlanRange = std::nullopt;
     // Host-side reachability. Defaults ON: a macvlan deployment nobody can reach from the machine
@@ -368,7 +372,11 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // frequencies, real CPU membership, fewer entries. Off is for measuring the host's own cpufreq
     // from inside the guest, which is the one question the trimmed view cannot answer.
     r.cpufreqTopology = pick(inp.cpufreqTopology, true);
-    r.videoBitRate = pick(sc.videoBitRate, QStringLiteral("30M"));
+    // Blank counts as unset: a `video_bit_rate=` line loads as an engaged empty string, which the
+    // mirror client would read as a rate of 0 (bd remora-oaf6).
+    r.videoBitRate = sc.videoBitRate && !sc.videoBitRate->trimmed().isEmpty()
+                         ? *sc.videoBitRate
+                         : QStringLiteral("30M");
     r.mirrorAudio = sc.audio.value_or(false);
     // h265, not h264: full-hardware H.265 is always the default and top priority (user
     // directive). This is safe to default BECAUSE of two gates below: an unset A16
@@ -462,15 +470,14 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
                                        ? QStringLiteral("~")
                                        : QDir::homePath());
 
-    // Select the build's registered name before applying CPU tuning or an explicit pin.
+    // An explicit image_tag wins (below). Otherwise the requested features select the tag, or the
+    // version's default build set when none are requested. Both backends share this.
     const int androidVersion = im.androidVersion.value_or(16);
     r.androidVersion = androidVersion;
-    QString buildBase = QStringLiteral("remora23:x86_64-gapps");
-    if (!im.features.isEmpty())
-        buildBase = selectImage(QSet<QString>(im.features.begin(), im.features.end()),
-                                androidVersion).tag;
-    else if (androidVersion != 16)
-        buildBase = selectImage(defaultBuildSet(androidVersion), androidVersion).tag;
+    const QSet<QString> buildFeatureSet =
+        im.features.isEmpty() ? defaultBuildSet(androidVersion)
+                              : QSet<QString>(im.features.begin(), im.features.end());
+    const QString buildBase = selectImage(buildFeatureSet, androidVersion).tag;
 
     // A CPU-tuned source build lands under a variant-suffixed tag — sourceBuiltTag() appends
     // "-<variant>" before "-src", and Promote drops only the "-src". The deploy side has to follow
@@ -483,15 +490,28 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // literal the user typed and already names whatever it names. Setting arch_variant is itself
     // the opt-in — only a source-building profile can set it meaningfully, and for a source family
     // the gated tag is exactly sourceBuiltTag()'s promoted form, so appending reproduces it.
+    //
+    // The "(no pre-built image for A<N>)" sentinel is a message, not a tag: it stays as selectImage
+    // wrote it, since plan and the ensure-image refusal print it verbatim (bd remora-gpdb).
     const QString archVariant = im.archVariant.value_or(QString());
-    const QString buildTag =
-        archVariant.isEmpty() ? buildBase : buildBase + QLatin1Char('-') + archVariant;
+    const QString buildTag = archVariant.isEmpty() || isPlaceholderImageTag(buildBase)
+                                 ? buildBase
+                                 : buildBase + QLatin1Char('-') + archVariant;
     r.imageTag = im.imageTag.value_or(buildTag);
     const QString home = QDir::homePath();
 
     r.gpuMode = pick(g.mode, GpuMode::Guest);
     const HostGpu hostGpu = resolveHostGpu(g, caps, r.gpuMode, backend);
     applyHostGpu(r, hostGpu);
+
+    // Set once for both backends; the arms below hold only what differs between them.
+    //
+    // No baked default: it names a shared staging tree on the DOCKER HOST, which only the operator
+    // knows the layout of, and no remorarc key sets it. Unset means companion apps are named by
+    // their own path, and push-app copies nothing: it takes the docker host to be this machine.
+    r.rezmodsDir = bk.rezmodsDir;
+    applyNetwork(r, n, caps, QStringLiteral("bridge"));
+    r.containerAdbPort = 5556;  // in-container fwd shim (A16 adbd is IPv6-only)
 
     if (backend == Backend::Bare) {
         r.containerName = pick(bk.containerName, QStringLiteral("remora-bm"));
@@ -505,12 +525,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
             r.dataSyncDir = bk.dataSyncDir && !bk.dataSyncDir->trimmed().isEmpty()
                                 ? *bk.dataSyncDir
                                 : defaultDataSyncDir(home, r.dataDir);
-        // No baked default: it names a shared staging tree on the DOCKER HOST, which only the
-        // operator knows the layout of. Unset means companion apps are named by their own path and
-        // push-app has nothing to copy to (the local docker host is already reachable).
-        r.rezmodsDir = bk.rezmodsDir;
-        applyNetwork(r, n, caps, QStringLiteral("bridge"));
-        r.containerAdbPort = 5556;  // in-container fwd shim (A16 adbd is IPv6-only)
         // LOOPBACK BY DEFAULT. A bare instance is reached from this machine only, and a plain
         // `-p 5555:5556` publishes adb — a root shell into the device — on every interface the
         // host has, so anyone on the same network could connect to it. adb_bind=0.0.0.0 restores
@@ -523,9 +537,6 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
         r.dataBaseDir = pick(bk.dataBaseDir, QStringLiteral("~/remora-data-base"));
         // dataSyncDir stays empty: whether /tmp on a remote docker host is a tmpfs, and where its
         // durable half would live, is undecided (bd remora-z84a), so remote gets no sync.
-        r.rezmodsDir = bk.rezmodsDir;  // as bare: no baked default, and no remorarc key sets it
-        applyNetwork(r, n, caps, QStringLiteral("bridge"));
-        r.containerAdbPort = 5556;
         // Every interface by default: the client connects from ANOTHER machine, so loopback would
         // be unreachable. Narrow it with adb_bind= to the interface the client comes in on.
         r.adbBindAddress = pick(bk.adbBindAddress, QString());

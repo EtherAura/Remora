@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Remora <remora@localhost>
+Date: Tue, 22 Dec 2026 13:20:52 -0500
+Subject: [PATCH] A17 Launcher3: keep the taskbar in step with another home app
+
+With a home app other than Launcher3, the taskbar only checked whether
+to hide when Recents changed state. It started out visible over the
+home screen, went away after the first visit to Recents, and stayed
+away in apps opened from the home screen.
+
+Check again whenever the front task changes. The taskbar now stays
+visible on the home screen and hides in Recents. The secure setting
+remora_taskbar_hide_on_home, which Remora Appearance writes, hides it
+on the home screen as well. The manifest entry tells Remora Appearance
+that the image reads the setting.
+
+OtherHomeTaskbarUIController holds the check because Recents and its
+FallbackTaskbarUIController do not exist until Recents first opens
+(remora-vsus).
+---
+ quickstep/AndroidManifest-launcher.xml        |   5 +
+ .../taskbar/FallbackTaskbarUIController.java  |  30 +---
+ .../taskbar/OtherHomeTaskbarUIController.java | 130 ++++++++++++++++++
+ .../launcher3/taskbar/TaskbarManagerImpl.java |   5 +-
+ .../FallbackTaskbarUIControllerTest.kt        |   6 +
+ 5 files changed, 149 insertions(+), 27 deletions(-)
+ create mode 100644 quickstep/src/com/android/launcher3/taskbar/OtherHomeTaskbarUIController.java
+
+diff --git a/quickstep/AndroidManifest-launcher.xml b/quickstep/AndroidManifest-launcher.xml
+index 88de67fe8b..89747d7b02 100644
+--- a/quickstep/AndroidManifest-launcher.xml
++++ b/quickstep/AndroidManifest-launcher.xml
+@@ -37,6 +37,11 @@
+         android:restoreAnyVersion="true"
+         android:supportsRtl="true" >
+ 
++        <!-- Tells Remora Appearance that this build reads remora_taskbar_hide_on_home. -->
++        <meta-data
++            android:name="org.remora.taskbar_hide_on_home"
++            android:value="true" />
++
+         <!--
+         Main launcher activity. When extending only change the name, and keep all the
+         attributes and intent filters the same
+diff --git a/quickstep/src/com/android/launcher3/taskbar/FallbackTaskbarUIController.java b/quickstep/src/com/android/launcher3/taskbar/FallbackTaskbarUIController.java
+index fe771fd2c9..e7ce46c237 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/FallbackTaskbarUIController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/FallbackTaskbarUIController.java
+@@ -16,9 +16,6 @@
+ package com.android.launcher3.taskbar;
+ 
+ import static com.android.launcher3.Flags.enableTaskbarUiThread;
+-import static com.android.launcher3.Utilities.isRunningInTestHarness;
+-import static com.android.launcher3.taskbar.TaskbarStashController.FLAG_IN_APP;
+-import static com.android.launcher3.taskbar.TaskbarStashController.FLAG_IN_STASHED_LAUNCHER_STATE;
+ import static com.android.launcher3.util.Executors.MAIN_EXECUTOR;
+ import static com.android.launcher3.util.Executors.getTaskbarUiThread;
+ 
+@@ -35,7 +32,6 @@ import com.android.launcher3.util.ThreadedAnimator;
+ import com.android.quickstep.FallbackActivityInterface;
+ import com.android.quickstep.GestureState;
+ import com.android.quickstep.RecentsAnimationCallbacks;
+-import com.android.quickstep.TopTaskTracker;
+ import com.android.quickstep.fallback.RecentsState;
+ import com.android.quickstep.views.RecentsViewContainer;
+ 
+@@ -48,7 +44,7 @@ import java.util.stream.Stream;
+  */
+ public class FallbackTaskbarUIController
+         <T extends RecentsViewContainer & StatefulContainer<RecentsState>>
+-        extends TaskbarUIController {
++        extends OtherHomeTaskbarUIController {
+ 
+     private final T mRecentsContainer;
+ 
+@@ -132,22 +128,11 @@ public class FallbackTaskbarUIController
+ 
+     /**
+      * Creates an animation to animate the taskbar for the given state (but does not start it).
+-     * Currently this animation just force stashes the taskbar in Overview.
++     * This force stashes the taskbar in Overview, and on a 3P home if the user chose that.
+      */
+     private Animator createAnimToRecentsState(RecentsState toState, long duration) {
+-        // Force stash taskbar (disallow unstashing) when:
+-        // - only if we are on primary display.
+-        // - in a 3P launcher or overview task.
+-        // - not running in a test harness (unstash is needed for tests)
+-        boolean forceStash = mControllers.taskbarActivityContext.isPrimaryDisplay()
+-                && isIn3pHomeOrRecents()
+-                && !isRunningInTestHarness();
+-        TaskbarStashController stashController = mControllers.taskbarStashController;
+-        // Set both FLAG_IN_STASHED_LAUNCHER_STATE and FLAG_IN_APP to ensure the state is respected.
+-        // For all other states, just use the current stashed-in-app setting (e.g. if long clicked).
+-        stashController.updateStateForFlag(FLAG_IN_STASHED_LAUNCHER_STATE, forceStash);
+-        stashController.updateStateForFlag(FLAG_IN_APP, !forceStash);
+-        return stashController.createApplyStateAnimator(duration);
++        return createStashAnimator(isIn3pHomeOrRecents()
++                && (toState.isRecentsViewVisible() || isHiddenOnHome()), duration);
+     }
+ 
+     private void animateToRecentsState(RecentsState toState) {
+@@ -174,13 +159,6 @@ public class FallbackTaskbarUIController
+         }
+     }
+ 
+-    private boolean isIn3pHomeOrRecents() {
+-        TopTaskTracker.CachedTaskInfo topTask = TopTaskTracker.INSTANCE
+-                .get(mControllers.taskbarActivityContext).getCachedTopTask(true,
+-                        mRecentsContainer.asContext().getDisplayId());
+-        return topTask.isHomeTask() || topTask.isRecentsTask();
+-    }
+-
+     protected boolean isInOverviewUi() {
+         return mRecentsContainer.getStateManager().getState().isRecentsViewVisible();
+     }
+diff --git a/quickstep/src/com/android/launcher3/taskbar/OtherHomeTaskbarUIController.java b/quickstep/src/com/android/launcher3/taskbar/OtherHomeTaskbarUIController.java
+new file mode 100644
+index 0000000000..ea5f7caf8b
+--- /dev/null
++++ b/quickstep/src/com/android/launcher3/taskbar/OtherHomeTaskbarUIController.java
+@@ -0,0 +1,130 @@
++/*
++ * Copyright (C) 2021 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.launcher3.taskbar;
++
++import static com.android.launcher3.Utilities.isRunningInTestHarness;
++import static com.android.launcher3.taskbar.TaskbarStashController.FLAG_IN_APP;
++import static com.android.launcher3.taskbar.TaskbarStashController.FLAG_IN_STASHED_LAUNCHER_STATE;
++import static com.android.launcher3.util.Executors.getTaskbarUiThread;
++
++import android.animation.Animator;
++import android.net.Uri;
++import android.provider.Settings;
++
++import androidx.annotation.Nullable;
++
++import com.android.launcher3.util.SafeCloseable;
++import com.android.launcher3.util.SettingsCache;
++import com.android.quickstep.OverviewComponentObserver;
++import com.android.quickstep.TopTaskTracker;
++import com.android.systemui.shared.system.TaskStackChangeListener;
++import com.android.systemui.shared.system.TaskStackChangeListeners;
++
++/**
++ * Shows or hides the primary display's taskbar as the front task moves between a 3P home and apps.
++ * Used on its own until Recents first opens. {@link FallbackTaskbarUIController} adds Recents.
++ */
++public class OtherHomeTaskbarUIController extends TaskbarUIController {
++
++    /** Remora Appearance sets this to 1 to hide the taskbar on a 3P home screen. */
++    private static final Uri HIDE_ON_HOME_URI =
++            Settings.Secure.getUriFor("remora_taskbar_hide_on_home");
++
++    private @Nullable SafeCloseable mHideOnHomeListener;
++
++    private final TaskStackChangeListener mTaskStackListener = new TaskStackChangeListener() {
++        @Override
++        public void onTaskStackChanged() {
++            getTaskbarUiThread().execute(() -> updateForTopTask());
++        }
++    };
++
++    @Override
++    protected void init(TaskbarControllers taskbarControllers) {
++        super.init(taskbarControllers);
++        TaskStackChangeListeners.getInstance().registerTaskStackListener(mTaskStackListener);
++        // Also runs once now, so a new taskbar starts out right.
++        mHideOnHomeListener = SettingsCache.INSTANCE.get(taskbarControllers.taskbarActivityContext)
++                .getListenableRef(HIDE_ON_HOME_URI).forEach(getTaskbarUiThread(), hide -> {
++                    updateForTopTask();
++                    return null;
++                });
++    }
++
++    @Override
++    protected void onDestroy() {
++        super.onDestroy();
++        TaskStackChangeListeners.getInstance().unregisterTaskStackListener(mTaskStackListener);
++        if (mHideOnHomeListener != null) {
++            mHideOnHomeListener.close();
++            mHideOnHomeListener = null;
++        }
++    }
++
++    private void updateForTopTask() {
++        // The first check covers a call that was queued before onDestroy(). With Launcher3 as the
++        // home app this controller only stands in until LauncherTaskbarUIController takes over.
++        if (mControllers == null || OverviewComponentObserver.INSTANCE
++                .get(mControllers.taskbarActivityContext).isHomeAndOverviewSame()) {
++            return;
++        }
++        TopTaskTracker.CachedTaskInfo topTask = getTopTask();
++        // Recents is in front from the start of a swipe up, so its own states decide there.
++        if (topTask.isRecentsTask() || (topTask.isHomeTask() && isInOverviewUi())) {
++            return;
++        }
++        Animator anim = createStashAnimator(topTask.isHomeTask() && isHiddenOnHome(),
++                mControllers.taskbarStashController.getStashDuration());
++        if (anim != null) {
++            anim.start();
++        }
++    }
++
++    protected Animator createStashAnimator(boolean stash, long duration) {
++        // Force stash taskbar (disallow unstashing) when:
++        // - only if we are on primary display.
++        // - not running in a test harness (unstash is needed for tests)
++        boolean forceStash = stash
++                && mControllers.taskbarActivityContext.isPrimaryDisplay()
++                && !isRunningInTestHarness();
++        TaskbarStashController stashController = mControllers.taskbarStashController;
++        // Set both FLAG_IN_STASHED_LAUNCHER_STATE and FLAG_IN_APP to ensure the state is respected.
++        // For all other states, just use the current stashed-in-app setting (e.g. if long clicked).
++        stashController.updateStateForFlag(FLAG_IN_STASHED_LAUNCHER_STATE, forceStash);
++        stashController.updateStateForFlag(FLAG_IN_APP, !forceStash);
++        return stashController.createApplyStateAnimator(duration);
++    }
++
++    protected boolean isHiddenOnHome() {
++        return SettingsCache.INSTANCE.get(mControllers.taskbarActivityContext)
++                .getValue(HIDE_ON_HOME_URI);
++    }
++
++    protected boolean isIn3pHomeOrRecents() {
++        TopTaskTracker.CachedTaskInfo topTask = getTopTask();
++        return topTask.isHomeTask() || topTask.isRecentsTask();
++    }
++
++    private TopTaskTracker.CachedTaskInfo getTopTask() {
++        return TopTaskTracker.INSTANCE.get(mControllers.taskbarActivityContext).getCachedTopTask(
++                true, mControllers.taskbarActivityContext.getDisplayId());
++    }
++
++    @Override
++    protected String getTaskbarUIControllerName() {
++        return "OtherHomeTaskbarUIController";
++    }
++}
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+index d407b0b86d..b8af6e37a6 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+@@ -269,7 +269,7 @@ public class TaskbarManagerImpl {
+             TaskbarActivityContext taskbar = getTaskbarForDisplay(displayId);
+             if (taskbar != null) {
+                 debugTaskbarManager("onActivityDestroyed: setting taskbarUIController", displayId);
+-                setUiController(taskbar, TaskbarUIController.DEFAULT);
++                setUiController(taskbar, new OtherHomeTaskbarUIController());
+             } else {
+                 debugTaskbarManager("onActivityDestroyed: taskbar is null!", displayId);
+             }
+@@ -834,6 +834,9 @@ public class TaskbarManagerImpl {
+                 setUiController(taskbar, createTaskbarUIControllerForRecentsViewContainer(
+                         mRecentsViewContainerInteractor,
+                         mPrimaryDisplayId));
++            } else if (mUserUnlocked) {
++                // The home app is unknown until then. Taskbars are recreated on unlock.
++                setUiController(taskbar, new OtherHomeTaskbarUIController());
+             }
+ 
+             resource.debugMsg("recreateTaskbarForDisplay: adding rootView");
+diff --git a/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/FallbackTaskbarUIControllerTest.kt b/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/FallbackTaskbarUIControllerTest.kt
+index e5d6bd5c6e..2a031ba147 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/FallbackTaskbarUIControllerTest.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/launcher3/taskbar/FallbackTaskbarUIControllerTest.kt
+@@ -17,6 +17,8 @@
+ 
+ package com.android.launcher3.taskbar
+ 
++import android.content.Context
++import androidx.test.core.app.ApplicationProvider.getApplicationContext
+ import androidx.test.ext.junit.runners.AndroidJUnit4
+ import com.android.launcher3.statemanager.StateManager
+ import com.android.launcher3.taskbar.TaskbarControllerTestUtil.runOnTaskbarUiThreadSync
+@@ -43,7 +45,11 @@ class FallbackTaskbarUIControllerTest : TaskbarBaseTestCase() {
+     @Before
+     override fun setup() {
+         super.setup()
++        val context = getApplicationContext<Context>()
++        whenever(taskbarActivityContext.applicationContext).thenReturn(context)
++        whenever(recentsActivity.asContext()).thenReturn(context)
+         whenever(recentsActivity.stateManager).thenReturn(stateManager)
++        whenever(stateManager.state).thenReturn(RecentsState.HOME)
+         fallbackTaskbarUIController = FallbackTaskbarUIController(recentsActivity)
+ 
+         // Capture registered state listener to send events to in our tests
+-- 
+2.56.1
+

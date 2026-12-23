@@ -286,6 +286,32 @@ private slots:
         QCOMPARE(link::amendSessionRequest(phone, none), phone);
         QCOMPARE(link::amendSessionRequest(phone, {}), phone);
 
+        // Options that would amend past what the u16 length can say pass as they came, with what
+        // followed them: a wrapped length would hand the agent a corrupt request.
+        const QByteArray codec = "video_codec=h265\n";
+        const QByteArray chosen = "video_codec=h264\nvideo_encoder=c2.android.avc.encoder\n";
+        auto padLine = [&](qsizetype optsSize) {  // the pad= line that makes codec + it optsSize
+            return "pad=" + QByteArray(optsSize - codec.size() - 5, 'x') + '\n';
+        };
+        const QByteArray full = codec + padLine(0xffff);
+        QCOMPARE(full.size(), qsizetype(0xffff));
+        const QByteArray fullRequest = request(0, 3, full);
+        QCOMPARE(fullRequest.size(), qsizetype(4 + 0xffff));
+        QCOMPARE(fullRequest.mid(2, 2), QByteArray("\xff\xff", 2));
+        QCOMPARE(link::amendSessionRequest(fullRequest + "next", choose), fullRequest + "next");
+        // The guard is `> 0xffff`: options amending to exactly 0xffff bytes are still amended, and
+        // one byte more is not.
+        const qsizetype grows = chosen.size() - codec.size();
+        const QByteArray edge = codec + padLine(0xffff - grows);
+        const QByteArray edgeWant = request(0, 3, padLine(0xffff - grows) + chosen);
+        QCOMPARE(edgeWant.mid(2, 2), QByteArray("\xff\xff", 2));
+        QCOMPARE(link::amendSessionRequest(request(0, 3, edge) + "next", choose), edgeWant + "next");
+        const QByteArray over = request(0, 3, codec + padLine(0xffff - grows + 1));
+        QCOMPARE(link::amendSessionRequest(over + "next", choose), over + "next");
+        // A small pad is still amended.
+        QCOMPARE(link::amendSessionRequest(request(0, 3, codec + padLine(64)) + "next", choose),
+                 request(0, 3, padLine(64) + chosen) + "next");
+
         QVERIFY(link::isV3Hello(QByteArray("RMRA\x00\x03\x00\x00", 8)));
         QVERIFY(!link::isV3Hello(QByteArray("RMRA\x00\x04\x00\x00", 8)));
         QVERIFY(!link::isV3Hello(QByteArray("GET / HT", 8)));

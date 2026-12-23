@@ -42,8 +42,8 @@ static QStringList splitNames(const QString &s) {
     return s.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
 }
 
-// shortcut_mod and key_bind carry commas, QSettings' own INI list separator — a hand-written
-// unquoted key_bind=F1:b,F2:h arrives as a QStringList, whose toString() is empty, so join it back.
+// QSettings reads unquoted commas in INI values as a QStringList, whose toString() is empty.
+// Rejoin the parts for shortcut_mod and key_bind, and keep an invalid gpu_mode whole for preflight.
 static QString commaJoined(const QVariant &v) {
     return v.userType() == QMetaType::QStringList ? v.toStringList().join(QLatin1Char(','))
                                                   : v.toString();
@@ -158,7 +158,7 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
         if (has("gpu_mode")) {
             // Unrecognised is kept aside for preflight to refuse, never defaulted. A later layer
             // that names a valid mode clears it: [Instance-x] overrides [Defaults] as usual.
-            const QString raw = s.value("gpu_mode").toString().trimmed();
+            const QString raw = commaJoined(s.value("gpu_mode")).trimmed();
             if (const auto m = gpuModeFromString(raw)) {
                 c.gpu.mode = *m;
                 c.gpu.unrecognisedMode.reset();
@@ -316,7 +316,8 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     // instead of evaporating on the next save; loaders already ignore what they don't read.
     // An unset optional normally deletes a known key. The retired backend is an exception below.
     // Read the defaults as the loader reads them, before the instance group opens.
-    const QString defaultsGpuMode = s.value(QStringLiteral("Defaults/gpu_mode")).toString().trimmed();
+    const QString defaultsGpuMode =
+        commaJoined(s.value(QStringLiteral("Defaults/gpu_mode"))).trimmed();
     const bool hasDefaultSharedInputs =
         !splitNames(s.value(QStringLiteral("Defaults/shared_inputs")).toString()).isEmpty();
     const bool retiredVmDefault =
@@ -371,7 +372,7 @@ void saveInstance(const QString &path, const QString &name, const RemoraConfig &
     wStr("timezone", c.display.timezone);
     // While an unrecognised mode is held for preflight to refuse, gpu_mode is left exactly as the
     // file has it, neither written nor removed, wherever the file already yields that diagnostic:
-    // a typo in this section survives byte for byte (the loader kept it trimmed), and one that
+    // a typo in this section keeps its padding (the loader kept it trimmed), and one that
     // lives only in [Defaults] is not copied in. Only a diagnostic the file cannot reproduce, as
     // when a renamed profile is saved under a section with no gpu_mode, is written out, so that
     // section is still refused rather than deploying an inherited mode. An explicit correction
@@ -537,10 +538,14 @@ void saveDeployments(const QString &path, const QList<Deployment> &deployments) 
     s.sync();
 }
 
-void deleteInstance(const QString &path, const QString &name) {
+bool deleteInstance(const QString &path, const QString &name) {
+    // Reading a directory can leave QSettings with an empty cache even after the original
+    // file is moved back unchanged. A retry would then have no keys to remove.
+    if (QFileInfo(path).isDir()) return false;
     QSettings s(path, QSettings::IniFormat);
     s.remove(QStringLiteral("Instance-") + name);
     s.sync();
+    return s.status() == QSettings::NoError;
 }
 
 ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
@@ -806,14 +811,16 @@ ProfileDeletionResult deleteProfileAndServices(
         res.error = QStringLiteral("Profile '%1' was kept because its services were not all "
                                    "removed:\n%2")
                         .arg(profile, res.units.errors.join(QLatin1Char('\n')));
-        if (!res.units.removed.isEmpty())
-            res.error += QStringLiteral("\nAlready removed (not restored):\n%1")
-                             .arg(res.units.removed.join(QLatin1Char('\n')));
-        return res;
+    } else {
+        if (beforeSectionDelete) beforeSectionDelete(profile);
+        res.deleted = deleteInstance(path, profile);
+        if (!res.deleted)
+            res.error = QStringLiteral("Could not remove the settings for profile '%1'.")
+                            .arg(profile);
     }
-    if (beforeSectionDelete) beforeSectionDelete(profile);
-    deleteInstance(path, profile);
-    res.deleted = true;
+    if (!res.deleted && !res.units.removed.isEmpty())
+        res.error += QStringLiteral("\nAlready removed (not restored):\n%1")
+                         .arg(res.units.removed.join(QLatin1Char('\n')));
     return res;
 }
 

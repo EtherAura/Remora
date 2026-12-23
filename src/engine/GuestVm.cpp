@@ -195,6 +195,8 @@ void say(const LineSink &log, const QString &text) {
 // The steps of a guest start, by the names `remora guest start` prints and a failure names. They
 // are what a user quotes back from a machine nobody else can see, so keep them stable.
 const QString kStepOpenSsh = QStringLiteral("OpenSSH Client present");
+const QString kStepPlatform = QStringLiteral("Hypervisor Platform on");
+const QString kStepCpuVirt = QStringLiteral("CPU virtualization on");
 const QString kStepFiles = QStringLiteral("guest files present");
 const QString kStepProvision = QStringLiteral("guest disks and keys ready");
 const QString kStepQemu = QStringLiteral("QEMU started");
@@ -204,6 +206,13 @@ const QString kStepDocker = QStringLiteral("Docker reachable");
 void stepDone(const LineSink &log, const QString &step, const QString &note = {}) {
     say(log, note.isEmpty() ? QStringLiteral("guest start: %1: ok").arg(step)
                             : QStringLiteral("guest start: %1: ok (%2)").arg(step, note));
+}
+
+// A step that only asks something of this PC. Off is the caller's to fail, so it says nothing.
+void stepAsked(const LineSink &log, const QString &step, HostFact fact) {
+    if (fact == HostFact::On) stepDone(log, step);
+    if (fact == HostFact::Unknown)
+        say(log, QStringLiteral("guest start: %1: could not be checked, going on").arg(step));
 }
 
 // The last start's failure, kept beside state.json so a status asked later (the Runners tab, a
@@ -287,6 +296,11 @@ const QString kWhpxMissing = QStringLiteral(
     "virtualization (Intel VT-x or AMD-V) is turned off in the PC's firmware settings. "
     "guest_accel=tcg runs the guest without it, for testing only: Android boots and its apps can "
     "be listed, but the mirror cannot show the screen.");
+
+const QString kCpuVirtOff = QStringLiteral(
+    "Remora runs Android in a small Linux virtual machine of its own, and the processor's "
+    "virtualization, which that needs, is turned off in this PC's firmware. Turn on Intel VT-x or "
+    "AMD-V (often called SVM) in the PC's firmware (BIOS/UEFI) settings, then start Remora again.");
 
 #ifdef Q_OS_WIN
 // A Windows restart ends the session with the guest running, and QEMU, which has no window, is
@@ -471,6 +485,21 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         registerEndpoint(s);
         stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
     } else {
+        QString accel = rc.guestAccel;
+        if (accel.isEmpty() || accel == QLatin1String("auto"))
+            accel = sp_.localOs() == LocalOs::Windows ? QStringLiteral("whpx")
+                                                      : QStringLiteral("kvm");
+        // Asked before anything is made: QEMU would only say it later, and in its own words.
+        if (sp_.localOs() == LocalOs::Windows && accel == QLatin1String("whpx")) {
+            const VirtualizationState v = sp_.virtualization();
+            // With both off the firmware is the one to name: the Windows feature does nothing
+            // until that is changed.
+            if (v.platform == HostFact::Off && v.cpu != HostFact::Off)
+                return failedAt(kStepPlatform, kWhpxMissing);
+            stepAsked(log, kStepPlatform, v.platform);
+            if (v.cpu == HostFact::Off) return failedAt(kStepCpuVirt, kCpuVirtOff);
+            stepAsked(log, kStepCpuVirt, v.cpu);
+        }
         const QString img = imageDir();
         if (videoPrototype() &&
             (!manifestLine(img, {}).endsWith(QLatin1String("-remora-video")) ||
@@ -600,14 +629,6 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                 r.stderrTail);
         }
 
-        QString accel = rc.guestAccel;
-        if (accel.isEmpty() || accel == QLatin1String("auto")) {
-#ifdef Q_OS_WIN
-            accel = QStringLiteral("whpx");
-#else
-            accel = QStringLiteral("kvm");
-#endif
-        }
         QFile cmdline(img + QStringLiteral("/cmdline"));
         if (!cmdline.open(QIODevice::ReadOnly))
             return failedAt(kStepFiles,
@@ -897,8 +918,17 @@ StepResult GuestVm::writeDiagnostics() {
         const QString ssh = sp_.findExecutable(QStringLiteral("ssh"));
         check(kStepOpenSsh, ssh.isEmpty() ? QStringLiteral("FAILED: no ssh on PATH")
                                           : QStringLiteral("ok (%1)").arg(native(ssh)));
+        const auto asked = [](HostFact fact, const QString &off) {
+            return fact == HostFact::On    ? QStringLiteral("ok")
+                   : fact == HostFact::Off ? QStringLiteral("FAILED: ") + off
+                                           : QStringLiteral("could not be checked");
+        };
+        const VirtualizationState v = sp_.virtualization();
+        check(kStepPlatform, asked(v.platform, kWhpxMissing));
+        check(kStepCpuVirt, asked(v.cpu, kCpuVirtOff));
     } else {
-        check(kStepOpenSsh, QStringLiteral("not checked (only Windows needs it)"));
+        for (const QString &step : {kStepOpenSsh, kStepPlatform, kStepCpuVirt})
+            check(step, QStringLiteral("not checked (only Windows needs it)"));
     }
     const QString missing = missingGuestFile(img);
     check(kStepFiles, missing.isEmpty()

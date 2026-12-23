@@ -32,6 +32,18 @@ struct Detached {
     QString log;  // this child's OWN stdout+stderr file; empty when the spawner keeps none
 };
 
+// What this PC offers the Windows Hypervisor Platform guest. Unknown is a real answer: it never
+// stops a start, because a probe that could not tell must not refuse a guest that would have run.
+enum class HostFact { Unknown, Off, On };
+struct VirtualizationState {
+    HostFact platform = HostFact::Unknown;  // the Windows Hypervisor Platform answers
+    HostFact cpu = HostFact::Unknown;       // VT-x / AMD-V is on in the firmware
+};
+// VirtualizationState::cpu from what Windows says. Its firmware flag can read false while a
+// hypervisor is running, whoever's it is (the platform's own, or the one behind memory integrity
+// with the platform off), so a false is believed only where neither is in the way.
+HostFact cpuVirtualization(HostFact platform, bool firmwareFlag, bool hypervisorRunning);
+
 class Spawner {
 public:
     virtual ~Spawner() = default;
@@ -91,6 +103,9 @@ public:
     // Where `name` is on this machine's PATH, empty when it is not. A lookup on the real system,
     // so a fake can be a Windows client without OpenSSH and its refusal is tested on Linux.
     virtual QString findExecutable(const QString &name);
+    // Whether Windows can run the guest on its hypervisor. Unknown by default and everywhere but
+    // on Windows, so a fake that scripts nothing starts its guest wherever the suite runs.
+    virtual VirtualizationState virtualization() { return {}; }
     // Write a Start-menu shortcut, replacing any at its path; the error, or empty on success. The
     // shell's own IShellLink writes it, so only RealSpawner on Windows can. INERT by default, as
     // mirrors() is: a fake that forgot to override it must not write into a real Start menu.
@@ -130,6 +145,7 @@ public:
     bool detachedAlive(const Detached &d) override;
     QVector<MirrorEntry> mirrors() override;
     QList<qint64> terminate(const QList<qint64> &pids, int graceMs, bool force = true) override;
+    VirtualizationState virtualization() override;
     QString writeShortcut(const Shortcut &s) override;
 };
 
@@ -285,6 +301,9 @@ int reapSessionOrphans(Spawner &sp, const QString &containerName, const QString 
 // over ssh otherwise (remote). Without this, "the docker host" is spelled two ways at every
 // call site and a helper written for one backend silently builds `ssh "" …` on the other.
 QStringList dockerHostArgv(const QString &host, const QString &cmd);
+
+// Check the exit code and final diagnostic. The caller must also check inspect's stdout.
+bool dockerReportsMissing(const ProcResult &st, QLatin1String kind, const QString &name);
 
 // Ensure the macvlan network the resolved config names exists on the docker host, creating it from
 // the probed host LAN when it does not (bd remora-400). Returns a one-line description of what it
@@ -480,8 +499,8 @@ StepResult ensureCpufreqTopology(Spawner &sp, const ResolvedConfig &rc, const QS
 // removal is therefore done BY a throwaway privileged container with the tree bind-mounted, which
 // is the same privilege Android had when it wrote them and needs no host sudo.
 //
-// Destructive and never implicit: this is every app, account and setting on that instance. The
-// caller is responsible for confirming, and for refusing while the container is still running.
+// The caller confirms the user wants to erase every app, account and setting. This function
+// requires Docker to confirm that the container is stopped or absent before removing anything.
 // Under use_overlayfs only the per-instance diff is removed; the shared dataBaseDir is left alone.
 StepResult wipeDataDir(Spawner &sp, const ResolvedConfig &rc, const LineSink &log);
 

@@ -434,6 +434,66 @@ static QString codeOnly(const QString &src) {
     return out;
 }
 
+// What keeps the recorder a remuxer: its source (Recorder.cpp and Recorder.h, comments ignored)
+// looks up and opens no FFmpeg encoder and names no V4L2 M2M one. A missing or empty file, or a
+// Recorder.cpp whose code defines no Recorder member (one named only in a comment or a string is
+// not defined), is a fault too, so absence never reads as clean.
+static QStringList recorderSourceFaults(const QByteArray &cppBytes, const QByteArray &hBytes) {
+    const QString cpp = withoutComments(QString::fromUtf8(cppBytes));
+    const QString h = withoutComments(QString::fromUtf8(hBytes));
+    if (cpp.trimmed().isEmpty() || h.trimmed().isEmpty())
+        return {QStringLiteral("the source is missing, unreadable or empty")};
+    QStringList faults;
+    static const QRegularExpression member(QStringLiteral("\\bRecorder::~?\\w+\\s*\\([^;{}]*\\)[^;{}]*\\{"));
+    if (!codeOnly(cpp).contains(member))
+        faults << QStringLiteral("Recorder.cpp defines no Recorder member");
+    const QString code = cpp + QLatin1Char('\n') + h;
+    static const QRegularExpression opens(QStringLiteral("\\b(avcodec_find_encoder\\w*|avcodec_open2)\\s*\\("));
+    for (auto it = opens.globalMatch(code); it.hasNext();)
+        faults << QStringLiteral("it calls %1").arg(it.next().captured(1));
+    static const QRegularExpression m2m(QStringLiteral("\\w*_v4l2m2m\\b"), QRegularExpression::CaseInsensitiveOption);
+    for (auto it = m2m.globalMatch(code); it.hasNext();)
+        faults << QStringLiteral("it names %1").arg(it.next().captured(0));
+    return faults;
+}
+
+// The encoder names the Windows host agent's encoderCandidates() offers, read from WinStream.cpp
+// (comments ignored): every string literal in the function's body. A source without the definition,
+// or a body naming no encoder (a name of the codec_backend form), is a fault, so a rename or a
+// move fails rather than passing for want of anything to find.
+struct WinEncoderCandidates {
+    QStringList names;
+    QStringList faults;
+};
+
+static WinEncoderCandidates winEncoderCandidates(const QByteArray &bytes) {
+    WinEncoderCandidates c;
+    const QString text = QString::fromUtf8(bytes);
+    // the definition is found with literals blanked, so a brace in one ends nothing; the return
+    // type and the opening brace tell it from a declaration and from a call heading a loop
+    const QString bare = codeOnly(text);
+    const QRegularExpressionMatch def =
+        QRegularExpression(QStringLiteral("\\bQStringList\\s+encoderCandidates\\s*\\([^;{}]*\\)\\s*\\{")).match(bare);
+    const std::optional<QString> body =
+        def.hasMatch() ? definitionBody(bare.mid(def.capturedStart()), QStringLiteral("encoderCandidates"))
+                       : std::nullopt;
+    if (!body) {
+        c.faults << QStringLiteral("no encoderCandidates() definition");
+        return c;
+    }
+    // the same span with its literals kept: both texts keep the source's offsets
+    const QString kept = withoutComments(text).mid(def.capturedEnd(), body->size());
+    static const QRegularExpression literal(QStringLiteral("\"((?:[^\"\\\\\\n]|\\\\.)*)\""));
+    for (auto it = literal.globalMatch(kept); it.hasNext();) c.names << it.next().captured(1);
+    static const QRegularExpression encoderName(QStringLiteral("^\\w+_\\w+$"));
+    if (c.names.filter(encoderName).isEmpty())
+        c.faults << QStringLiteral("encoderCandidates() names no encoder");
+    for (const QString &n : c.names)
+        if (n.trimmed().toLower().endsWith(QLatin1String("_v4l2m2m")))
+            c.faults << QStringLiteral("encoderCandidates() offers %1, a V4L2 M2M encoder").arg(n);
+    return c;
+}
+
 // A call's top-level arguments, read from `code` (comments blanked, literals kept) starting at the
 // opening parenthesis `open`. `bare` is the same text with its literals blanked too, so a comma or
 // parenthesis inside a literal splits nothing. Nothing when the call is not closed.
@@ -826,6 +886,13 @@ static QFileDevice::Permissions modeOf(const QString &path) {
     return QFileInfo(path).permissions() & 0x7777;
 }
 
+// The first row with this key, or an empty row when there is none.
+static PrereqResult rowByKey(const QVector<PrereqResult> &rows, const QString &key) {
+    for (const PrereqResult &r : rows)
+        if (r.key == key) return r;
+    return PrereqResult{};
+}
+
 class TestPrereqs : public QObject {
     Q_OBJECT
 private slots:
@@ -1181,6 +1248,59 @@ private slots:
         QCOMPARE(linuxKeys, (QStringList{"adb", "docker_group", "docker_daemon", "ashmem"}));
     }
 
+    // `remora check`, doctor and the workspace print the rows in the order checkReadiness returns
+    // them, so that order is the contract people read. Every option is on here, so a row that
+    // moves, goes missing or changes target fails; whether a row passes does not matter.
+    void readinessRowOrderIsPinned() {
+        HostCapabilities c = linuxClient();
+        c.hostRenderNode = QStringLiteral("/dev/dri/renderD128");
+        c.hostRenderDriver = QStringLiteral("i915");
+        c.nvidiaVersions.kernel = QStringLiteral("610.57.04");
+        c.nvidiaVersions.userspace = QStringList{QStringLiteral("610.57.04")};
+        c.dockerImageStore =
+            DockerImageStore{DockerImageStoreKind::GraphDriver, QStringLiteral("overlay2")};
+        const auto keysOf = [](const QVector<PrereqResult> &rows) {
+            QStringList keys;
+            for (const PrereqResult &row : rows) keys << row.key;
+            return keys;
+        };
+        const auto everyOption = [&](Backend target, const QStringList &roOverrides) {
+            return keysOf(checkReadiness(target, c, /*gpuHost=*/true, /*macvlan=*/true,
+                                         /*sharedInputs=*/true, /*needsAshmem=*/true,
+                                         {QStringLiteral("host_encode=true")}, roOverrides));
+        };
+
+        QCOMPARE(everyOption(Backend::Bare, {}),
+                 (QStringList{"adb", "docker_group", "docker_daemon", "docker_image_store",
+                              "ashmem", "host_lan", "python3", "host_render_node", "va_driver",
+                              "venus_nvidia_node", "nvidia_abi_match", "venus_server",
+                              "host_encoder_built", "host_encode_ffmpeg", "host_encode_capture",
+                              "venus_guest_libs"}));
+        QCOMPARE(everyOption(Backend::Remote, {}),
+                 (QStringList{"adb", "ssh_remote", "remote_docker", "docker_image_store",
+                              "bare_only_gpu", "host_lan", "python3", "host_render_node",
+                              "va_driver"}));
+
+        // A malformed ro_overrides entry adds its row directly after adb, on both targets.
+        const QStringList malformed{QStringLiteral("secure")};
+        QCOMPARE(everyOption(Backend::Bare, malformed),
+                 (QStringList{"adb", "ro_overrides", "docker_group", "docker_daemon",
+                              "docker_image_store", "ashmem", "host_lan", "python3",
+                              "host_render_node", "va_driver", "venus_nvidia_node",
+                              "nvidia_abi_match", "venus_server", "host_encoder_built",
+                              "host_encode_ffmpeg", "host_encode_capture", "venus_guest_libs"}));
+        QCOMPARE(everyOption(Backend::Remote, malformed),
+                 (QStringList{"adb", "ro_overrides", "ssh_remote", "remote_docker",
+                              "docker_image_store", "bare_only_gpu", "host_lan", "python3",
+                              "host_render_node", "va_driver"}));
+
+        // Remote with nothing probed and every option off.
+        QCOMPARE(keysOf(checkReadiness(Backend::Remote, linuxClient(), /*gpuHost=*/false,
+                                       /*macvlan=*/false, /*sharedInputs=*/false,
+                                       /*needsAshmem=*/false)),
+                 (QStringList{"adb", "ssh_remote", "remote_docker"}));
+    }
+
     // A daemon that cannot be asked blocks a bare deploy, and names itself.
     void dockerDaemonDownBlocksBare() {
         HostCapabilities c = linuxClient();
@@ -1409,6 +1529,33 @@ private slots:
         QCOMPARE(blockers(a16).size(), 1);
         QCOMPARE(blockers(a16).first().key, QStringLiteral("ashmem"));
     }
+    // bd remora-u898. A profile that never names its release still asks for the module: this goes
+    // through the resolver's own default rather than a literal, so a change to that default or to
+    // releaseNeedsAshmem that drops the row for every such profile fails here. A release after 17
+    // runs on memfd like 17 does.
+    void unsetReleaseStillAsksForAshmem() {
+        const int unset = resolve(RemoraConfig{}, Backend::Bare).androidVersion;
+        QVERIFY(releaseNeedsAshmem(unset));
+        QVERIFY(!releaseNeedsAshmem(18));
+        HostCapabilities c = linuxClient();
+        c.inDockerGroup = true;
+        c.dockerDaemonOk = true;
+        c.modAshmem = false;
+        const auto rows = checkReadiness(Backend::Bare, c, false, false, false,
+                                         /*needsAshmem=*/releaseNeedsAshmem(unset));
+        int found = 0;
+        for (const PrereqResult &r : rows) {
+            if (r.key != QLatin1String("ashmem")) continue;
+            ++found;
+            QVERIFY(!r.ok);
+        }
+        QCOMPARE(found, 1);
+        QVERIFY(!isReady(rows));
+        bool blocking = false;
+        for (const PrereqResult &r : blockers(rows))
+            if (r.key == QLatin1String("ashmem")) blocking = true;
+        QVERIFY(blocking);
+    }
     // bd remora-4ei.36. The bridge script's interpreter, asked only of a profile that shares
     // devices (the macvlan pattern), and never a blocker — the deploy step is advisory, so the
     // check must not block harder than the deploy does. Without this row, a docker host missing
@@ -1418,25 +1565,20 @@ private slots:
         c.inDockerGroup = true;
         c.dockerDaemonOk = true;
         c.modAshmem = true;
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         // Not sharing: no row, however the host looks.
-        QVERIFY(find(checkReadiness(Backend::Bare, c), QStringLiteral("python3")).key.isEmpty());
+        QVERIFY(rowByKey(checkReadiness(Backend::Bare, c), QStringLiteral("python3")).key.isEmpty());
         // Sharing, python3 missing: named with the remedy, and still READY.
         const QVector<PrereqResult> missing = checkReadiness(
             Backend::Bare, c, /*gpuHost=*/false, /*macvlan=*/false, /*sharedInputs=*/true);
-        const PrereqResult bad = find(missing, QStringLiteral("python3"));
+        const PrereqResult bad = rowByKey(missing, QStringLiteral("python3"));
         QVERIFY(!bad.ok);
         QCOMPARE(bad.severity, QStringLiteral("optional"));
         QVERIFY(bad.remedy.contains(QStringLiteral("remora-input-share.py")));
         QVERIFY(isReady(missing));
         // Sharing, python3 present: ok.
         c.python3Present = true;
-        QVERIFY(find(checkReadiness(Backend::Bare, c, false, false, true),
-                     QStringLiteral("python3"))
+        QVERIFY(rowByKey(checkReadiness(Backend::Bare, c, false, false, true),
+                         QStringLiteral("python3"))
                     .ok);
     }
     // The row is asked of the resolved config, not the backend: a remote profile that shares
@@ -1478,20 +1620,15 @@ private slots:
         c.inDockerGroup = true;
         c.dockerDaemonOk = true;
         c.modAshmem = true;
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         // No macvlan: no row, and the fixture is otherwise ready.
         const QVector<PrereqResult> bridge =
             checkReadiness(Backend::Bare, c, /*gpuHost=*/false, /*macvlan=*/false);
-        QVERIFY(find(bridge, QStringLiteral("host_lan")).key.isEmpty());
+        QVERIFY(rowByKey(bridge, QStringLiteral("host_lan")).key.isEmpty());
         QVERIFY(isReady(bridge));
         // macvlan, nothing read: a required row, and the only blocker.
         const QVector<PrereqResult> unread =
             checkReadiness(Backend::Bare, c, /*gpuHost=*/false, /*macvlan=*/true);
-        const PrereqResult missing = find(unread, QStringLiteral("host_lan"));
+        const PrereqResult missing = rowByKey(unread, QStringLiteral("host_lan"));
         QCOMPARE(missing.key, QStringLiteral("host_lan"));
         QVERIFY(!missing.ok);
         QCOMPARE(missing.severity, QStringLiteral("required"));
@@ -1503,7 +1640,7 @@ private slots:
                                  QStringLiteral("192.168.0.1")};
         const QVector<PrereqResult> read =
             checkReadiness(Backend::Bare, c, /*gpuHost=*/false, /*macvlan=*/true);
-        const PrereqResult ok = find(read, QStringLiteral("host_lan"));
+        const PrereqResult ok = rowByKey(read, QStringLiteral("host_lan"));
         QVERIFY(ok.ok);
         QCOMPARE(ok.severity, QStringLiteral("required"));
         QVERIFY(ok.label.contains(QLatin1String("eno1")));
@@ -1521,21 +1658,16 @@ private slots:
         c.inDockerGroup = true;
         c.dockerDaemonOk = true;
         c.modAshmem = true;
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         // No NVIDIA at all: no row.
-        QVERIFY(find(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
-                     QStringLiteral("nvidia_abi_match"))
+        QVERIFY(rowByKey(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
+                         QStringLiteral("nvidia_abi_match"))
                     .key.isEmpty());
         // Mismatch: the row fails, carries BOTH versions and the reboot remedy — and stays a
         // "gpu" line, because a deploy that never wanted Venus is not broken by a stale module.
         c.nvidiaVersions.kernel = QStringLiteral("610.43.03");
         c.nvidiaVersions.userspace = QStringList{QStringLiteral("610.57.04")};
-        const PrereqResult bad = find(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
-                                      QStringLiteral("nvidia_abi_match"));
+        const PrereqResult bad = rowByKey(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
+                                          QStringLiteral("nvidia_abi_match"));
         QVERIFY(!bad.ok);
         QCOMPARE(bad.severity, QStringLiteral("gpu"));
         QVERIFY(bad.remedy.contains(QStringLiteral("610.43.03")));
@@ -1544,8 +1676,8 @@ private slots:
         QVERIFY(isReady(checkReadiness(Backend::Bare, c, /*gpuHost=*/true)));
         // Matched: ok, and the label names the version so the check output states what is loaded.
         c.nvidiaVersions.kernel = QStringLiteral("610.57.04");
-        const PrereqResult good = find(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
-                                       QStringLiteral("nvidia_abi_match"));
+        const PrereqResult good = rowByKey(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
+                                           QStringLiteral("nvidia_abi_match"));
         QVERIFY(good.ok);
         QVERIFY(good.label.contains(QStringLiteral("610.57.04")));
     }
@@ -1608,16 +1740,11 @@ private slots:
         c.dockerDaemonOk = true;
         c.modAshmem = true;
         const QVector<PrereqResult> none = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
-        QCOMPARE(find(none, QStringLiteral("host_encoder_built")).key,
+        QCOMPARE(rowByKey(none, QStringLiteral("host_encoder_built")).key,
                  QStringLiteral("host_encoder_built"));
-        QVERIFY(!find(none, QStringLiteral("host_encoder_built")).ok);
-        QVERIFY(!find(none, QStringLiteral("host_encode_ffmpeg")).ok);
-        QVERIFY(!find(none, QStringLiteral("host_encode_capture")).ok);
+        QVERIFY(!rowByKey(none, QStringLiteral("host_encoder_built")).ok);
+        QVERIFY(!rowByKey(none, QStringLiteral("host_encode_ffmpeg")).ok);
+        QVERIFY(!rowByKey(none, QStringLiteral("host_encode_capture")).ok);
         // ...and none of them is a blocker.
         QVERIFY(isReady(none));
 
@@ -1625,11 +1752,11 @@ private slots:
         c.ffmpegHevcVulkan = true;
         c.venusCapturePatched = true;
         const QVector<PrereqResult> all = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
-        QVERIFY(find(all, QStringLiteral("host_encoder_built")).ok);
-        QCOMPARE(find(all, QStringLiteral("host_encoder_built")).label,
+        QVERIFY(rowByKey(all, QStringLiteral("host_encoder_built")).ok);
+        QCOMPARE(rowByKey(all, QStringLiteral("host_encoder_built")).label,
                  QStringLiteral("Host frame encoder built"));
-        QVERIFY(find(all, QStringLiteral("host_encode_ffmpeg")).ok);
-        QVERIFY(find(all, QStringLiteral("host_encode_capture")).ok);
+        QVERIFY(rowByKey(all, QStringLiteral("host_encode_ffmpeg")).ok);
+        QVERIFY(rowByKey(all, QStringLiteral("host_encode_capture")).ok);
     }
 
     void blockersKeepOnlyFailedRequiredRows() {
@@ -1718,16 +1845,11 @@ private slots:
         c.inDockerGroup = true;
         c.dockerDaemonOk = true;
         c.modAshmem = true;
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         // Node and driver probed: ok, and the label carries both.
         c.hostRenderNode = QStringLiteral("/dev/dri/renderD129");
         c.hostRenderDriver = QStringLiteral("i915");
-        const PrereqResult named = find(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
-                                        QStringLiteral("host_render_node"));
+        const PrereqResult named = rowByKey(checkReadiness(Backend::Bare, c, /*gpuHost=*/true),
+                                            QStringLiteral("host_render_node"));
         QCOMPARE(named.key, QStringLiteral("host_render_node"));
         QVERIFY(named.ok);
         QCOMPARE(named.label, QStringLiteral("Host GPU: /dev/dri/renderD129 (i915)"));
@@ -1735,15 +1857,15 @@ private slots:
         // make without a driver.
         c.hostRenderDriver.reset();
         const QVector<PrereqResult> noDriver = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
-        const PrereqResult unknown = find(noDriver, QStringLiteral("host_render_node"));
+        const PrereqResult unknown = rowByKey(noDriver, QStringLiteral("host_render_node"));
         QCOMPARE(unknown.key, QStringLiteral("host_render_node"));
         QVERIFY(unknown.ok);
         QCOMPARE(unknown.label, QStringLiteral("Host GPU: /dev/dri/renderD129 (unknown driver)"));
-        QVERIFY(find(noDriver, QStringLiteral("va_driver")).key.isEmpty());
+        QVERIFY(rowByKey(noDriver, QStringLiteral("va_driver")).key.isEmpty());
         // No node: a failing "gpu" line, and the host is still ready.
         c.hostRenderNode.reset();
         const QVector<PrereqResult> noNode = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
-        const PrereqResult missing = find(noNode, QStringLiteral("host_render_node"));
+        const PrereqResult missing = rowByKey(noNode, QStringLiteral("host_render_node"));
         QCOMPARE(missing.key, QStringLiteral("host_render_node"));
         QVERIFY(!missing.ok);
         QCOMPARE(missing.severity, QStringLiteral("gpu"));
@@ -1758,17 +1880,12 @@ private slots:
         c.inDockerGroup = true;
         c.dockerDaemonOk = true;
         c.modAshmem = true;
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         const QStringList trio{QStringLiteral("venus_nvidia_node"), QStringLiteral("venus_server"),
                                QStringLiteral("venus_guest_libs")};
         // Nothing probed: every row shown, failing, at "gpu" severity, and the host still ready.
         const QVector<PrereqResult> none = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
         for (const QString &key : trio) {
-            const PrereqResult row = find(none, key);
+            const PrereqResult row = rowByKey(none, key);
             QCOMPARE(row.key, key);
             QVERIFY(!row.ok);
             QCOMPARE(row.severity, QStringLiteral("gpu"));
@@ -1780,7 +1897,7 @@ private slots:
         c.venusLibDir = QStringLiteral("/opt/remora/venus/guest-libs");
         const QVector<PrereqResult> all = checkReadiness(Backend::Bare, c, /*gpuHost=*/true);
         for (const QString &key : trio) {
-            const PrereqResult row = find(all, key);
+            const PrereqResult row = rowByKey(all, key);
             QCOMPARE(row.key, key);
             QVERIFY(row.ok);
         }
@@ -1798,11 +1915,6 @@ private slots:
     // words; and the Venus/host-encode rows are bare-only, because the remote probe no longer
     // scans for pieces nothing on remote would use.
     void remoteBareOnlyGpuSettingsAreNotReady() {
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         HostCapabilities c = withTools();
         c.sshReachable = true;
         c.remoteDockerOk = true;
@@ -1810,14 +1922,14 @@ private slots:
         const QVector<PrereqResult> rows =
             checkReadiness(Backend::Remote, c, /*gpuHost=*/true, false, false, true, asked);
         QVERIFY(!isReady(rows));
-        const PrereqResult row = find(rows, QStringLiteral("bare_only_gpu"));
+        const PrereqResult row = rowByKey(rows, QStringLiteral("bare_only_gpu"));
         QVERIFY(row.label.contains(QStringLiteral("host_encode=true")));
         QCOMPARE(row.remedy, bareOnlyFeaturesRefusal(asked));
-        QVERIFY(find(rows, QStringLiteral("venus_server")).key.isEmpty());
-        QVERIFY(find(rows, QStringLiteral("host_encoder_built")).key.isEmpty());
+        QVERIFY(rowByKey(rows, QStringLiteral("venus_server")).key.isEmpty());
+        QVERIFY(rowByKey(rows, QStringLiteral("host_encoder_built")).key.isEmpty());
         QVERIFY(isReady(checkReadiness(Backend::Remote, c, true)));
         // Bare keeps the advisory rows.
-        QVERIFY(!find(checkReadiness(Backend::Bare, linuxClient(), true), QStringLiteral("venus_server"))
+        QVERIFY(!rowByKey(checkReadiness(Backend::Bare, linuxClient(), true), QStringLiteral("venus_server"))
                      .key.isEmpty());
     }
 
@@ -1892,11 +2004,6 @@ private slots:
     // What preflight refuses, check reports as a required failure in the same words — on both
     // targets, since it is a profile fact and every target hands the args to the same init.
     void malformedRoOverridesAreNotReadyOnEveryTarget() {
-        const auto find = [](const QVector<PrereqResult> &v, const QString &key) {
-            for (const PrereqResult &r : v)
-                if (r.key == key) return r;
-            return PrereqResult{};
-        };
         HostCapabilities bare = linuxClient();
         bare.inDockerGroup = true;
         bare.dockerDaemonOk = true;
@@ -1914,7 +2021,7 @@ private slots:
             QVERIFY2(isReady(rows({})), qPrintable(name));
             const QVector<PrereqResult> refused = rows(bad);
             QVERIFY2(!isReady(refused), qPrintable(name));
-            const PrereqResult row = find(refused, QStringLiteral("ro_overrides"));
+            const PrereqResult row = rowByKey(refused, QStringLiteral("ro_overrides"));
             QCOMPARE(row.key, QStringLiteral("ro_overrides"));
             QVERIFY(!row.ok);
             QCOMPARE(row.severity, QStringLiteral("required"));
@@ -1926,7 +2033,7 @@ private slots:
                                                                        QStringLiteral("a=b=c")}}) {
                 const QVector<PrereqResult> fine = rows(good);
                 QVERIFY2(isReady(fine), qPrintable(name));
-                QVERIFY2(find(fine, QStringLiteral("ro_overrides")).key.isEmpty(), qPrintable(name));
+                QVERIFY2(rowByKey(fine, QStringLiteral("ro_overrides")).key.isEmpty(), qPrintable(name));
             }
         }
         // A Windows client asked for bare is refused for being Windows; the profile's fault is
@@ -1935,8 +2042,8 @@ private slots:
         windows.localOs = LocalOs::Windows;
         const auto onWindows =
             checkReadiness(Backend::Bare, windows, false, false, false, true, {}, bad);
-        QVERIFY(!find(onWindows, QStringLiteral("ro_overrides")).key.isEmpty());
-        QVERIFY(!find(onWindows, QStringLiteral("bare_linux")).key.isEmpty());
+        QVERIFY(!rowByKey(onWindows, QStringLiteral("ro_overrides")).key.isEmpty());
+        QVERIFY(!rowByKey(onWindows, QStringLiteral("bare_linux")).key.isEmpty());
     }
 
     void remoteNoDocker() {
@@ -1944,6 +2051,50 @@ private slots:
         c.sshReachable = true;
         c.remoteDockerOk = false;
         QVERIFY(!isReady(checkReadiness(Backend::Remote, c)));
+    }
+
+    // The host GPU, VA driver and host LAN rows are asked of the resolved config, not the backend:
+    // a remote profile renders on the remote host's GPU and creates its macvlan there, so a remote
+    // macvlan profile with nothing read must block exactly as a bare one does.
+    void remoteHostGpuAndLanRowsAreAskedToo() {
+        HostCapabilities c = withTools();
+        c.sshReachable = true;
+        c.remoteDockerOk = true;
+        // Host GPU probed on the remote: the row is ok and names node and driver, and the VA row
+        // for that driver is there too.
+        c.hostRenderNode = QStringLiteral("/dev/dri/renderD129");
+        c.hostRenderDriver = QStringLiteral("i915");
+        const QVector<PrereqResult> gpu =
+            checkReadiness(Backend::Remote, c, /*gpuHost=*/true, /*macvlan=*/false);
+        const PrereqResult node = rowByKey(gpu, QStringLiteral("host_render_node"));
+        QCOMPARE(node.key, QStringLiteral("host_render_node"));
+        QVERIFY(node.ok);
+        QVERIFY(node.label.contains(QLatin1String("/dev/dri/renderD129")));
+        QVERIFY(node.label.contains(QLatin1String("i915")));
+        const PrereqResult va = rowByKey(gpu, QStringLiteral("va_driver"));
+        QCOMPARE(va.key, QStringLiteral("va_driver"));
+        QVERIFY(va.ok);
+        QVERIFY(isReady(gpu));
+        // macvlan, nothing read on the remote: a required row, and the only blocker.
+        const QVector<PrereqResult> unread =
+            checkReadiness(Backend::Remote, c, /*gpuHost=*/true, /*macvlan=*/true);
+        const PrereqResult missing = rowByKey(unread, QStringLiteral("host_lan"));
+        QCOMPARE(missing.key, QStringLiteral("host_lan"));
+        QVERIFY(!missing.ok);
+        QCOMPARE(missing.severity, QStringLiteral("required"));
+        QVERIFY(!isReady(unread));
+        QCOMPARE(blockers(unread).size(), 1);
+        QCOMPARE(blockers(unread).first().key, QStringLiteral("host_lan"));
+        // macvlan, read: ok, and the remote profile is ready.
+        c.hostLan = LanInterface{QStringLiteral("eno1"), QStringLiteral("192.168.0.0/24"),
+                                 QStringLiteral("192.168.0.1")};
+        const QVector<PrereqResult> read =
+            checkReadiness(Backend::Remote, c, /*gpuHost=*/true, /*macvlan=*/true);
+        const PrereqResult lan = rowByKey(read, QStringLiteral("host_lan"));
+        QVERIFY(lan.ok);
+        QCOMPARE(lan.severity, QStringLiteral("required"));
+        QVERIFY(lan.label.contains(QLatin1String("eno1")));
+        QVERIFY(isReady(read));
     }
 
     void adbMissingIsTheSoleRequiredBlocker_data() {
@@ -2126,6 +2277,33 @@ private slots:
         QVERIFY(missingArchVariantFlags(QStringLiteral("sandybridge"), avxOnly).isEmpty());
     }
 
+    // The rows no other test sees refuse. A typo in one of their names would make that variant ask
+    // for nothing, and the deploy would then ship an image that SIGILLs on a CPU without the ISA.
+    void archVariantAliasAndPreHaswellRows() {
+        // skylake and pantherlake share their neighbours' lists. Both sides must be non-empty, or
+        // the comparison would pass with both rows silently gone.
+        const QStringList broadwell = archVariantRequiredFlags(QStringLiteral("broadwell"));
+        const QStringList alderlake = archVariantRequiredFlags(QStringLiteral("alderlake"));
+        QVERIFY(!broadwell.isEmpty());
+        QVERIFY(!alderlake.isEmpty());
+        QCOMPARE(archVariantRequiredFlags(QStringLiteral("skylake")), broadwell);
+        QCOMPARE(archVariantRequiredFlags(QStringLiteral("pantherlake")), alderlake);
+
+        // ivybridge: avx present, f16c absent -> exactly f16c. avx2 does not stand in for it.
+        QCOMPARE(missingArchVariantFlags(QStringLiteral("ivybridge"),
+                                         QStringLiteral("flags\t: fpu sse sse2 sse4_2 avx avx2")),
+                 QStringList{QStringLiteral("f16c")});
+        // sandybridge: no avx token, only longer names that begin with it -> exactly avx, which a
+        // substring match would miss.
+        QCOMPARE(missingArchVariantFlags(QStringLiteral("sandybridge"),
+                                         QStringLiteral("flags\t: fpu sse sse2 sse4_2 avx2 avx_vnni")),
+                 QStringList{QStringLiteral("avx")});
+        // ...and a pre-AVX CPU lacks both of ivybridge's, in the table's order.
+        QCOMPARE(missingArchVariantFlags(QStringLiteral("ivybridge"),
+                                         QStringLiteral("flags\t: fpu sse sse2 sse4_2")),
+                 (QStringList{QStringLiteral("avx"), QStringLiteral("f16c")}));
+    }
+
     // bd remora-bm7.13 — the wiring's half of the contract. The refusal TEXT is tested because it is
     // the only thing a person sees at the moment of refusal, and a message that does not name the
     // flags is indistinguishable from the "unsupported, somehow" failure this replaces.
@@ -2231,9 +2409,10 @@ private slots:
             QVERIFY2(remora_encoder_name_allowed(n), n);
     }
 
-    // FFmpeg's V4L2 memory-to-memory encoders are a backend Remora never selects: pin that the
-    // encoder's own list never gains one. The list is read from the header, not copied, so an
-    // addition fails here.
+    // FFmpeg's V4L2 memory-to-memory encoders (reported, unverified, CVE-2026-125270) are not on
+    // the host encoder's explicit name list, remora_encoder_names: pin that the list never gains
+    // one. The list is read from the header, not copied, so an addition fails here. This pins the
+    // list only; it does not exercise what FFmpeg itself picks at runtime.
     void hostEncoderNeverSelectsV4l2M2m() {
         const QByteArray suffix("_v4l2m2m");
         const size_t count = sizeof(remora_encoder_names) / sizeof(remora_encoder_names[0]);
@@ -2246,6 +2425,112 @@ private slots:
                                     .arg(i)
                                     .arg(QString::fromLatin1(name))));
         }
+    }
+
+    // The mirror's recorder only remuxes the packets it is handed: it maps codec ids for the
+    // streams' parameters and opens no FFmpeg encoder, so it has no encoder candidates at all, and
+    // no V4L2 M2M one (reported, unverified, CVE-2026-125270). Its source is read from the
+    // checkout; a missing or empty one fails rather than passing for want of anything to find.
+    void recorderOpensNoEncoder() {
+        const QByteArray cpp("#include \"Recorder.h\"\n"
+                             "bool Recorder::open() { return avformat_new_stream(fmt_, nullptr); }\n");
+        const QByteArray h("class Recorder { public: bool open(); };\n");
+        // the fixture alone is clean, and a comment naming what is refused selects nothing
+        QVERIFY(recorderSourceFaults(cpp, h).isEmpty());
+        QVERIFY(recorderSourceFaults(cpp + "// never avcodec_open2(c) or h264_v4l2m2m\n", h).isEmpty());
+        // a member that only a comment, a string or a longer class name holds is not defined, and
+        // that alone is the fault
+        for (const char *elsewhere : {"// bool Recorder::open() { return true; }\n",
+                                      "/* bool Recorder::open()\n { return true; } */\n",
+                                      "const char *n = \"Recorder::open() {\";\n",
+                                      "bool AudioRecorder::open() { return true; }\n"})
+            QCOMPARE(recorderSourceFaults(QByteArray("int main() { return 0; }\n") + elsewhere, h),
+                     QStringList{QStringLiteral("Recorder.cpp defines no Recorder member")});
+        const QList<std::tuple<const char *, QByteArray, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("src/mirror/no-such-file.cpp"))), h},
+            {"unreadable header", cpp, readSource(sourcePath(QStringLiteral("src/mirror/no-such-file.h")))},
+            {"a directory", readSource(sourcePath(QStringLiteral("src/mirror"))), h},
+            {"empty", QByteArray(), h},
+            {"empty header", cpp, QByteArray()},
+            {"blank", QByteArray(" \n\t\n"), h},
+            {"blank header", cpp, QByteArray(" \n\t\n")},
+            {"only a comment", QByteArray("// Recorder::open() {}\n"), h},
+            {"not the recorder", QByteArray("int main() { return 0; }\n"), h},
+            {"an encoder by id", cpp + "auto *e = avcodec_find_encoder(AV_CODEC_ID_H264);\n", h},
+            {"an encoder by name", cpp + "auto *e = avcodec_find_encoder_by_name (\"libx264\");\n", h},
+            {"an encoder opened", cpp + "int r = avcodec_open2(c, e, nullptr);\n", h},
+            {"an encoder in the header", cpp, h + "inline void f() { avcodec_open2(c, e, nullptr); }\n"},
+            {"a V4L2 M2M name", cpp + "const char *n = \"h264_v4l2m2m\";\n", h},
+            {"a V4L2 M2M name, upper case", cpp + "const char *n = \"HEVC_V4L2M2M\";\n", h},
+        };
+        for (const auto &[what, c, hh] : faulty) QVERIFY2(!recorderSourceFaults(c, hh).isEmpty(), what);
+
+        const QString cppPath = sourcePath(QStringLiteral("src/mirror/Recorder.cpp"));
+        const QString hPath = sourcePath(QStringLiteral("src/mirror/Recorder.h"));
+        const QStringList faults = recorderSourceFaults(readSource(cppPath), readSource(hPath));
+        QVERIFY2(faults.isEmpty(),
+                 qPrintable(cppPath + QStringLiteral(": ") + faults.join(QStringLiteral("; "))));
+    }
+
+    // The Windows host agent's encoder list, encoderCandidates() in WinStream.cpp, offers no V4L2
+    // M2M encoder (reported, unverified, CVE-2026-125270). That file is built only for Windows, so
+    // the list is read from the checkout's source; a missing definition or one naming no encoder
+    // fails, so a rename or a move cannot pass for want of anything to find. This pins the list
+    // only, not what FFmpeg itself picks at runtime.
+    void winHostAgentEncoderCandidatesHaveNoV4l2M2m() {
+        const QByteArray def(
+            "QStringList encoderCandidates(const QString &codec) {\n"
+            "    const QStringList h264{QStringLiteral(\"h264_nvenc\"), QStringLiteral(\"h264_mf\")};\n"
+            "    if (codec != QLatin1String(\"h265\")) return h264;\n"
+            "    return QStringList{QStringLiteral(\"hevc_nvenc\")} + h264;\n}\n");
+        const QByteArray call("void S::start() { for (const QString &n : encoderCandidates(p_.codec)) {\n"
+                              "    use(\"h264_v4l2m2m\"); } }\n");
+        // the reading finds what it looks for, so the real source's clean result means something
+        const WinEncoderCandidates fixture = winEncoderCandidates(def + call);
+        QVERIFY2(fixture.faults.isEmpty(), qPrintable(fixture.faults.join(QStringLiteral("; "))));
+        QCOMPARE(fixture.names, (QStringList{QStringLiteral("h264_nvenc"), QStringLiteral("h264_mf"),
+                                             QStringLiteral("h265"), QStringLiteral("hevc_nvenc")}));
+        // a commented-out V4L2 M2M name is not on the list
+        QVERIFY(winEncoderCandidates(QByteArray(def).replace("QStringLiteral(\"h264_mf\")",
+                                                             "/* QStringLiteral(\"h264_v4l2m2m\") */ "
+                                                             "QStringLiteral(\"h264_mf\")"))
+                    .faults.isEmpty());
+        // a declaration and a call ahead of the definition are not read in its place
+        const QByteArray decl("QStringList encoderCandidates(const QString &codec);\n");
+        const WinEncoderCandidates later = winEncoderCandidates(decl + call + def);
+        QVERIFY2(later.faults.isEmpty(), qPrintable(later.faults.join(QStringLiteral("; "))));
+        QCOMPARE(later.names, fixture.names);
+
+        const QList<std::pair<const char *, QByteArray>> faulty = {
+            {"unreadable", readSource(sourcePath(QStringLiteral("src/hostagent/win/no-such-file.cpp")))},
+            {"a directory", readSource(sourcePath(QStringLiteral("src/hostagent/win")))},
+            {"empty", QByteArray()},
+            {"blank", QByteArray(" \n\t\n")},
+            {"renamed", QByteArray(def).replace("encoderCandidates", "videoEncoders")},
+            {"renamed to a longer name", QByteArray(def).replace("encoderCandidates", "encoderCandidatesFor")},
+            {"only called, not defined", call},
+            {"declared, not defined", decl},
+            {"declared and called, not defined", decl + QByteArray(call).replace("h264_v4l2m2m", "h264_nvenc")},
+            {"defined only in a comment", "/*\n" + def + "*/\n"},
+            {"never closed", QByteArray(def).replace("h264;\n}", "h264;\n")},
+            {"no encoder named",
+             QByteArray("QStringList encoderCandidates(const QString &codec) {\n"
+                         "    if (codec != QLatin1String(\"h265\")) return kH264;\n    return kAll;\n}\n")},
+            {"a V4L2 M2M encoder", QByteArray(def).replace("h264_mf", "h264_v4l2m2m")},
+            {"a V4L2 M2M encoder, upper case", QByteArray(def).replace("hevc_nvenc", "HEVC_V4L2M2M")},
+            {"a V4L2 M2M encoder, padded", QByteArray(def).replace("h264_mf", "h264_v4l2m2m ")},
+            {"a V4L2 M2M encoder after a brace in a string",
+             QByteArray(def).replace("QStringLiteral(\"hevc_nvenc\")",
+                                     "QStringLiteral(\"}}\"), QStringLiteral(\"hevc_v4l2m2m\")")},
+        };
+        for (const auto &[what, src] : faulty)
+            QVERIFY2(!winEncoderCandidates(src).faults.isEmpty(), what);
+
+        const QString path = sourcePath(QStringLiteral("src/hostagent/win/WinStream.cpp"));
+        const WinEncoderCandidates real = winEncoderCandidates(readSource(path));
+        QVERIFY2(real.faults.isEmpty(),
+                 qPrintable(path + QStringLiteral(": ") + real.faults.join(QStringLiteral("; "))));
+        QVERIFY(real.names.contains(QStringLiteral("h264_nvenc")));
     }
 
     // FFmpeg's Intel Quick Sync (QSV) encoders are a backend Remora never selects either. Three

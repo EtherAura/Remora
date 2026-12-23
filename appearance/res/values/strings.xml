@@ -2,4 +2,8 @@
     <string name="app_name">Remora Appearance</string>
     <string name="follow_desktop">Follow desktop wallpaper and accent</string>
     <string name="description">Remora can update this Android profile’s home-screen wallpaper and Material You colors when your desktop changes.</string>
+    <string name="show_taskbar">Show the taskbar on the home screen</string>
+    <string name="taskbar_description">For home apps other than the built-in launcher. When this is off, the taskbar still appears in apps. It is always hidden in Recents.</string>
+    <string name="taskbar_needs_image">This needs a newer Remora Android image.</string>
+    <string name="taskbar_needs_permission">Install Remora Appearance again from Remora on your computer to change this.</string>
 </resources>

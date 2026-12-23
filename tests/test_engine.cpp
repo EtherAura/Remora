@@ -83,6 +83,10 @@ static QStringList exportEntries(const QString &dir) {
 }
 
 // ── a configurable fake spawner ──
+static QString smartImageId(bool stale = false) {
+    return QStringLiteral("sha256:") + QString(64, QLatin1Char(stale ? 'b' : 'a'));
+}
+
 class FakeSpawner : public Spawner {
 public:
     bool inDocker = true, ashmem = true, imagePresent = true;
@@ -154,7 +158,9 @@ public:
                                  // drop sim: an adopted splash that passes liveness then dies at hand-off)
     bool containerRunning = true;   // connect's pre-adb "is the container even up?" probe
     bool containerPaused = false;   // remora sleep state: Running=true + Paused=true
+    std::optional<ProcResult> sleepInspectResult, pauseFailure;
     bool containerStale = false;    // smart connect: container image != what the tag points to
+    std::optional<ProcResult> smartInspectResult;
     // What the Play installer answers (bd remora-6laf.8): its stdout, receipt line included, and
     // its exit status. Asked only when a profile turns google_play on.
     QString playInstallOut;
@@ -191,6 +197,7 @@ public:
     bool bootManagedZygisk = false;
     bool nativeZygiskReady = true;
     QString macvlanIp = QStringLiteral("192.168.0.90");  // "" = discovery reads nothing back
+    std::optional<ProcResult> addressInspectResult;
     bool macvlanNetPresent = true;   // `docker network inspect <name>` succeeds
     // What that inspect prints for the network's shape (kMacvlanNetworkShapeFormat). Empty by
     // default, which reads as "docker reported nothing usable": the engine then keeps the
@@ -426,36 +433,43 @@ public:
         // module.prop and bin/, either of which a broader rule could claim.
         if (cmd.contains("remora-spoof/*/"))
             return spoofModulesDrifted ? R(1) : R(0);
-        if (cmd.contains("State.Running") && cmd.contains("{{.Image}}"))  // smart-connect probe
+        // Match the two-field format on both local and SSH calls. Other probes also ask for Running.
+        if (sleepInspectResult && cmd.contains("{{.State.Running}} {{.State.Paused}}"))
+            return *sleepInspectResult;
+        if (pauseFailure && cmd.contains("docker pause ")) return *pauseFailure;
+        if (cmd.contains("State.Running") && cmd.contains("{{.Image}}") &&
+            cmd.contains("&& docker image inspect")) {
+            if (smartInspectResult) return *smartInspectResult;
             // Section order mirrors the real probe (c2= from .Args, then binds=, then devs=, then
             // nets=): the devs parser slices between "devs=" and "nets=", so a fake that reordered
             // the sections would hand it bind strings and the test would lie (bd remora-usn0).
             // Matched on the joined argv, so this ONE rule answers both backends: a remote probe
             // arrives as an ssh argv whose payload carries the same format string.
             return containerRunning
-                       ? R(0, QStringLiteral("true sha256:img c2=androidboot.remora_gpu_mode=%5\n"
+                       ? R(0, QStringLiteral("true %1 c2=androidboot.remora_gpu_mode=%2\n"
                                              "androidboot.use_memfd=true\n"
                                              "androidboot.remora_width=3760\n"
                                              "androidboot.remora_height=1992\n"
                                              "androidboot.remora_dpi=320\n"
                                              "androidboot.use_remora_overlayfs=1\n"
-                                             "%1%7%8"
-                                             "binds=%2\n"
-                                           "devs=%6\n"
-                                             "nets=%4\n%3")
-                                  .arg(containerHasC2
+                                             "%3%4%5"
+                                             "binds=%6\n"
+                                             "devs=%7\n"
+                                             "nets=%8\n%9")
+                                  .arg(smartImageId(), probeGpuMode,
+                                       containerHasC2
                                            ? QStringLiteral("androidboot.use_remora_c2=1\n")
                                            : QString(),
-                                       containerBinds,
-                                       containerStale ? "sha256:new" : "sha256:img",
-                                       containerNetworks, probeGpuMode, containerDevices)
-                                  .arg(containerFps ? QStringLiteral("androidboot.remora_fps=%1\n")
+                                       containerFps ? QStringLiteral("androidboot.remora_fps=%1\n")
                                                           .arg(*containerFps)
                                                     : QString(),
                                        containerExtraBootArgs.isEmpty()
                                            ? QString()
-                                           : containerExtraBootArgs + QStringLiteral("\n")))
+                                           : containerExtraBootArgs + QStringLiteral("\n"),
+                                       containerBinds, containerDevices, containerNetworks,
+                                       smartImageId(containerStale)))
                        : R(1, {}, "No such container");
+        }
         // provision's updater-bind inspect. Matched on its format field, AFTER the smart-connect
         // probe, whose format also ranges over HostConfig.Binds.
         if (argv.mid(0, 2) == QStringList{"docker", "inspect"} &&
@@ -500,10 +514,11 @@ public:
         // key off .State.Running / .Image and would otherwise answer this with the wrong field.
         if (cmd.contains("NetworkSettings.Networks") && cmd.contains("$k"))
             return containerRunning ? R(0, containerNetworks) : R(1, {}, "No such container");
-        // macvlan auto-IP discovery at connect. The ssh() dispatch below answers the vm form of
-        // this; bare runs the same probe LOCALLY (`sh -c docker inspect …`), which reaches here.
-        if (cmd.contains("NetworkSettings.Networks"))
+        // Both discovery paths and the direct adbd fallback reach here before ssh dispatch.
+        if (cmd.contains("NetworkSettings.Networks")) {
+            if (addressInspectResult) return *addressInspectResult;
             return R(0, macvlanIp.isEmpty() ? QString() : macvlanIp + "\n");
+        }
         if (cmd.contains("docker network create")) {
             netCreates << cmd.section(QLatin1String("docker network create"), 1).trimmed();
             return macvlanCreateOk ? R(0, "netid") : R(1, {}, "parent interface not found");
@@ -1309,6 +1324,10 @@ static RemoraConfig withDataDir(const QString &dataDir,
 
 class TestEngine : public QObject {
     Q_OBJECT
+    enum class AddressPath { Bare, Remote, Fallback, Pinned };
+    enum class ConnectOutcome { Unreadable, Down, Running, Paused };
+    enum class WipeOutcome { Unreadable, Running, Wiped, RemovalFailed };
+
 private slots:
     void checkSshOverrideAppliesToEveryTargetProbe_data() {
         QTest::addColumn<QString>("configured");
@@ -3961,6 +3980,112 @@ exit "$CPU_RC"
         QVERIFY(!hasCall(sp, "docker pause"));  // already asleep — no second pause
     }
 
+    void sleepRejectsUnknownState_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("probe");
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProcResult &result) {
+                QTest::newRow(prefix + name) << b << result;
+            };
+            row("timeout", {124, {}, "Timed out"});
+            row("timeout-after-output", {124, "true false", "Timed out"});
+            row("missing", {1, {}, "No such container"});
+            row("failed-stopped", {1, "false false\n", {}});
+            row("failed-paused", {1, "true true\n", "inspect failed"});
+            row("failed-running", {255, "true false\n", "Connection lost\nread failed"});
+            row("empty", {0, {}, {}});
+            row("truncated", {0, "true", "incomplete reply"});
+            row("banner", {0, "banner\ntrue false\n", {}});
+            row("extra-line", {0, "true false\nunexpected\n", {}});
+            row("extra-newline", {0, "true true\n\n", {}});
+            row("lone-cr", {0, "true false\r", {}});
+            row("split-fields", {0, "true\nfalse\n", {}});
+            row("extra-field", {0, "true true false", {}});
+            row("invalid-running", {0, "untrue true", {}});
+            row("invalid-paused", {0, "true falsehood", {}});
+            row("wrong-case", {0, "TRUE false", {}});
+            row("double-space", {0, "true  false", {}});
+            row("tab", {0, "true\tfalse", {}});
+            row("leading-space", {0, " true true", {}});
+            row("trailing-space", {0, "true false \n", {}});
+        }
+    }
+
+    void sleepRejectsUnknownState() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, probe);
+        const auto cfg = withGuest();
+        const QString title = QStringLiteral("test");
+        FakeSpawner sp;
+        sp.sleepInspectResult = probe;
+        sp.mirrorSnapshots = {{mirrorAt(111, resolve(cfg, backend).target, title)}};
+        RecordingSink sink;
+        QVERIFY(!sleepRun(backend, cfg, sink, sp, std::nullopt, title));
+        QCOMPARE(sink.of("sleep"), StepState::Failed);
+        QVERIFY(sink.details.contains(
+            QStringLiteral("sleep: Could not read the device's state (docker inspect failed).")));
+        QCOMPARE(sink.failureStderr, probe.stderrTail);
+        QVERIFY(sp.stops.isEmpty());
+        QVERIFY(!hasCall(sp, "docker pause"));
+        QCOMPARE(countCalls(sp, "docker inspect -f"), 1);
+    }
+
+    void sleepLeavesStoppedAndPausedContainersAlone_data() {
+        QTest::addColumn<QString>("reply");
+        QTest::addColumn<bool>("paused");
+        QTest::newRow("stopped") << QStringLiteral("false false\n") << false;
+        QTest::newRow("stopped-crlf") << QStringLiteral("false false\r\n") << false;
+        QTest::newRow("paused") << QStringLiteral("true true") << true;
+        QTest::newRow("paused-without-running") << QStringLiteral("false true\n") << true;
+    }
+
+    void sleepLeavesStoppedAndPausedContainersAlone() {
+        QFETCH(QString, reply);
+        QFETCH(bool, paused);
+        const auto cfg = withGuest();
+        const QString title = QStringLiteral("test");
+        for (const Backend backend : deployTargets()) {
+            const auto rc = resolve(cfg, backend);
+            FakeSpawner sp;
+            sp.sleepInspectResult = ProcResult{0, reply, {}};
+            sp.mirrorSnapshots = {{mirrorAt(111, rc.target, title)}};
+            RecordingSink sink;
+            QCOMPARE(sleepRun(backend, cfg, sink, sp, std::nullopt, title), paused);
+            QCOMPARE(sink.of("sleep"), paused ? StepState::Ok : StepState::Failed);
+            const QString detail =
+                paused ? QStringLiteral("sleep: %1 is already asleep")
+                       : QStringLiteral("sleep: container %1 is not running — nothing to freeze");
+            QVERIFY(sink.details.contains(detail.arg(rc.containerName)));
+            QVERIFY(sp.stops.isEmpty());
+            QVERIFY(!hasCall(sp, "docker pause"));
+            QCOMPARE(sp.calls.size(), 1);  // Only inspect, no guest start.
+            QVERIFY(hasCall(sp, "docker inspect -f"));
+        }
+    }
+
+    void sleepReportsPauseFailure() {
+        const auto cfg = withGuest();
+        const QString title = QStringLiteral("test");
+        for (const Backend backend : deployTargets()) {
+            const auto rc = resolve(cfg, backend);
+            FakeSpawner sp;
+            sp.pauseFailure = ProcResult{1, {}, "pause denied"};
+            sp.mirrorSnapshots = {{mirrorAt(111, rc.target, title)}};
+            RecordingSink sink;
+            QVERIFY(!sleepRun(backend, cfg, sink, sp, std::nullopt, title));
+            QCOMPARE(sink.of("sleep"), StepState::Failed);
+            QVERIFY(sink.details.contains(
+                QStringLiteral("sleep: docker pause %1 failed").arg(rc.containerName)));
+            QCOMPARE(sink.failureStderr, sp.pauseFailure->stderrTail);
+            QVERIFY(stopped(sp, {111}));
+            QCOMPARE(countCalls(sp, "docker pause"), 1);
+            QVERIFY(sp.calls.indexOf(QStringLiteral("STOP 111 force"))
+                    < sp.calls.indexOf(QRegularExpression(QStringLiteral(".*docker pause.*"))));
+            QVERIFY(!sp.containerPaused);
+        }
+    }
+
     void connectWakesSleepingContainer() {
         // Any connect against a paused container unpauses it transparently (~1s wake) instead of
         // burning every adb retry against frozen processes.
@@ -4007,6 +4132,112 @@ exit "$CPU_RC"
         QString err;
         QVERIFY(resolveAdbTarget(sp, ctx, &err).isEmpty());
         QVERIFY(err.contains(QStringLiteral("macvlan IP")));
+    }
+
+    void connectChecksDiscoveredAddress_data() {
+        QTest::addColumn<AddressPath>("path");
+        QTest::addColumn<ProcResult>("reply");
+        QTest::addColumn<QString>("address");
+        const auto row = [](const char *name, const ProcResult &reply, const QString &address = {}) {
+            QTest::newRow(QByteArray("remote-") + name) << AddressPath::Remote << reply << address;
+            if (deployTargets().contains(Backend::Bare)) {
+                QTest::newRow(QByteArray("bare-") + name) << AddressPath::Bare << reply << address;
+                QTest::newRow(QByteArray("fallback-") + name)
+                    << AddressPath::Fallback << reply << address;
+            }
+        };
+        row("failed", {1, "192.0.2.7\n", {}});
+        row("ssh-dropped", {255, "192.0.2.7", "Connection lost"});
+        row("timeout", {124, "192.0.2.7\r\n", "Timed out"});
+        row("empty", {0, {}, {}});
+        row("whitespace", {0, " \t\r\n", {}});
+        row("unspecified", {0, "0.0.0.0\n", {}});
+        row("partial", {0, "192.0.2", {}});
+        row("missing-octet", {0, "192..2.7", {}});
+        row("out-of-range", {0, "192.0.256.7", {}});
+        row("leading-zero", {0, "192.0.02.7", {}});
+        row("plus", {0, "192.0.+2.7", {}});
+        row("minus", {0, "192.0.-2.7", {}});
+        row("inner-space", {0, "192.0. 2.7", {}});
+        row("inner-newline", {0, "192.0.\n2.7", {}});
+        row("prefix", {0, "192.0.2.7/24", {}});
+        row("port", {0, "192.0.2.7:5555", {}});
+        row("banner-before", {0, "banner\n192.0.2.7\n", {}});
+        row("banner-after", {0, "192.0.2.7\nbanner\n", {}});
+        row("concatenated", {0, "192.0.2.110.0.0.2\n", {}});
+        row("two-lines", {0, "192.0.2.1\n10.0.0.2\n", {}});
+        row("padded", {0, " \t192.0.2.7 \r\n", {}}, "192.0.2.7");
+        row("boundaries", {0, "10.255.0.1", {}}, "10.255.0.1");
+        QTest::newRow("pinned") << AddressPath::Pinned << ProcResult{1, "192.0.2.7", {}}
+                                << QStringLiteral("192.0.2.8");
+    }
+
+    void connectChecksDiscoveredAddress() {
+        QFETCH(AddressPath, path);
+        QFETCH(ProcResult, reply);
+        QFETCH(QString, address);
+        const bool fallback = path == AddressPath::Fallback;
+        const bool pinned = path == AddressPath::Pinned;
+        const Backend backend = fallback || path == AddressPath::Bare ? Backend::Bare : Backend::Remote;
+        auto cfg = fallback ? RemoraConfig{} : withMacvlan();
+        if (pinned) cfg.network.macvlanIp = address;
+        const auto ctx = makeContext(cfg, backend);
+        const QString port = fallback ? QStringLiteral(":5555") : QStringLiteral(":5556");
+        const QString target = address.isEmpty() ? ctx.rc.target : address + port;
+        FakeSpawner sp;
+        sp.addressInspectResult = reply;
+        QString err;
+        QCOMPARE(resolveAdbTarget(sp, ctx, &err), fallback ? ctx.rc.target : target);
+        if (pinned || fallback) {
+            QVERIFY(sp.calls.isEmpty());
+        } else {
+            QVERIFY(ctx.rc.target.isEmpty());
+            QCOMPARE(sp.calls.size(), 1);
+            QVERIFY(sp.calls.first().startsWith(backend == Backend::Bare ? "sh -c " : "ssh "));
+        }
+        if (target.isEmpty()) QVERIFY(err.contains(QStringLiteral("macvlan IP")));
+        sp.calls.clear();
+
+        // Only the fourth get-state succeeds, on the direct address or the next localhost try.
+        if (fallback) sp.adbStates = QStringList{"", "", "", "device"};
+        RecordingSink sink;
+        constexpr int delayMs = 25;
+        const StepResult r = doConnect(sp, ctx, sink, 4, delayMs, 0, 1);
+        QCOMPARE(countCalls(sp, "NetworkSettings.Networks"), pinned ? 0 : 1);
+        if (target.isEmpty()) {
+            QVERIFY(!r.ok);
+            QCOMPARE(r.detail, err);
+            QVERIFY(!spawnsProgram(sp, "adb"));
+            QVERIFY(!hasCall(sp, "mirror -s"));
+            return;
+        }
+
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const auto connects = sp.calls.filter(QRegularExpression(QStringLiteral("^adb connect ")));
+        QCOMPARE(connects.size(), fallback ? 4 : 1);
+        if (fallback) {
+            QCOMPARE(ctx.rc.target, QStringLiteral("localhost:5555"));
+            const int localTries = address.isEmpty() ? 4 : 3;
+            QCOMPARE(connects.count("adb connect " + ctx.rc.target), localTries);
+            QCOMPARE(sp.waitedMs, (localTries - 1) * delayMs);
+            if (address.isEmpty()) {
+                for (const QString &call : std::as_const(sp.calls))
+                    if (call.startsWith("adb ")) QCOMPARE(call.section(' ', 2, 2), ctx.rc.target);
+            }
+        }
+        QCOMPARE(connects.last(), "adb connect " + target);
+        QVERIFY(hasCall(sp, QStringLiteral(" mirror -s %1 ").arg(target)));
+
+        // An unusable fallback cannot turn an exhausted localhost retry budget into success.
+        if (fallback && address.isEmpty()) {
+            FakeSpawner down;
+            down.addressInspectResult = reply;
+            down.adbStates = QStringList{""};
+            QVERIFY(!doConnect(down, ctx, sink, 4, delayMs, 0, 1).ok);
+            QCOMPARE(down.calls.filter(QRegularExpression(QStringLiteral("^adb connect "))), connects);
+            QCOMPARE(down.waitedMs, 4 * delayMs);
+            QVERIFY(!hasCall(down, "mirror -s"));
+        }
     }
 
     // ─────────── macvlan on every backend (bd remora-400) ───────────
@@ -4301,6 +4532,34 @@ exit "$CPU_RC"
         QVERIFY(rc.macvlanHostRoute);
         QCOMPARE(rc.macvlanShimIp.value_or(QString()), QStringLiteral("192.168.0.239"));
         QCOMPARE(rc.macvlanRange.value_or(QString()), QStringLiteral("192.168.0.240/28"));
+    }
+
+    // A subnet no pool can be derived from leaves the range unset, never a present empty string:
+    // that one reached docker as `--ip-range ""` and the shim as an empty route block.
+    void underivableMacvlanRangeIsUnset() {
+        RemoraConfig cfg;
+        cfg.network.networkMode = QStringLiteral("macvlan");
+        cfg.network.macvlanParent = QStringLiteral("eth0");
+        cfg.network.macvlanGateway = QStringLiteral("192.168.0.1");
+        // Two that do not parse, and one that does but is smaller than the /28 pool.
+        for (const QString &subnet : {QStringLiteral("192.168.0/24"), QStringLiteral("garbage"),
+                                      QStringLiteral("192.168.0.0/30")}) {
+            cfg.network.macvlanSubnet = subnet;
+            const ResolvedConfig rc = resolve(cfg, Backend::Bare);
+            QVERIFY2(!rc.macvlanRange.has_value(), qPrintable(subnet));
+            QVERIFY2(!rc.macvlanShimIp.has_value(), qPrintable(subnet));
+            const QStringList create = buildMacvlanCreateArgv(rc);
+            QVERIFY2(!create.isEmpty(), qPrintable(subnet));
+            QVERIFY2(!create.contains(QStringLiteral("--ip-range")), qPrintable(subnet));
+            QVERIFY2(macvlanShimRoutes(rc).isEmpty(), qPrintable(subnet));
+        }
+
+        // A range the profile states itself needs no derivation, so it is kept.
+        cfg.network.macvlanSubnet = QStringLiteral("192.168.0/24");
+        cfg.network.macvlanRange = QStringLiteral("192.168.0.64/28");
+        const ResolvedConfig stated = resolve(cfg, Backend::Bare);
+        QCOMPARE(stated.macvlanRange.value_or(QString()), QStringLiteral("192.168.0.64/28"));
+        QCOMPARE(stated.macvlanShimIp.value_or(QString()), QStringLiteral("192.168.0.63"));
     }
 
     void hostRouteIsCreatedWhenAbsent() {
@@ -5396,6 +5655,80 @@ exit "$CPU_RC"
 
     // ── bd remora-4u4.7: wiping a data dir the calling user does not own ──
 
+    void wipeDataDirRequiresConfirmedStopOrAbsence_data() {
+        QTest::addColumn<ProcResult>("probe");
+        QTest::addColumn<WipeOutcome>("expected");
+        const auto row = [](const char *name, const ProcResult &probe,
+                            WipeOutcome expected = WipeOutcome::Unreadable) {
+            QTest::newRow(name) << probe << expected;
+        };
+        const QString name = resolve(RemoraConfig{}, Backend::Bare).containerName;
+        const QString missing = QStringLiteral("Error: No such object: ") + name;
+        row("daemon", {1, {}, "Cannot connect to the Docker daemon"});
+        row("timeout-after-output", {124, "false false\n", "Timed out"});
+        row("failed-after-output", {1, "false false", "read failed\nconnection reset"});
+        row("failed-running", {1, "true false", "inspect failed"});
+        row("empty", {0, {}, {}});
+        row("whitespace", {0, " \t\r\n", {}});
+        row("truncated", {0, "false", {}});
+        row("split-fields", {0, "false\nfalse\n", {}});
+        row("leading-space", {0, " false false", {}});
+        row("trailing-space", {0, "false false \n", {}});
+        row("double-space", {0, "false  false", {}});
+        row("tab", {0, "false\tfalse", {}});
+        row("extra-field", {0, "false false true", {}});
+        row("extra-line", {0, "false false\ntrue false\n", {}});
+        row("extra-newline", {0, "false false\n\n", {}});
+        row("lone-cr", {0, "false false\r", {}});
+        row("wrong-case", {0, "False false", {}});
+        row("invalid-flag", {0, "false falsehood", {}});
+        row("running", {0, "true false", {}}, WipeOutcome::Running);
+        row("paused", {0, "true true\n", {}}, WipeOutcome::Running);
+        row("paused-only", {0, "false true\r\n", {}}, WipeOutcome::Running);
+
+        row("other-object", {1, {}, missing + "-old"});
+        row("wrong-kind", {1, {}, "No such image: " + name});
+        row("earlier-missing", {1, {}, missing + "\nconnection lost\n"});
+        row("missing-with-state", {1, "false false\n", missing});
+        row("missing-with-partial-output", {1, "false", missing});
+        row("missing-on-success", {0, {}, missing});
+        row("missing-on-timeout", {124, {}, missing});
+        row("silent-failure", {1, {}, {}});
+
+        row("stopped", {0, "false false", {}}, WipeOutcome::Wiped);
+        row("stopped-lf", {0, "false false\n", {}}, WipeOutcome::Wiped);
+        row("stopped-crlf", {0, "false false\r\n", {}}, WipeOutcome::Wiped);
+        row("missing-container", {1, {}, "No such container"}, WipeOutcome::Wiped);
+        row("missing-object", {1, {}, missing}, WipeOutcome::Wiped);
+        row("named-container", {1, " \t\r\n", "warning\nError response from daemon: "
+                                                "No such container: " + name + "\r\n"},
+            WipeOutcome::Wiped);
+        row("removal-failed", {0, "false false", {}}, WipeOutcome::RemovalFailed);
+    }
+
+    void wipeDataDirRequiresConfirmedStopOrAbsence() {
+        QFETCH(ProcResult, probe);
+        QFETCH(WipeOutcome, expected);
+        FakeSpawner sp;
+        sp.sleepInspectResult = probe;
+        sp.runOk = expected != WipeOutcome::RemovalFailed;
+        const auto rc = resolve(withDataDir(QStringLiteral("/data/test")), Backend::Bare);
+        const StepResult r = wipeDataDir(sp, rc, {});
+        QCOMPARE(countCalls(sp, "docker inspect -f"), 1);
+        const bool attempted = expected == WipeOutcome::Wiped || expected == WipeOutcome::RemovalFailed;
+        QCOMPARE(countCalls(sp, "docker run"), attempted ? 1 : 0);
+        QCOMPARE(r.ok, expected == WipeOutcome::Wiped);
+        QVERIFY(!r.detail.isEmpty());
+        if (expected == WipeOutcome::Running) {
+            QCOMPARE(r.detail, QStringLiteral("%1 is still running — stop it before wiping its data")
+                                   .arg(rc.containerName));
+        } else if (expected == WipeOutcome::Unreadable) {
+            QVERIFY(r.detail.contains("Could not read the device's state. Nothing was removed."));
+            QCOMPARE(r.stderrTail, probe.stderrTail);
+            if (!probe.stderrTail.isEmpty()) QVERIFY(r.detail.contains(probe.stderrTail.trimmed()));
+        }
+    }
+
     void wipeDataDirRefusesWhileTheContainerRuns() {
         FakeSpawner sp;
         sp.containerRunning = true;
@@ -5430,6 +5763,96 @@ exit "$CPU_RC"
         ctx.rc.dataDir = QString();
         QVERIFY(!wipeDataDir(sp, ctx.rc, {}).ok);
         QVERIFY(!hasCall(sp, "docker run"));
+    }
+
+    void wipeDataDirChecksRemovalResult() {
+        struct WipeSpawner : FakeSpawner {
+            ProcResult reply;
+            std::function<void(QString)> runPayload;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (argv.mid(0, 2) != QStringList{"docker", "run"})
+                    return FakeSpawner::run(argv, env, log);
+                if (runPayload) runPayload(argv.last());
+                return reply;
+            }
+        } sp;
+        sp.containerRunning = false;
+        const auto rc = resolve(withDataDir(QStringLiteral("/data/test")), Backend::Bare);
+
+#ifndef Q_OS_WIN
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir tmp(QDir(cache).filePath("wipe-XXXXXX"));
+        QVERIFY(tmp.isValid());
+        QVERIFY(!tmp.path().isEmpty() && tmp.path().contains("qttest"));
+        QString mount = tmp.filePath("profile's data");
+        const QDir target(mount);
+        QVERIFY(QDir().mkdir(target.path()));
+        for (const QString &name : QStringList{"plain", ".hidden", "..hidden"}) {
+            writeEmpty(target.filePath(name));
+            const QString subdir = name + "-dir";
+            QVERIFY(target.mkdir(subdir));
+            writeEmpty(target.filePath(subdir + "/child"));
+        }
+        writeEmpty(target.filePath("..."));
+        writeEmpty(target.filePath("-name with\na newline"));
+        const QString outside = tmp.filePath("outside");
+        QVERIFY(QDir().mkdir(outside));
+        const QString sentinel = outside + "/sentinel.apk";
+        QVERIFY(writeFakeApk(sentinel, "keep"));
+        QVERIFY(QFile::link(outside, target.filePath("..link")));
+        const QStringList before = exportEntries(target.path());
+
+        // Only run the container's shell command, with every mount reference redirected.
+        QString searchPath = tmp.path();
+        int runs = 0;
+        sp.runPayload = [&](QString payload) {
+            QVERIFY(!mount.isEmpty() && mount.contains("qttest"));
+            QVERIFY(payload.contains("/wipe/target"));
+            payload.replace("/wipe/target", shellQuote(mount));
+            QVERIFY(!payload.contains("/wipe/target"));
+            sp.reply = RealSpawner().run({"/bin/sh", "-c", payload}, {{"PATH", searchPath}}, {});
+            ++runs;
+        };
+        writeExec(tmp.filePath("rm"), "#!/bin/sh\necho 'rm: read-only file system' >&2\nexit 1\n");
+        const StepResult failed = wipeDataDir(sp, rc, {});
+        QCOMPARE(runs, 1);
+        QVERIFY(!failed.ok);
+        QCOMPARE(failed.stderrTail, QStringLiteral("rm: read-only file system"));
+        QVERIFY(failed.detail.contains(failed.stderrTail));
+        QVERIFY(failed.detail.contains(rc.dataDir));
+        QVERIFY(failed.detail.contains("data may be left behind"));
+        QCOMPARE(exportEntries(target.path()), before);
+        QVERIFY(QFileInfo::exists(target.filePath("..hidden-dir/child")));
+
+        searchPath = QStringLiteral("/bin:/usr/bin");
+        for (int i = 0; i < 2; ++i) {  // The second wipe sees an empty directory.
+            const StepResult result = wipeDataDir(sp, rc, {});
+            QCOMPARE(runs, i + 2);
+            QVERIFY2(result.ok, qPrintable(result.detail));
+            QVERIFY(target.exists());
+            QCOMPARE(exportEntries(target.path()), QStringList{});
+            QCOMPARE(apkBytes(sentinel), QByteArray("keep"));
+        }
+
+        // A bad mount must not be mistaken for an empty directory or followed into another tree.
+        const QString link = tmp.filePath("link");
+        QVERIFY(QFile::link(outside, link));
+        for (const QString &invalid : {tmp.filePath("missing"), sentinel, link}) {
+            mount = invalid;
+            QVERIFY2(!wipeDataDir(sp, rc, {}).ok, qPrintable(mount));
+            QCOMPARE(apkBytes(sentinel), QByteArray("keep"));
+        }
+        sp.runPayload = {};
+#endif
+
+        sp.reply = {124, "partial output", {}};
+        const StepResult timeout = wipeDataDir(sp, rc, {});
+        QVERIFY(!timeout.ok);
+        QVERIFY(timeout.detail.contains(rc.dataDir));
+        QVERIFY(timeout.detail.contains("data may be left behind"));
     }
 
     // ── bd remora-gcu: docker plants a directory where the venus build.prop belongs ──
@@ -6477,6 +6900,157 @@ exit "$CPU_RC"
         return cfg;
     }
 
+    void smartConnectRejectsInconclusiveInspect_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("probe");
+        QTest::addColumn<bool>("extra");
+
+        const QString id = smartImageId();
+        const QString record = QStringLiteral("true %1 c2=androidboot.use_remora_c2=1\n"
+                                              "binds=devs=\nnets=bridge= \n").arg(id);
+        const QString full = record + id + '\n';
+        for (const Backend b : deployTargets()) {
+            const auto rc = resolve(withGuest(), b);
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProcResult &result, bool extra = false) {
+                QTest::newRow(prefix + name) << b << result << extra;
+            };
+            row("timeout", {124, {}, "Timed out"});
+            row("ssh", {255, {}, "Connection closed"});
+            row("timeout-with-miss", {124, record, "No such image"});
+            row("ssh-with-miss", {255, {}, "No such container"});
+            row("zero-with-miss", {0, {}, "No such container"});
+            row("shell-error", {127, {}, "No such object"});
+            row("daemon", {1, {}, "Cannot connect to the Docker daemon"});
+            row("tag-lookup-error", {1, record, "Cannot connect to the Docker daemon"});
+            row("failed-after-output", {1, full, "read failed\nconnection reset"});
+            row("file", {1, {}, "No such file or directory"});
+            row("host", {1, {}, "no such host"});
+            row("other-container", {1, {}, "No such object: " + rc.containerName + "-old"});
+            row("other-tag", {1, record, "No such image: " + rc.imageTag + "-old"});
+            row("different-error", {1, {}, "No such container: " + rc.containerName + "\nno such host"});
+            row("empty", {0, {}, {}});
+            row("header-only", {0, "true " + id, {}});
+            row("missing-tag", {0, record, {}});
+            row("tag-on-nets-line", {0, record.chopped(1) + id, {}});
+            row("partial-tag", {0, record + id.chopped(1), {}});
+            row("trailing-line", {0, full + "unexpected\n", {}});
+            row("invalid-state", {0, "un" + full, {}});
+            row("missing-container-id", {0, QString(full).remove(5, id.size()), {}});
+            for (const char *section : {"c2=", "binds=", "devs=", "nets="}) {
+                QString incomplete = full;
+                incomplete.remove(incomplete.indexOf(QLatin1String(section)), qstrlen(section));
+                row(QByteArray("missing-") + section, {0, incomplete, {}});
+            }
+            row("extra-lost", {255, {}, "Connection lost"}, true);
+            row("extra-no-tag", {0, record, {}}, true);
+            row("extra-tag-error", {1, record, "Connection reset"}, true);
+            row("extra-partial-with-miss", {1, "true " + id, "No such image"}, true);
+        }
+    }
+
+    void smartConnectRejectsInconclusiveInspect() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, probe);
+        QFETCH(bool, extra);
+        const auto cfg = extra ? appWindowProfile() : withGuest();
+        FakeSpawner sp;
+        // If Smart Connect falls through, the next inventory authorizes replacing our own device.
+        const QString holder = resolve(cfg, backend).containerName + '\n';
+        (backend == Backend::Bare ? sp.localPs : sp.guestPs) = holder;
+        sp.smartInspectResult = probe;
+        RecordingSink sink;
+        const bool ok = smartRun(backend, cfg, sink, sp, std::nullopt, {}, {}, extra);
+        QVERIFY(!hasCall(sp, "docker rm"));
+        QVERIFY(!hasCall(sp, "docker run"));
+        QVERIFY(!hasCall(sp, "docker ps"));
+        QVERIFY(!hasCall(sp, "mirror -s"));
+        QVERIFY(!ok);
+        QCOMPARE(sink.of("preflight"), StepState::Failed);
+        QCOMPARE(sink.failureStderr, probe.stderrTail);
+        QVERIFY(sink.details.join(' ').contains(
+            QStringLiteral("Could not read the device's state. Nothing was changed.")));
+        QCOMPARE(countCalls(sp, "&& docker image inspect"), 1);
+    }
+
+    static RemoraConfig untaggedImageProfile(bool extra = false) {
+        auto cfg = extra ? appWindowProfile() : withGuest();
+        cfg.image.imageTag = QStringLiteral("custom");
+        return cfg;
+    }
+
+    void smartConnectDeploysOnConfirmedAbsence_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("probe");
+        QTest::addColumn<bool>("running");
+        QTest::addColumn<bool>("extra");
+
+        // Empty ranges in the inspect template print no newline between adjacent sections.
+        const QString fields = QStringLiteral(" %1 c2=binds=devs=\nnets=\n").arg(smartImageId());
+        const QString record = "true" + fields;
+        for (const Backend b : deployTargets()) {
+            const auto rc = resolve(untaggedImageProfile(), b);
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProcResult &result, bool running,
+                                 bool extra = false) {
+                QTest::newRow(prefix + name) << b << result << running << extra;
+            };
+            row("container", {1, {}, "Error: no such container: " + rc.containerName}, false);
+            row("object", {1, "\n", "Error: No such object: " + rc.containerName}, false);
+            const ProcResult missingTag{1, record,
+                                        "Error response from daemon: NO SUCH IMAGE: " + rc.imageTag};
+            row("image", missingTag, true);
+            row("image-object", {1, record, "No such object: " + rc.imageTag}, true);
+            row("implicit-latest", {1, record, "No such image: " + rc.imageTag + ":latest"}, true);
+            const ProcResult stopped{0, "false" + fields + smartImageId() + '\n', {}};
+            row("stopped", stopped, false);
+            row("extra-stopped", stopped, false, true);
+            row("extra-missing-tag", missingTag, true, true);
+            row("extra-stale", {0, record + smartImageId(true), {}}, true, true);
+        }
+    }
+
+    void smartConnectDeploysOnConfirmedAbsence() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, probe);
+        QFETCH(bool, running);
+        QFETCH(bool, extra);
+        const auto cfg = untaggedImageProfile(extra);
+        FakeSpawner sp;
+        sp.containerRunning = running;
+        if (running) {
+            const QString holder = resolve(cfg, backend).containerName + '\n';
+            (backend == Backend::Bare ? sp.localPs : sp.guestPs) = holder;
+        }
+        sp.smartInspectResult = probe;
+        RecordingSink sink;
+        QVERIFY(smartRun(backend, cfg, sink, sp, std::nullopt, {}, {}, extra));
+        QCOMPARE(countCalls(sp, "c2={{range .Args}}"), 1);
+        const bool reconnect = extra && running;
+        QCOMPARE(sink.of("provision"), reconnect ? StepState::Pending : StepState::Ok);
+        QCOMPARE(hasCall(sp, "docker run"), !reconnect);
+        if (reconnect) {
+            QVERIFY(!hasCall(sp, "docker rm"));
+            QVERIFY(!hasCall(sp, "docker ps"));
+        }
+        QVERIFY(hasCall(sp, "mirror -s"));
+    }
+
+    void smartConnectExplainsPlaceholderImage() {
+        for (const Backend b : deployTargets()) {
+            auto cfg = withGuest();
+            cfg.image.androidVersion = 99;
+            FakeSpawner sp;
+            RecordingSink sink;
+            QVERIFY(!smartRun(b, cfg, sink, sp));
+            QCOMPARE(sink.of("ensure-image"), StepState::Failed);
+            QVERIFY(sink.details.join(' ').contains("Build from source"));
+            QVERIFY(!hasCall(sp, "(no pre-built image"));
+            QVERIFY(!hasCall(sp, "docker rm"));
+            QVERIFY(!hasCall(sp, "docker run"));
+        }
+    }
+
     void smartConnectNeverRedeploysForAnAppWindow() {
         FakeSpawner sp;
         sp.probeGpuMode = QStringLiteral("guest");  // remote resolves guest
@@ -6905,6 +7479,109 @@ exit "$CPU_RC"
         QVERIFY(smartRun(Backend::Remote, withGuest(), sink, sp));
         QVERIFY(hasCall(sp, "docker run"));  // full deploy chain ran first
         QVERIFY(hasCall(sp, "mirror -s"));
+    }
+
+    void connectRejectsInconclusiveState_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("probe");
+        QTest::addColumn<ConnectOutcome>("expected");
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProcResult &result,
+                                 ConnectOutcome expected = ConnectOutcome::Unreadable) {
+                QTest::newRow(prefix + name) << b << result << expected;
+            };
+            row("daemon", {1, {}, "Cannot connect to the Docker daemon"});
+            row("ssh", {255, {}, "Connection closed"});
+            row("silent-failure", {1, {}, {}});
+            row("failed-stopped", {1, "false false\n", "inspect failed"});
+            row("failed-paused", {1, "true true\n", "read failed\nconnection reset\n"});
+            row("ssh-after-output", {255, "true false\n", "Connection lost"});
+            row("timeout-after-output", {124, "true true\r\n", "Timed out"});
+            row("empty", {0, {}, {}});
+            row("whitespace", {0, " \t\r\n", {}});
+            row("truncated", {0, "true", "incomplete reply"});
+            row("truncated-stopped", {0, "false", {}});
+            row("split-fields", {0, "true\ntrue\n", {}});
+            row("leading-space", {0, " true true", {}});
+            row("trailing-space", {0, "true false \n", {}});
+            row("double-space", {0, "true  true", {}});
+            row("tab", {0, "true\tfalse", {}});
+            row("extra-field", {0, "true true false", {}});
+            row("extra-record", {0, "true false\nfalse false\n", {}});
+            row("banner", {0, "banner\ntrue false\n", {}});
+            row("extra-newline", {0, "true true\n\n", {}});
+            row("lone-cr", {0, "true false\r", {}});
+            row("wrong-case", {0, "TRUE false", {}});
+            row("invalid-running", {0, "untrue true", {}});
+            row("invalid-paused", {0, "true falsehood", {}});
+            row("invalid-stopped", {0, "false unknown", {}});
+
+            const QString name = resolve(withGuest(), b).containerName;
+            const QString missing = QStringLiteral("Error: No such object: ") + name;
+            row("other-container", {1, {}, missing + "-old"});
+            row("wrong-kind", {1, {}, "No such image: " + name});
+            row("earlier-missing", {1, {}, missing + "\nconnection lost\n"});
+            row("missing-with-state", {1, "false false\n", missing});
+            row("missing-with-partial-output", {1, "true", missing});
+            row("missing-on-success", {0, {}, missing});
+            row("missing-on-timeout", {124, {}, missing});
+            row("missing-on-ssh-failure", {255, {}, missing});
+
+            row("missing", {1, {}, missing}, ConnectOutcome::Down);
+            row("missing-container",
+                {1, "\n", "Error response from daemon: No such container: " + name + "\r\n"},
+                ConnectOutcome::Down);
+            row("stopped", {0, "false false\n", {}}, ConnectOutcome::Down);
+            row("stopped-paused", {0, "false true\r\n", {}}, ConnectOutcome::Down);
+            row("running", {0, "true false", {}}, ConnectOutcome::Running);
+            row("running-lf", {0, "true false\n", {}}, ConnectOutcome::Running);
+            row("paused-crlf", {0, "true true\r\n", {}}, ConnectOutcome::Paused);
+        }
+    }
+
+    void connectRejectsInconclusiveState() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, probe);
+        QFETCH(ConnectOutcome, expected);
+        auto cfg = withGuest();
+        cfg.integration.sharedFolders = {QStringLiteral("/srv/media")};
+        const auto ctx = makeContext(cfg, backend);
+        FakeSpawner sp;
+        sp.sleepInspectResult = probe;
+        RecordingSink sink;
+        const StepResult r = doConnect(sp, ctx, sink, 5, 0, 0, 1);
+        const bool wake = expected == ConnectOutcome::Paused;
+        const bool running = wake || expected == ConnectOutcome::Running;
+        QCOMPARE(countCalls(sp, "{{.State.Running}} {{.State.Paused}}"), 1);
+        QCOMPARE(countCalls(sp, "docker unpause "), wake ? 1 : 0);
+        QCOMPARE(hasCall(sp, "chgrp 1023 "), running);
+        QCOMPARE(spawnsProgram(sp, "adb"), running);
+        QCOMPARE(r.ok, running);
+        if (running) {
+            QVERIFY(hasCall(sp, "adb connect "));
+            if (wake) {
+                const QString cmd = QStringLiteral("docker unpause ") + ctx.rc.containerName;
+                const auto unpause = sp.calls.indexOf(
+                    backend == Backend::Bare ? cmd : Spawner::sshArgv(ctx.guest, cmd).join(' '));
+                const auto adb = sp.calls.indexOf(QRegularExpression(QStringLiteral("^adb .*")));
+                QVERIFY(unpause >= 0 && unpause < adb);
+            }
+            return;
+        }
+        QVERIFY(sp.calls.last().contains("{{.State.Running}} {{.State.Paused}}"));
+        QCOMPARE(r.stderrTail, probe.stderrTail);
+        if (expected == ConnectOutcome::Unreadable) {
+            QCOMPARE(r.detail,
+                     QStringLiteral("Could not read the device's state (docker inspect failed)."));
+        } else {
+            const QString where = backend == Backend::Bare ? QString()
+                                                           : QStringLiteral(" on %1").arg(ctx.guest);
+            QCOMPARE(r.detail,
+                     QStringLiteral("container %1 is not running%2 — it exited or was removed; "
+                                    "Connect again to redeploy it")
+                         .arg(ctx.rc.containerName, where));
+        }
     }
 
     // Connect against a stopped/removed container must fail fast with "use Start", not burn the

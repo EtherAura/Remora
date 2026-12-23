@@ -632,6 +632,25 @@ private slots:
         QVERIFY(!stalePifProfile(QStringLiteral("{\"SECURITY_PATCH\":\"2026-01-30\"}"), today).has_value());
     }
 
+    void pifStalenessCountsMonthEndByDay() {
+        // A patch on the 31st is five whole months old on the 30th and six on the 31st.
+        const QString json = QStringLiteral("{\"SECURITY_PATCH\":\"2026-01-31\"}");
+        QVERIFY(!stalePifProfile(json, QDate(2026, 7, 30)).has_value());
+
+        const auto stale = stalePifProfile(json, QDate(2026, 7, 31));
+        QVERIFY(stale.has_value());
+        QCOMPARE(stale->monthsOld, 6);
+        QCOMPARE(stale->securityPatch, QStringLiteral("2026-01-31"));
+    }
+
+    void pifStalenessIsSilentOnFutureDates() {
+        // A patch after `today` counts negative months: not old, and not undatable either. The
+        // second is a whole year ahead, so losing the sign would report it.
+        const QDate today(2026, 7, 29);
+        QVERIFY(!stalePifProfile(QStringLiteral("{\"SECURITY_PATCH\":\"2026-08-05\"}"), today).has_value());
+        QVERIFY(!stalePifProfile(QStringLiteral("{\"SECURITY_PATCH\":\"2027-07-29\"}"), today).has_value());
+    }
+
     void pifStalenessHonorsCustomCutoff() {
         const QDate today = QDate::fromString(QStringLiteral("2026-02-15"), Qt::ISODate);
         auto json = [](const QString &patch) {
@@ -679,6 +698,9 @@ private slots:
         QTest::newRow("date with embedded newline")
             << QStringLiteral(R"({"SECURITY_PATCH":"2025-04\n-05"})")
             << QStringLiteral("2025-04\n-05");
+        QTest::newRow("date with surrounding spaces")
+            << QStringLiteral(R"({"SECURITY_PATCH":" 2025-04-05 "})")
+            << QStringLiteral(" 2025-04-05 ");
     }
 
     void pifStalenessReportsUnusablePatchDates() {

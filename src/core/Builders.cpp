@@ -414,13 +414,14 @@ QStringList buildBootArgs(const ResolvedConfig &cfg) {
     // anti-stale-bake: the gpu_node token is absent entirely unless a live node was resolved.
     if (cfg.gpuNode.has_value())
         a << QStringLiteral("androidboot.remora_gpu_node=%1").arg(*cfg.gpuNode);
-    // gralloc HAL override. Absent → gpu_config.sh's own default (gbm) applies, which is correct
-    // for every driver except xe; see resolveHostGpu() for why xe gets minigbm_intel.
+    // gralloc HAL override. Absent → gpu_config.sh's own host-mode default (gbm) applies; on a
+    // mesa_source image the script turns gbm, and cros, into minigbm_gbm_mesa. See
+    // resolveHostGpu() for why xe gets minigbm_intel and amdgpu gets cros.
     if (cfg.gralloc.has_value())
         a << QStringLiteral("androidboot.remora_gralloc=%1").arg(*cfg.gralloc);
     // Composer HAL selection (bd remora-emoe). Emitted only when asked for: unset means the image
-    // picks, and the image picks the inherited prebuilt. Both HALs are installed, so this switches
-    // which one hw_get_module loads without touching the image.
+    // picks, and gpu_config.sh picks Remora's own HAL (remora) in both GPU modes. The closed
+    // prebuilt has left the image, so no other composer is installed and any other name finds none.
     if (cfg.hwcomposer.has_value())
         a << QStringLiteral("androidboot.remora_hwc=%1").arg(*cfg.hwcomposer);
     // Vulkan ICD (bd remora-xqt1). The shim sets ro.hardware.vulkan from this directly, the way

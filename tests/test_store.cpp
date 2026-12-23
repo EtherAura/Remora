@@ -1813,6 +1813,90 @@ private slots:
         QCOMPARE(y.gpu.unrecognisedMode, std::optional<QString>(QStringLiteral("hots")));
     }
 
+    void unquotedCommaGpuModeIsInvalid_data() {
+        QTest::addColumn<QByteArray>("defaultsMode");
+        QTest::addColumn<QByteArray>("instanceMode");
+        QTest::addColumn<std::optional<GpuMode>>("expectedMode");
+        QTest::addColumn<std::optional<QString>>("expectedDiagnostic");
+
+        const QByteArray comma("host,guest");
+        const std::optional<QString> invalid = QStringLiteral("host,guest");
+        const std::optional<QString> noDiagnostic;
+        const std::optional<GpuMode> noMode, host = GpuMode::Host, guest = GpuMode::Guest;
+        QTest::newRow("instance-only") << QByteArray() << comma << noMode << invalid;
+        QTest::newRow("instance-over-host") << QByteArray("host") << comma << host << invalid;
+        QTest::newRow("valid-override") << comma << QByteArray("guest") << guest << noDiagnostic;
+        QTest::newRow("blank-over-host") << QByteArray("host") << QByteArray("") << host << noDiagnostic;
+        QTest::newRow("blank-over-invalid") << comma << QByteArray("") << noMode << invalid;
+        QTest::newRow("inherited") << comma << QByteArray() << noMode << invalid;
+        QTest::newRow("space-after-comma")
+            << QByteArray("host, guest") << QByteArray() << noMode << invalid;
+        QTest::newRow("empty-last-item")
+            << QByteArray() << QByteArray("host,") << noMode
+            << std::optional<QString>(QStringLiteral("host,"));
+        QTest::newRow("embedded-newline")
+            << QByteArray() << QByteArray("host,guest\\nextra") << noMode
+            << std::optional<QString>(QStringLiteral("host,guest\nextra"));
+    }
+
+    void unquotedCommaGpuModeIsInvalid() {
+        QFETCH(QByteArray, defaultsMode);
+        QFETCH(QByteArray, instanceMode);
+        QFETCH(std::optional<GpuMode>, expectedMode);
+        QFETCH(std::optional<QString>, expectedDiagnostic);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString name = QStringLiteral("x");
+        const QString defaultsKey = QStringLiteral("Defaults/gpu_mode");
+        const QString modeKey = QStringLiteral("Instance-x/gpu_mode");
+        // setValue would quote the comma. A null byte array omits the key, an empty one writes it.
+        QByteArray ini;
+        if (!defaultsMode.isNull()) ini += "[Defaults]\ngpu_mode=" + defaultsMode + '\n';
+        ini += "[Instance-x]\nwidth=1024\n";
+        if (!instanceMode.isNull()) ini += "gpu_mode=" + instanceMode + '\n';
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(file.write(ini), ini.size());
+        QVERIFY(file.flush());
+        file.close();
+
+        QVariant defaults, instance;
+        {
+            const QSettings s(path, QSettings::IniFormat);
+            defaults = s.value(defaultsKey);
+            instance = s.value(modeKey);
+            if (defaultsMode.contains(','))
+                QCOMPARE(defaults.typeId(), QMetaType::QStringList);
+            if (instanceMode.contains(','))
+                QCOMPARE(instance.typeId(), QMetaType::QStringList);
+            QCOMPARE(s.contains(modeKey), !instanceMode.isNull());
+            if (instanceMode.isEmpty()) QVERIFY(instance.toString().isEmpty());
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+
+        RemoraConfig loaded = loadInstance(path, name);
+        QCOMPARE(loaded.gpu.unrecognisedMode, expectedDiagnostic);
+        QCOMPARE(loaded.gpu.mode, expectedMode);
+        QCOMPARE(loaded.display.width, std::optional<int>(1024));
+        loaded.display.width = 1280;
+        saveInstance(path, name, loaded);
+        {
+            const QSettings s(path, QSettings::IniFormat);
+            QCOMPARE(s.value(defaultsKey), defaults);
+            if (expectedDiagnostic) {
+                QCOMPARE(s.contains(modeKey), !instanceMode.isNull());
+                QCOMPARE(s.value(modeKey), instance);
+            }
+            QCOMPARE(s.status(), QSettings::NoError);
+        }
+        const RemoraConfig reloaded = loadInstance(path, name);
+        QCOMPARE(reloaded.display.width, std::optional<int>(1280));
+        QCOMPARE(reloaded.gpu.unrecognisedMode, expectedDiagnostic);
+        QCOMPARE(reloaded.gpu.mode, expectedMode);
+    }
+
     void resaveInstanceGpuMode_data() {
         QTest::addColumn<QString>("defaultsMode");
         QTest::addColumn<QString>("instanceMode");
@@ -2981,7 +3065,7 @@ private slots:
             s.setValue("Defaults/fps", 60);
             s.sync();
         }
-        deleteInstance(path, QStringLiteral("a"));
+        QVERIFY(deleteInstance(path, QStringLiteral("a")));
 
         QCOMPARE(listInstances(path), QStringList{QStringLiteral("b")});
         QSettings s(path, QSettings::IniFormat);
@@ -2995,6 +3079,18 @@ private slots:
         s.endGroup();
         s.beginGroup(QStringLiteral("Defaults"));
         QCOMPARE(s.childKeys(), QStringList{QStringLiteral("fps")});
+    }
+
+    void deleteInstanceReportsFailedSync() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        // The file itself fits, but QSettings cannot append ".lock" to a 255-byte filename.
+        const QString path = dir.filePath(QString(255, QLatin1Char('s')));
+        const QByteArray before = "[Instance-p]\nwidth=720\n";
+        write(path, before);
+        QCOMPARE(listInstances(path), QStringList{QStringLiteral("p")});
+        QVERIFY(!deleteInstance(path, QStringLiteral("p")));
+        QCOMPARE(read(path), before);
     }
 
     // ─── service --remove: the unit-removal adapter against a fake manager ───
@@ -3357,6 +3453,75 @@ private slots:
         QVERIFY(r.units.removed.isEmpty());
         QCOMPARE(listInstances(path), QStringList{QStringLiteral("other")});
         expectUnrelatedIntact(path, unitDir);
+    }
+
+    void deleteProfileReportsSettingsFailure_data() {
+        QTest::addColumn<bool>("withUnits");
+        QTest::newRow("units and drop-ins removed") << true;
+        QTest::newRow("no units to remove") << false;
+    }
+    void deleteProfileReportsSettingsFailure() {
+        QFETCH(bool, withUnits);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString backup = dir.filePath(QStringLiteral("original"));
+        const QString unitDir = dir.filePath(QStringLiteral("units"));
+        const QString profile = QStringLiteral("p");
+        seedProfiles(path, unitDir);
+        const QByteArray before = read(path);
+        QVERIFY(!before.isEmpty());
+
+        FakeManager m;
+        m.allPresent(profile);
+        QStringList expected;
+        if (withUnits) {
+            for (const QString &unit : serviceUnitNames(profile)) {
+                const QString file = unitDir + '/' + unit;
+                expected << file << file + QStringLiteral(".d");
+            }
+            QCOMPARE(expected.size(), 6);
+        } else {
+            QVERIFY(removeServiceUnits(unitDir, profile, m.runner()).ok);
+            m.absent(profile);
+            m.calls.clear();
+        }
+
+        const ProfileDeletionResult r = deleteProfileAndServices(
+            path, unitDir, profile, m.runner(), [&](const QString &name) {
+                QCOMPARE(name, profile);
+                QVERIFY(m.ran(QStringLiteral("daemon-reload"), {}));
+                for (const QString &file : expected) QVERIFY(!QFileInfo::exists(file));
+                QVERIFY(QFile::rename(path, backup));
+                QVERIFY(QDir().mkdir(path));
+            });
+        QVERIFY(QFileInfo(path).isDir());
+        QVERIFY(!r.deleted);
+        QVERIFY(r.units.ok);
+        QCOMPARE(r.units.removed, expected);
+        QString error = QStringLiteral("Could not remove the settings for profile 'p'.");
+        if (withUnits)
+            error += QStringLiteral("\nAlready removed (not restored):\n") + expected.join('\n');
+        QCOMPARE(r.error, error);
+        QCOMPARE(read(backup), before);
+        QCOMPARE(QSettings(backup, QSettings::IniFormat).value("Instance-p/width").toInt(), 720);
+        expectUnrelatedIntact(backup, unitDir);
+
+        QVERIFY(QDir().rmdir(path));
+        QVERIFY(QFile::rename(backup, path));
+        m.absent(profile);
+        const auto retry = deleteProfileAndServices(
+            path, unitDir, profile, m.runner(), [&](const QString &) {
+                QCOMPARE(read(path), before);
+            });
+        QVERIFY2(retry.deleted, qPrintable(retry.error));
+        QVERIFY(retry.error.isEmpty());
+        QVERIFY(retry.units.removed.isEmpty());
+        // Read the saved bytes at a fresh path, outside QSettings' cache for the failed write.
+        const QString saved = dir.filePath(QStringLiteral("saved"));
+        QVERIFY(QFile::copy(path, saved));
+        QCOMPARE(listInstances(saved), QStringList{QStringLiteral("other")});
+        expectUnrelatedIntact(saved, unitDir);
     }
 
     // Any cleanup failure keeps the profile, skips the menu step and explains itself.

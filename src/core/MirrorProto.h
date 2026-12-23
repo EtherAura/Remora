@@ -254,6 +254,9 @@ QString agentVersionRefusal(const AgentHello &hello);
 // role, u8 kind, u16-prefixed UTF-8 "key=value\n" block. Length-prefixed, so values carry none of
 // a command line's escaping limits. The block is cut to 0xFFFF bytes on a line boundary: the first
 // line that would cross the limit is dropped, and every line after it.
+// A param containing '\n' or '\r' is dropped whole, never split: the reader splits the block on
+// line breaks, so a value carrying one would arrive as an extra option nobody asked for. A param
+// dropped for this does not count towards the limit, and the params after it are still sent.
 QByteArray agentSessionRequest(SessionKind kind, const QStringList &params);
 // role, u32 sessionId — binds a second connection to that session's video stream.
 QByteArray agentVideoAttach(quint32 sessionId);

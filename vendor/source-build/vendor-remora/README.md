@@ -13,7 +13,7 @@ namespace rather than an adaptation of it.
 |---|---|
 | `remora.common.rc` | what init does differently in a container: device-node modes, the `/data` overlay, masking `/proc/vmallocinfo` and `/sys/power/state`, memfd, densities |
 | `gpu_config.sh` | which render node, gralloc, composer and EGL/Vulkan drivers the image uses (runs at early boot, before SurfaceFlinger) |
-| `remora.props.rc` | the two boot properties that must be *derived* from a `ro.boot.remora_*` value rather than read as one: `ro.sf.lcd_density` and `ro.hardware.vulkan` |
+| `remora.props.rc` | the two boot properties that must be *derived* from a `ro.boot.remora_*` value rather than read as one: `ro.sf.lcd_density` and `ro.hardware.vulkan`. Also two early-init mount guards: a private file over the host kernel's `/proc/sysrq-trigger`, always, and the container's own apps `memory.pressure` over `/proc/pressure/memory`, only when its cgroup v2 and pressure checks pass |
 | `remora.c2.rc`, `remora.c2.sh` | switch on the Codec2 pipeline when `ro.boot.use_remora_c2=1` — and only when the kernel offers a DMA heap the C2 buffer pool can use |
 | `post-fs-data.remora.sh` | memfd fallback when the container has no ashmem node |
 | `binder_alloc/` | `remora_binder_alloc`: creates the binder, hwbinder and vndbinder nodes in the container's empty binderfs |
@@ -32,10 +32,10 @@ patch fails to re-apply.
 
 Nothing in the image reads a boot property under any other name: `hwcomposer.remora` and
 everything else here read `ro.boot.remora_*` themselves, so no key is mapped onto another
-namespace. What `remora.props.rc` does is set a *different* property from the one it matches on:
-`lcd_density` has to be set in the same early-init action (a setprop in one early-init action
-cannot arm another), and the Vulkan ICD is a per-deploy fact, so it arrives as a boot arg and
-lands here.
+namespace. What the property stanzas in `remora.props.rc` do is set a *different* property from the
+one they match on: `lcd_density` has to be set in the same early-init action (a setprop in one
+early-init action cannot arm another), and the Vulkan ICD is a per-deploy fact, so it arrives as a
+boot arg and lands here.
 
 **It must stay byte-identical to `vendor/container-scripts/remora.props.rc`**, which Remora
 bind-mounts into `/vendor/etc/init` on every deploy — the mount shadows this baked copy, so a

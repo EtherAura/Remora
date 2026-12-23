@@ -739,6 +739,66 @@ private slots:
         QCOMPARE(consumed, w.size());
     }
 
+    // bd remora-f0ez. The reader splits the block on line breaks, so a value carrying one would
+    // arrive as an option of its own: the whole param is dropped, and only that param.
+    void agentSessionRequestDropsLineBreaks() {
+        const QString size = QStringLiteral("max_size=1920");
+        const QByteArray clean = agentSessionRequest(SessionKind::Mirror, {size});
+        QCOMPARE(clean, hex("00" "01" "000e") + "max_size=1920\n");
+
+        for (const char *br : {"\n", "\r", "\r\n"}) {
+            const QString b = QLatin1String(br);
+            const QStringList broken{
+                QStringLiteral("start_app=x") + b + QStringLiteral("video=false"),  // middle
+                QStringLiteral("start_app=x") + b,                                  // end
+                b + QStringLiteral("start_app=x"),                                  // start
+                b + QStringLiteral("video=false"),
+                QStringLiteral("start_app=") + b + b + QStringLiteral("video=false"),
+                QStringLiteral("start_app") + b + QStringLiteral("video=false"),  // in the key
+                b,
+            };
+            for (const QString &p : broken) {
+                const QByteArray req = agentSessionRequest(SessionKind::Mirror, {p, size});
+                int consumed = -1;
+                QString error;
+                const auto r = parseConnectionRequest(req, &consumed, &error);
+                QVERIFY(r);
+                QVERIFY(!r->options.contains(QStringLiteral("video")));
+                QVERIFY(!r->options.contains(QStringLiteral("start_app")));
+                QCOMPARE(r->options.value(QStringLiteral("max_size")), QStringLiteral("1920"));
+                QCOMPARE(r->options.size(), 1);
+                QCOMPARE(consumed, req.size());
+                QCOMPARE(req, clean);
+                // Its place in the list makes no difference, and alone it leaves an empty block.
+                QCOMPARE(agentSessionRequest(SessionKind::Mirror, {size, p}), clean);
+                QCOMPARE(agentSessionRequest(SessionKind::Mirror, {p}), hex("00" "01" "0000"));
+            }
+        }
+
+        // The way a value gets here from the command line.
+        ServerOptions o;
+        o.audio = true;
+        o.maxSize = 1920;
+        o.videoCodec = QStringLiteral("h264\nvideo=false");
+        o.videoEncoder = QStringLiteral("e\rvideo=false");
+        o.newDisplay = QStringLiteral("800x600\r\nvideo=false");
+        o.startApp = QStringLiteral("x\nvideo=false");
+        o.extraParams << QStringLiteral("a=b\nvideo=false");
+        QCOMPARE(agentSessionRequest(SessionKind::Mirror, agentSessionParams(o)), clean);
+
+        // With the u16 limit: a dropped param never reaches the length check, so one too long for
+        // the block does not stop it, and one that would fit takes no room from the next.
+        const QString tooLong = QStringLiteral("start_app=") + QString(0x10000, QLatin1Char('x'));
+        QCOMPARE(agentSessionRequest(SessionKind::Mirror, {tooLong, size}), hex("00" "01" "0000"));
+        QCOMPARE(agentSessionRequest(SessionKind::Mirror,
+                                     {tooLong + QStringLiteral("\nvideo=false"), size}),
+                 clean);
+        const QString fits = QStringLiteral("k=") + QString(0xFFFF - 3, QLatin1Char('z'));
+        QCOMPARE(agentSessionRequest(SessionKind::Mirror,
+                                     {QStringLiteral("start_app=x\nvideo=false"), fits}),
+                 agentSessionRequest(SessionKind::Mirror, {fits}));
+    }
+
     void agentSessionRequestGolden() {
         // role 0 (control), u8 kind, u16 length, then the "key=value\n" block — each line
         // NEWLINE-TERMINATED, so a one-param block ends with 0x0a too.

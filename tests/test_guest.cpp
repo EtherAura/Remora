@@ -156,6 +156,7 @@ public:
     QString qemuLogTail;
     LocalOs os = kLocalOs;
     bool hasSsh = true;
+    VirtualizationState virt;   // unknown, so a start does not depend on the machine running this
     int untimedHangMs = 1500;   // what an unbounded probe of a hung SSH session costs here
 
     // observed
@@ -163,6 +164,7 @@ public:
     QList<QStringList> qemuStarts;
     QList<int> probeTimeouts;
     int untimedProbes = 0;
+    int virtAsked = 0;
     std::vector<std::unique_ptr<FakeQmp>> monitors;
     std::function<void(int probes)> onProbe;  // after each probe, e.g. to let the guest die
     // A provisioning command (ssh-keygen, qemu-img) this answers with provisionRc, by default
@@ -253,6 +255,10 @@ public:
         return name == QLatin1String("ssh") && hasSsh ? QStringLiteral("C:/Windows/System32/OpenSSH/ssh.exe")
                                                        : QString();
     }
+    VirtualizationState virtualization() override {
+        ++virtAsked;
+        return virt;
+    }
 
     int probes() const { return untimedProbes + int(probeTimeouts.size()); }
     QStringList monitorCommands() const {
@@ -299,6 +305,12 @@ struct Log {
         for (const QString &l : lines)
             if (l.contains(text)) return true;
         return false;
+    }
+    QStringList steps() const {
+        QStringList s;
+        for (const QString &l : lines)
+            if (l.startsWith(QLatin1String("guest start: "))) s << l;
+        return s;
     }
 };
 
@@ -926,6 +938,232 @@ private slots:
             QStringLiteral("guest start: QEMU started: ok (already running, pid 7331)"),
             QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_),
             QStringLiteral("guest start: Docker reachable: ok")}));
+    }
+
+    // Windows that cannot run the guest on its hypervisor is told so before anything is made, by
+    // the step a start prints, and the Runners tab says the same. With both off the firmware is
+    // named: the Windows feature does nothing until that is changed.
+    void hypervisorThatIsOffNamesTheStep_data() {
+        QTest::addColumn<QString>("accel");
+        QTest::addColumn<int>("platform");
+        QTest::addColumn<int>("cpu");
+        QTest::addColumn<QString>("step");
+        QTest::addColumn<QString>("reason");
+        QTest::addColumn<QStringList>("before");  // the lines ahead of the failure
+        const int on = int(HostFact::On), off = int(HostFact::Off), unknown = int(HostFact::Unknown);
+        const QString whpx = QStringLiteral("whpx");
+        const QString platformStep = QStringLiteral("Hypervisor Platform on");
+        const QString cpuStep = QStringLiteral("CPU virtualization on");
+        const QString feature = QStringLiteral("Windows Hypervisor Platform (or, as administrator");
+        const QString firmware = QStringLiteral("Turn on Intel VT-x or AMD-V (often called SVM) in "
+                                                "the PC's firmware (BIOS/UEFI) settings");
+        const QString ssh = QStringLiteral("guest start: OpenSSH Client present: ok");
+        QTest::newRow("platform off") << whpx << off << on << platformStep << feature
+                                      << QStringList{ssh};
+        QTest::newRow("platform off, CPU unknown") << whpx << off << unknown << platformStep
+                                                   << feature << QStringList{ssh};
+        QTest::newRow("both off") << whpx << off << off << cpuStep << firmware << QStringList{ssh};
+        QTest::newRow("CPU off, platform unknown")
+            << whpx << unknown << off << cpuStep << firmware
+            << QStringList{ssh, QStringLiteral("guest start: Hypervisor Platform on: could not be "
+                                               "checked, going on")};
+        // What a profile that never mentions guest_accel resolves to, and an empty one.
+        QTest::newRow("auto") << QStringLiteral("auto") << off << on << platformStep << feature
+                              << QStringList{ssh};
+        QTest::newRow("empty") << QString() << off << off << cpuStep << firmware << QStringList{ssh};
+    }
+    void hypervisorThatIsOffNamesTheStep() {
+        QFETCH(QString, accel);
+        QFETCH(int, platform);
+        QFETCH(int, cpu);
+        QFETCH(QString, step);
+        QFETCH(QString, reason);
+        QFETCH(QStringList, before);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact(platform), HostFact(cpu)};
+        reserveBlock();
+        Log log;
+        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), log.sink());
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(reason), qPrintable(r.detail));
+        QCOMPARE(log.steps(), before);  // no "ok" for the check that failed, nothing after it
+        QVERIFY2(sp.calls.isEmpty(), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QCOMPARE(QDir(GuestVm::stateDir()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({QStringLiteral("last-start-failure.json"),
+                              QStringLiteral("state.json")}));  // state.json is reserveBlock's
+
+        const GuestVm::Status st = GuestVm(sp).status();
+        QCOMPARE(st.failedStep, step);
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"%1\": %2")
+                               .arg(step, st.failureReason));
+        const GuestChip chip = guestRunnerChip(st.running, st.failedStep, st.failureReason, {},
+                                               GuestVm::stateDir());
+        QCOMPARE(chip.text, QStringLiteral("✕ guest start failed: ") + step);
+        QVERIFY2(chip.tooltip.contains(QStringLiteral("step \"%1\" failed: %2")
+                                           .arg(step, st.failureReason)),
+                 qPrintable(chip.tooltip));
+
+        // Turned on, the next start gets through and forgets it.
+        sp.virt = {HostFact::On, HostFact::On};
+        const StepResult again = GuestVm(sp, 30000).ensureRunning(guestConfig(accel), {});
+        QVERIFY2(again.ok, qPrintable(again.detail));
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
+    }
+
+    // Both checks between OpenSSH and the guest's files, platform first. One that could not be
+    // made says so in its place, never "ok", and the start goes on.
+    void hypervisorChecksComeBeforeTheFiles_data() {
+        QTest::addColumn<int>("fact");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("on") << int(HostFact::On) << QStringLiteral("ok");
+        QTest::newRow("unknown") << int(HostFact::Unknown)
+                                 << QStringLiteral("could not be checked, going on");
+    }
+    void hypervisorChecksComeBeforeTheFiles() {
+        QFETCH(int, fact);
+        QFETCH(QString, said);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact(fact), HostFact(fact)};
+        reserveBlock();
+        Log log;
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (whpx)"));
+        QCOMPARE(log.steps(), (QStringList{
+            QStringLiteral("guest start: OpenSSH Client present: ok"),
+            QStringLiteral("guest start: Hypervisor Platform on: ") + said,
+            QStringLiteral("guest start: CPU virtualization on: ") + said,
+            QStringLiteral("guest start: guest files present: ok (%1)")
+                .arg(QDir::toNativeSeparators(image_.path())),
+            QStringLiteral("guest start: guest disks and keys ready: ok"),
+            QStringLiteral("guest start: QEMU started: ok (pid 4242)"),
+            QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_),
+            QStringLiteral("guest start: Docker reachable: ok")}));
+        QCOMPARE(sp.virtAsked, 1);
+    }
+
+    // A start that does not use the Windows hypervisor neither asks nor mentions it.
+    void hypervisorIsNotAskedWithoutWhpx_data() {
+        QTest::addColumn<bool>("windows");
+        QTest::addColumn<QString>("accel");
+        QTest::addColumn<QString>("runs");
+        QTest::newRow("tcg on Windows") << true << QStringLiteral("tcg") << QStringLiteral("tcg");
+        QTest::newRow("auto on Linux") << false << QStringLiteral("auto") << QStringLiteral("kvm");
+    }
+    void hypervisorIsNotAskedWithoutWhpx() {
+        QFETCH(bool, windows);
+        QFETCH(QString, accel);
+        QFETCH(QString, runs);
+        GuestSpawner sp;
+        sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        reserveBlock();
+        Log log;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(accel), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (%1)").arg(runs));
+        QCOMPARE(sp.virtAsked, 0);
+        QVERIFY(!log.says(QStringLiteral("Hypervisor Platform")));
+        QVERIFY(!log.says(QStringLiteral("CPU virtualization")));
+    }
+
+    // A guest that runs already is the proof: it is used as it is, whatever Windows would say.
+    void runningGuestIsNotAskedForTheHypervisor() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        Log log;
+        const StepResult r = GuestVm(sp).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(sp.virtAsked, 0);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QCOMPARE(log.steps(), (QStringList{
+            QStringLiteral("guest start: OpenSSH Client present: ok"),
+            QStringLiteral("guest start: QEMU started: ok (already running, pid 7331)"),
+            QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_),
+            QStringLiteral("guest start: Docker reachable: ok")}));
+    }
+
+    // What the PC's firmware says, read together with what is known of the hypervisor.
+    void cpuVirtualizationIsOffOnlyWhenThatIsKnown_data() {
+        QTest::addColumn<int>("platform");
+        QTest::addColumn<bool>("firmwareFlag");
+        QTest::addColumn<bool>("hypervisorRunning");
+        QTest::addColumn<int>("expected");
+        const int on = int(HostFact::On), off = int(HostFact::Off), unknown = int(HostFact::Unknown);
+        QTest::newRow("flag set, platform on") << on << true << true << on;
+        QTest::newRow("flag set, platform off") << off << true << false << on;
+        QTest::newRow("flag set, platform unknown") << unknown << true << false << on;
+        QTest::newRow("flag hidden by the platform") << on << false << true << on;
+        QTest::newRow("platform on, no hypervisor seen") << on << false << false << on;
+        QTest::newRow("off in the firmware") << off << false << false << off;
+        QTest::newRow("flag hidden by another hypervisor") << off << false << true << unknown;
+        QTest::newRow("nothing known") << unknown << false << false << unknown;
+        QTest::newRow("platform unknown, hypervisor") << unknown << false << true << unknown;
+    }
+    void cpuVirtualizationIsOffOnlyWhenThatIsKnown() {
+        QFETCH(int, platform);
+        QFETCH(bool, firmwareFlag);
+        QFETCH(bool, hypervisorRunning);
+        QFETCH(int, expected);
+        QCOMPARE(int(cpuVirtualization(HostFact(platform), firmwareFlag, hypervisorRunning)),
+                 expected);
+    }
+
+    // The real probe: nothing to say outside Windows, and on Windows, whatever that PC has, an
+    // answer that keeps to the rule above.
+    void realProbeKeepsToTheRule() {
+        RealSpawner real;
+        const VirtualizationState v = real.virtualization();
+        if (kLocalOs != LocalOs::Windows) {
+            QCOMPARE(int(v.platform), int(HostFact::Unknown));
+            QCOMPARE(int(v.cpu), int(HostFact::Unknown));
+        }
+        if (v.platform == HostFact::On) QCOMPARE(int(v.cpu), int(HostFact::On));
+        if (v.platform == HostFact::Unknown) QVERIFY(v.cpu != HostFact::Off);
+    }
+
+    // `remora guest diagnose` lists both beside the other checks, with a start's own reasons.
+    void diagnoseListsTheHypervisorChecks_data() {
+        QTest::addColumn<bool>("windows");
+        QTest::addColumn<int>("fact");
+        QTest::addColumn<QString>("platformSays");
+        QTest::addColumn<QString>("cpuSays");
+        const QString elsewhere = QStringLiteral("not checked (only Windows needs it)\n");
+        const QString unknown = QStringLiteral("could not be checked\n");
+        QTest::newRow("on") << true << int(HostFact::On) << QStringLiteral("ok\n")
+                            << QStringLiteral("ok\n");
+        QTest::newRow("off") << true << int(HostFact::Off)
+                             << QStringLiteral("FAILED: Remora runs Android in a small Linux "
+                                               "virtual machine of its own, and Windows lets it")
+                             << QStringLiteral("FAILED: Remora runs Android in a small Linux "
+                                               "virtual machine of its own, and the processor's");
+        QTest::newRow("unknown") << true << int(HostFact::Unknown) << unknown << unknown;
+        QTest::newRow("not Windows") << false << int(HostFact::Off) << elsewhere << elsewhere;
+    }
+    void diagnoseListsTheHypervisorChecks() {
+        QFETCH(bool, windows);
+        QFETCH(int, fact);
+        QFETCH(QString, platformSays);
+        QFETCH(QString, cpuSays);
+        GuestSpawner sp;
+        sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
+        sp.virt = {HostFact(fact), HostFact(fact)};
+        reserveBlock();
+        const StepResult r = GuestVm(sp).writeDiagnostics();
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString text = diagnoseText();
+        QVERIFY2(text.contains(QStringLiteral("\nHypervisor Platform on: ") + platformSays),
+                 qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("\nCPU virtualization on: ") + cpuSays),
+                 qPrintable(text));
+        QVERIFY(sp.calls.isEmpty());  // asked, and nothing started, stopped or recorded
+        QCOMPARE(GuestVm(sp).status().failedStep, QString());
     }
 
     // An install without the guest's files (or with something else under their names) fails at

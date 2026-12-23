@@ -7,8 +7,38 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Added
+
+- Remora Appearance can hide Android's taskbar on the home screen when you use a home app other
+  than the built-in launcher. The taskbar still appears in apps. This needs the updated Android
+  image.
+
 ### Fixed
 
+- With another home app, Android's taskbar no longer disappears after a visit to Recents and
+  stays hidden in the apps you open next. This needs the updated Android image.
+- If Docker cannot provide a single usable device address, Remora now reports that
+  automatic address discovery failed. If you're connecting through a local port,
+  Remora keeps retrying that port.
+- Connect now reports when it cannot read the device's state. It only suggests
+  redeploying when Docker confirms the device is stopped or missing.
+- `remora reset-data` now reports when it could not delete everything. It also
+  clears files and folders whose names begin with two dots.
+- `remora reset-data` now leaves your data untouched unless Docker confirms that
+  the device is stopped or its container no longer exists.
+- If Sleep cannot read the device's state, it now reports the problem and leaves
+  the mirror open without trying to pause the device.
+- If SSH drops or Docker returns an incomplete reply, Smart Connect now says it could
+  not read the device's state and leaves the running device alone.
+- Remora now stops deployment if you enter several GPU modes, as in `gpu_mode=host,guest`.
+  Saving other settings keeps the invalid value in the profile or defaults where you entered it.
+- If Remora cannot remove a profile's settings, it now warns you and lists any service
+  files and folders it already removed. The workspace stays on the current profile.
+- On Windows, starting Remora's Linux guest now first checks that the Windows Hypervisor Platform
+  and the processor's virtualization are on. If one is off, the start stops before making
+  anything and says which one and how to turn it on, in `remora guest start` and on the Runners
+  tab. Before, a PC without them failed later, at the QEMU step. `remora guest diagnose` lists
+  both checks too.
 - If you turn off input device sharing inherited from the defaults, saving other profile
   settings no longer turns it back on.
 - If a bare deployment cannot create the profile's data directory or its shared base,
@@ -121,6 +151,16 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - A `network_mode` written with spaces around it (for example `" macvlan "`) is now read as the
   mode it names, instead of silently deploying a bridged container. A blank `network_mode` means
   the default, bridge.
+- A blank `video_bit_rate=` line in `remorarc` now falls back to the 30M default instead of
+  sending a zero bit rate to the mirror.
+- A `macvlan_subnet` Remora cannot read an address pool from, such as `192.168.0/24` or one
+  smaller than a /28, no longer creates the network with an empty `--ip-range` or gives the host
+  shim an empty route block.
+- With `arch_variant` set, the "no pre-built image" message that `remora plan` and `remora up` show
+  for an Android version without an image no longer ends in a stray CPU-variant suffix.
+- A mirror option value containing a line break (`--start-app`, `--new-display`, `--video-codec`,
+  `--video-encoder`, `--server-param`) is now left out of the session instead of being read by the
+  device as extra options, such as turning video off.
 
 ## [2026.12.6] - 2026-12-19
 

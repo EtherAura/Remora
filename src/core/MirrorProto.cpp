@@ -306,6 +306,8 @@ QByteArray agentSessionRequest(SessionKind kind, const QStringList &params) {
     // length always equals the block that follows and the agent never reads the tail as records.
     QByteArray opts;
     for (const QString &p : params) {
+        // Before the length check, so a dropped param neither counts nor stops the block.
+        if (p.contains(QLatin1Char('\n')) || p.contains(QLatin1Char('\r'))) continue;
         const QByteArray line = p.toUtf8();
         if (opts.size() + line.size() + 1 > 0xFFFF) break;
         opts.append(line).append('\n');

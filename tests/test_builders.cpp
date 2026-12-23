@@ -16,6 +16,7 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include "core/Features.h"
 #include "core/Gating.h"
 #include "core/Guest.h"
 #include "core/ImageBuild.h"
@@ -986,6 +987,62 @@ private slots:
         a17.mirror.videoCodec.reset();  // and with the codec left at its default
         QVERIFY2(!resolve(a17, Backend::Bare, caps).imageTag.startsWith(QStringLiteral("remora23:")),
                  qPrintable(resolve(a17, Backend::Bare, caps).imageTag));
+    }
+
+    // bd remora-g9wp — an A16 profile that requests no features gets the tag its default build set
+    // selects, on both backends, and arch_variant suffixes that tag. h264, because any other codec
+    // moves the tag on to the -hwc2 image.
+    void resolverDefaultA16TagComesFromDefaultBuildSet() {
+        const QString selected = selectImage(defaultBuildSet(16), 16).tag;
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            RemoraConfig c;
+            c.mirror.videoCodec = QStringLiteral("h264");
+            const auto r = resolve(c, backend);
+            QCOMPARE(r.androidVersion, 16);
+            QCOMPARE(r.imageTag, QStringLiteral("remora23:x86_64-gapps"));
+            QCOMPARE(r.imageTag, selected);
+
+            c.image.androidVersion = 16;  // named, not just left unset
+            QCOMPARE(resolve(c, backend).imageTag, selected);
+
+            c.image.archVariant = QStringLiteral("broadwell");
+            QCOMPARE(resolve(c, backend).imageTag,
+                     QStringLiteral("remora23:x86_64-gapps-broadwell"));
+            c.image.androidVersion.reset();
+            QCOMPARE(resolve(c, backend).imageTag,
+                     QStringLiteral("remora23:x86_64-gapps-broadwell"));
+        }
+    }
+
+    // bd remora-gpdb — a version with no registered image resolves to selectImage's "(no pre-built
+    // image for A<N>)" sentinel. It is a message `plan` and the ensure-image refusal print as it
+    // stands, not a tag, so arch_variant must not suffix it, whichever arm selected it. 99 is
+    // outside supportedAndroidVersions(), so no tag can ever be registered for it.
+    void resolverKeepsArchVariantOffThePlaceholderTag() {
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            RemoraConfig c;
+            c.image.androidVersion = 99;
+            c.image.archVariant = QStringLiteral("broadwell");
+            QString tag = resolve(c, backend).imageTag;  // features unset: the default build set
+            QCOMPARE(tag, QStringLiteral("(no pre-built image for A99)"));
+            QVERIFY(isPlaceholderImageTag(tag));
+
+            c.image.features = {QStringLiteral("gapps")};
+            tag = resolve(c, backend).imageTag;
+            QCOMPARE(tag, QStringLiteral("(no pre-built image for A99)"));
+            QVERIFY(isPlaceholderImageTag(tag));
+
+            // a version that has an image still follows the tuned build to its suffixed tag
+            RemoraConfig real;
+            real.image.androidVersion = 17;
+            const QString portable = resolve(real, backend).imageTag;
+            real.image.archVariant = QStringLiteral("broadwell");
+            tag = resolve(real, backend).imageTag;
+            QCOMPARE(tag, portable + QStringLiteral("-broadwell"));
+            QVERIFY(!isPlaceholderImageTag(tag));
+            real.image.archVariant = QString();  // a blank arch_variant= is no variant
+            QCOMPARE(resolve(real, backend).imageTag, portable);
+        }
     }
 
     // bd remora-e5x.1 — the multi-GPU selector. gpu_driver= picks the LIVE node with that driver
@@ -6487,6 +6544,34 @@ printf '%s\n' abc123
 
         // No instance ⇒ the bare title.
         QVERIFY(a.contains(QStringLiteral("--window-title=Remora PIP")));
+    }
+
+    // `video_bit_rate=` with nothing after it loads as an engaged, empty string. Passed on, it
+    // became `--video-bit-rate=`, which the client reads as a rate of 0 (bd remora-oaf6).
+    void blankVideoBitRateFallsBackToDefault() {
+        const QStringList blanks{QString(), QStringLiteral(""), QStringLiteral("  "),
+                                 QStringLiteral("\t"), QStringLiteral("\n")};
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            for (const QString &blank : blanks) {
+                RemoraConfig cfg;
+                cfg.mirror.videoBitRate = blank;
+                const ResolvedConfig rc = resolve(cfg, backend);
+                QCOMPARE(rc.videoBitRate, QStringLiteral("30M"));
+                const QStringList a = buildMirrorArgv(rc, QStringLiteral("dev:5555")).second;
+                QVERIFY(a.contains(QStringLiteral("--video-bit-rate=30M")));
+                QVERIFY(!a.contains(QStringLiteral("--video-bit-rate=")));
+            }
+
+            // Anything that is not blank is the profile's own choice, passed on exactly as written.
+            for (const QString &pinned : {QStringLiteral("8M"), QStringLiteral(" 8M ")}) {
+                RemoraConfig cfg;
+                cfg.mirror.videoBitRate = pinned;
+                const ResolvedConfig rc = resolve(cfg, backend);
+                QCOMPARE(rc.videoBitRate, pinned);
+                QVERIFY(buildMirrorArgv(rc, QStringLiteral("dev:5555"))
+                            .second.contains(QStringLiteral("--video-bit-rate=%1").arg(pinned)));
+            }
+        }
     }
 
     // Every profile's app-menu folder carries its own PIP entry, so two profiles can have a PIP up

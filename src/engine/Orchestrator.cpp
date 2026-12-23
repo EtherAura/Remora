@@ -1,5 +1,6 @@
 #include "engine/Engine.h"
 #include "engine/GuestVm.h"
+#include "core/Gating.h"
 #include "core/ManagedHost.h"
 #include "core/Resolver.h"
 
@@ -7,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextStream>
 
@@ -146,6 +148,61 @@ QHash<QString, QString> stepTitles(const QVector<Step> &steps) {
     QHash<QString, QString> titles;
     for (const Step &s : steps) titles.insert(s.name, s.title);
     return titles;
+}
+
+}  // namespace
+
+// Only an ordinary inspect failure can confirm absence. A timeout or a broken SSH
+// connection can leave both a plausible diagnostic and part of the reply behind.
+bool dockerReportsMissing(const ProcResult &st, QLatin1String kind, const QString &name) {
+    if (st.rc != 1 || name.isEmpty()) return false;
+    static const QRegularExpression missing(
+        QStringLiteral(R"(^(?:docker: )?(?:Error(?: response from daemon)?: )?)"
+                       R"(No such (object|container|image)(?:: (.+))?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto m = missing.match(st.stderrTail.trimmed().section(QLatin1Char('\n'), -1).trimmed());
+    if (!m.hasMatch()) return false;
+    const QString reported = m.captured(1).toLower();
+    if (reported != kind && reported != QLatin1String("object")) return false;
+    const QString target = m.captured(2);
+    if (target.isEmpty() || target == name) return true;
+    // Docker may spell out the default tag for an untagged image.
+    return kind == QLatin1String("image") &&
+           !name.section(QLatin1Char('/'), -1).contains(QLatin1Char(':')) &&
+           target == name + QStringLiteral(":latest");
+}
+
+namespace {
+
+enum class SmartInspect { Inconclusive, Down, RunningSameImage, RunningStaleImage };
+
+SmartInspect classifySmartInspect(const ProcResult &st, const ResolvedConfig &rc) {
+    const QString out = st.out.trimmed();
+    if (out.isEmpty())
+        return dockerReportsMissing(st, QLatin1String("container"), rc.containerName)
+                   ? SmartInspect::Down
+                   : SmartInspect::Inconclusive;
+
+    // Each range prints one line per value, so empty ranges put labels right next
+    // to one another. Only nets always starts a new line. The second inspect must
+    // supply its own complete ID on the following line, even when both IDs agree.
+    static const QRegularExpression record(QStringLiteral(
+        R"(\A(true|false) (sha256:[0-9a-f]{64}) c2=(?:[^\n]*\n)*?)"
+        R"(binds=(?:[^\n]*\n)*?devs=(?:[^\n]*\n)+?nets=[^\r\n]*)"
+        R"((?:\r?\n(sha256:[0-9a-f]{64}))?\z)"));
+    const auto m = record.match(out);
+    if (!m.hasMatch()) return SmartInspect::Inconclusive;
+    const QString tagId = m.captured(3);
+    if (tagId.isEmpty()) {
+        // The shell only looks up the tag after a successful container inspect.
+        if (!dockerReportsMissing(st, QLatin1String("image"), rc.imageTag))
+            return SmartInspect::Inconclusive;
+    } else if (st.rc != 0) {
+        return SmartInspect::Inconclusive;
+    }
+    if (m.captured(1) == QLatin1String("false")) return SmartInspect::Down;
+    return tagId == m.captured(2) ? SmartInspect::RunningSameImage
+                                  : SmartInspect::RunningStaleImage;
 }
 
 }  // namespace
@@ -332,10 +389,18 @@ bool sleepRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &
         const ProcResult st = guestRun(
             QStringLiteral("docker inspect -f '{{.State.Running}} {{.State.Paused}}' %1").arg(c),
             {"docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", c});
-        const QStringList state = st.out.simplified().split(QLatin1Char(' '));
-        if (state.value(1) == QLatin1String("true"))
+        // A failed inspect can still print a plausible state. Require one complete record
+        // before reporting it or closing the mirror.
+        static const QRegularExpression reply(
+            QStringLiteral(R"(\A(true|false) (true|false)(?:\r?\n)?\z)"));
+        const auto state = reply.match(st.out);
+        if (st.rc != 0 || !state.hasMatch())
+            return StepResult::fail(
+                QStringLiteral("Could not read the device's state (docker inspect failed)."),
+                st.stderrTail);
+        if (state.captured(2) == QLatin1String("true"))
             return StepResult::good(QStringLiteral("%1 is already asleep").arg(c));
-        if (state.value(0) != QLatin1String("true"))
+        if (state.captured(1) == QLatin1String("false"))
             return StepResult::fail(
                 QStringLiteral("container %1 is not running — nothing to freeze").arg(c),
                 st.stderrTail);
@@ -395,6 +460,18 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
         if (!runChain(addons, sink)) return false;
     }
     RunContext ctx = makeContext(cfg, backend, caps, windowTitle, fullscreenDisplay);
+    const auto deploy = [&] {
+        // A stale device can replace its own container at provision. A different holder
+        // still needs the caller's consent.
+        const ConflictFn recreateOwn = [&](const Conflict &c) {
+            if (c.sameName) return true;
+            return onConflict ? onConflict(c) : false;
+        };
+        return connectRun(backend, cfg, sink, sp, caps, windowTitle, recreateOwn, fullscreenDisplay);
+    };
+    // Let ensure-image explain how to build the image before a shell sees the placeholder.
+    if (isPlaceholderImageTag(ctx.rc.imageTag)) return deploy();
+
     // Reconnect (fast path) only when the running container matches what this profile needs:
     //   (1) created from the image the tag currently points to (a rebuild/retag must recreate), and
     //   (2) booted with the codec2 pipeline when the profile wants it. the c2 boot arg is baked at
@@ -413,12 +490,20 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
         backend == Backend::Bare
             ? sp.run({"sh", "-c", probe}, {}, {})
             : sp.run(Spawner::sshArgv(ctx.guest, probe), {}, {});
-    const QString out = st.out;
-    const QStringList parts = out.simplified().split(QLatin1Char(' '));
-    const bool running = parts.value(0) == QLatin1String("true");
-    const QString containerImg = parts.value(1);
-    const QString tagImg = parts.value(parts.size() - 1);
-    const bool fresh = !containerImg.isEmpty() && containerImg == tagImg;
+    const SmartInspect state = classifySmartInspect(st, ctx.rc);
+    if (state == SmartInspect::Inconclusive) {
+        sink.state(QStringLiteral("preflight"), StepState::Failed,
+                   QStringLiteral("Could not read the device's state. Nothing was changed."),
+                   st.stderrTail);
+        return false;
+    }
+    if (state == SmartInspect::Down) return deploy();
+    // Opening another window must never replace the running device under existing
+    // windows. Leave a stale or missing tag and any configuration drift for the next up.
+    if (ctx.extraWindow())
+        return reconnectRun(backend, cfg, sink, sp, caps, windowTitle, fullscreenDisplay);
+    if (state == SmartInspect::RunningStaleImage) return deploy();
+    const QString &out = st.out;
     // The RESOLVED boot-arg set against the container's own .Args, as ONE comparison
     // (bd remora-wlun). The per-arg checks this replaces — c2, geometry, fps, gpu_mode/node —
     // lagged the resolver by construction: gralloc became a boot arg and its drift reconnected
@@ -523,8 +608,8 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
     // container created while the camera was absent carries only the GPU nodes — so the fast path
     // reported healthy while the new nodes never reached Android, and the manual `docker rm` this
     // path exists to remove was back (bd remora-usn0). Judged by the shared rule (both
-    // directions, like the shares); `running` gates the fast path below, so an empty section here
-    // is a genuinely device-less container, not a missing one.
+    // directions, like the shares). We know the container is running, so an empty section
+    // here is a genuinely device-less container.
     const bool devsOk = !containerDevicesStale(out.section(QLatin1String("devs="), 1)
                                                    .section(QLatin1String("nets="), 0, 0)
                                                    .simplified()
@@ -537,28 +622,12 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
     // deployment that was never created (bd remora-400).
     const bool netOk = !containerNetworkStale(
         out.section(QLatin1String("nets="), 1).section(QLatin1Char('\n'), 0, 0), ctx.rc);
-    // Every check above asks whether the RUNNING container still matches the profile — a question
-    // only a deploy can act on, by recreating it. That is right for `up`, and wrong for an
-    // ADDITIONAL window: opening one app popup would `docker rm -f` the device out from under
-    // every window already on it, the mirror included, and the user asked for a window. So a
-    // running container is the whole test here; a stale one is the mirror's problem to fix, on the
-    // next `up`. Not running still falls through — an extra window does need the device up.
-    if (ctx.extraWindow() && running)
-        return reconnectRun(backend, cfg, sink, sp, caps, windowTitle, fullscreenDisplay);
     // The updater channel is a docker-run bind like the shares: a container created without it
     // keeps an in-Android updater that can neither see an update nor ask for one.
     const bool updaterOk = !containerLacksUpdaterBind(out, ctx.rc);
-    if (running && fresh && argsOk && sharesOk && appsOk && devsOk && netOk && updaterOk)
+    if (argsOk && sharesOk && appsOk && devsOk && netOk && updaterOk)
         return reconnectRun(backend, cfg, sink, sp, caps, windowTitle, fullscreenDisplay);
-    // Falling through to a full deploy while OUR OWN container is running (stale image, missing
-    // c2, or changed geometry) is a recreate, not a foreign-holder conflict — auto-consent when
-    // the holder is our own target so `up` transparently rebuilds it (the deploy's bringup does
-    // the docker rm). A genuinely different holder still defers to the caller's onConflict.
-    const ConflictFn recreateOwn = [&](const Conflict &c) {
-        if (c.sameName) return true;
-        return onConflict ? onConflict(c) : false;
-    };
-    return connectRun(backend, cfg, sink, sp, caps, windowTitle, recreateOwn, fullscreenDisplay);
+    return deploy();
 }
 
 void ConsoleSink::state(const QString &step, StepState st, const QString &detail,

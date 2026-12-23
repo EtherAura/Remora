@@ -83,6 +83,8 @@ with other messages between them:
 
 ```text
 guest start: OpenSSH Client present: ok
+guest start: Hypervisor Platform on: ok
+guest start: CPU virtualization on: ok
 guest start: guest files present: ok (...)
 guest start: guest disks and keys ready: ok
 guest start: QEMU started: ok (pid ...)
@@ -91,9 +93,10 @@ guest start: Docker reachable: ok
 guest running (whpx)
 ```
 
-If the guest is already running, the files and disks steps are skipped and the QEMU line says
-`already running`. A start that fails stops at the failed step and exits with a non-zero code. Its
-last message names the step and the reason, for example:
+With `guest_accel=tcg` the Hypervisor Platform and CPU virtualization steps are skipped. If the
+guest is already running, those two and the files and disks steps are skipped, and the QEMU line
+says `already running`. A start that fails stops at the failed step and exits with a non-zero
+code. Its last message names the step and the reason, for example:
 
 ```text
 guest start failed at step "SSH reachable": SSH and Docker did not become ready in the Linux guest within 180 s
