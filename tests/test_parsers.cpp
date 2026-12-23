@@ -890,6 +890,51 @@ private slots:
         QCOMPARE(facts[0].name, QStringLiteral("good"));
     }
 
+    void dockerInspectFactsRejectIncompleteBinds_data() {
+        QTest::addColumn<QString>("binds");
+        QTest::addColumn<QSet<QString>>("sources");
+
+        const QSet<QString> none;
+        QTest::newRow("no-colon") << QStringLiteral("/srv/private") << none;
+        QTest::newRow("empty-destination") << QStringLiteral("/srv/private:") << none;
+        QTest::newRow("empty-source") << QStringLiteral(":/data") << none;
+        QTest::newRow("empty-destination-with-options")
+            << QStringLiteral("/srv/private::rw") << none;
+        QTest::newRow("empty-entries") << QStringLiteral("||") << none;
+        const QString incomplete =
+            QStringLiteral("/srv/private|/srv/private:|:/data||/srv/private::rw");
+        QTest::newRow("all-incomplete") << incomplete << none;
+        QTest::newRow("mixed")
+            << QStringLiteral("/srv/Phone Data:/data-diff:rw|%1|/srv/base:/data-base:ro|")
+                   .arg(incomplete)
+            << QSet<QString>{QStringLiteral("/srv/Phone Data"), QStringLiteral("/srv/base")};
+        QTest::newRow("no-options") << QStringLiteral("/srv/private-backup:/")
+                                    << QSet<QString>{QStringLiteral("/srv/private-backup")};
+    }
+
+    void dockerInspectFactsRejectIncompleteBinds() {
+        QFETCH(QString, binds);
+        QFETCH(QSet<QString>, sources);
+        const auto facts = parseDockerInspectFacts(
+            QStringLiteral("/phone\t5555|8080|\t%1\t/dev/video0|/dev/dri/renderD128|\n").arg(binds));
+        QCOMPARE(facts.size(), 1);
+        QCOMPARE(facts[0].name, QStringLiteral("phone"));
+        const QSet<QString> ports{QStringLiteral("5555"), QStringLiteral("8080")};
+        const QSet<QString> devices{QStringLiteral("/dev/video0"), QStringLiteral("/dev/dri/renderD128")};
+        QCOMPARE(facts[0].hostPorts, ports);
+        QCOMPARE(facts[0].devices, devices);
+        QCOMPARE(facts[0].bindSources, sources);
+    }
+
+    void dockerInspectFactsRejectBindSplitAcrossLines() {
+        const auto facts = parseDockerInspectFacts(
+            QStringLiteral("/phone\t5555|\t/srv/private\n:/data:rw|\n"));
+        QCOMPARE(facts.size(), 1);
+        QCOMPARE(facts[0].name, QStringLiteral("phone"));
+        QCOMPARE(facts[0].hostPorts, QSet<QString>{QStringLiteral("5555")});
+        QVERIFY(facts[0].bindSources.isEmpty());
+    }
+
     // Real /proc/bus/input/devices from the host. Every device in this fixture — two Power
     // Buttons, a consumer-control endpoint and a PC Speaker — sets "kbd" in Handlers, so a
     // handler-based or name-based filter would accept all of them. Only the Keychron is a

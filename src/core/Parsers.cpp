@@ -302,8 +302,10 @@ QVector<ContainerFacts> parseDockerInspectFacts(const QString &out) {
             const QString bind = b.trimmed();
             if (bind.isEmpty()) continue;
             // "src:dst" or "src:dst:ro" — the host side is everything before the FIRST colon.
-            const int colon = bind.indexOf(QLatin1Char(':'));
-            c.bindSources.insert(colon > 0 ? bind.left(colon) : bind);
+            const auto colon = bind.indexOf(QLatin1Char(':'));
+            if (colon <= 0 || colon + 1 == bind.size() || bind.at(colon + 1) == QLatin1Char(':'))
+                continue;
+            c.bindSources.insert(bind.left(colon));
         }
         // Devices are optional: a record from before this field existed still parses, it simply
         // reports no devices. Kept lenient so the size>=3 guard above stays the only shape rule.

@@ -1811,6 +1811,72 @@ private slots:
         QCOMPARE(QString::fromUtf8(baked.readAll()), shim);
     }
 
+    // The two halves of the boot-key contract: every ro.boot.<key> the image's own rc and sh files
+    // read must be one buildBootArgs can emit as androidboot.<key>=. A key renamed on either side
+    // otherwise turns its feature off at boot with nothing failing. Only the top-level rc/sh files
+    // are read; the native modules in the subdirectories are out of scope.
+    void bootKeysReadByVendorRemoraAreEmitted() {
+        const QDir dir(sourcePath(QStringLiteral("vendor/source-build/vendor-remora")));
+        QVERIFY2(dir.exists(), qPrintable(dir.path() + QStringLiteral(" does not exist")));
+        const QFileInfoList files =
+            dir.entryInfoList({QStringLiteral("*.rc"), QStringLiteral("*.sh")}, QDir::Files,
+                              QDir::Name);
+        QVERIFY2(!files.isEmpty(), qPrintable(dir.path() + QStringLiteral(" has no .rc/.sh files")));
+
+        // key → the files that read it. '-' and '@' are legal in a property name, so they belong to
+        // the key: cut there, a longer key would pass as the emitted one it starts with. ':' is
+        // legal too but opens a default (${ro.boot.x:-y}). A match followed by '*' is a wildcard
+        // (ro.boot.remora_*), not a key.
+        static const QRegularExpression keyRe(QStringLiteral("ro\\.boot\\.([A-Za-z0-9_.@-]+)"));
+        QMap<QString, QStringList> readers;
+        for (const QFileInfo &fi : files) {
+            QFile f(fi.filePath());
+            QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(fi.filePath()));
+            const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+            for (const QString &line : lines) {
+                if (line.trimmed().startsWith(QLatin1Char('#'))) continue;
+                auto it = keyRe.globalMatch(line);
+                while (it.hasNext()) {
+                    const QRegularExpressionMatch m = it.next();
+                    if (m.capturedEnd(0) < line.size() && line.at(m.capturedEnd(0)) == QLatin1Char('*'))
+                        continue;
+                    QString key = m.captured(1);
+                    while (key.endsWith(QLatin1Char('.'))) key.chop(1);
+                    if (key.isEmpty()) continue;
+                    if (!readers[key].contains(fi.fileName())) readers[key] << fi.fileName();
+                }
+            }
+        }
+        QVERIFY2(!readers.isEmpty(),
+                 qPrintable(dir.path() + QStringLiteral(": no ro.boot.<key> read by any .rc/.sh file")));
+
+        // Every optional boot-arg field set, so every conditional key is on the list.
+        ResolvedConfig c = bareCfg();
+        c.gpuMode = GpuMode::Host;
+        c.gpuNode = QStringLiteral("/dev/dri/renderD128");
+        c.gralloc = QStringLiteral("minigbm_intel");
+        c.hwcomposer = QStringLiteral("remora");
+        c.vulkan = QStringLiteral("intel");
+        c.fps = 60;
+        c.useOverlayfs = true;
+        c.useCodec2 = true;
+        c.useMemfd = true;
+        const QStringList args = buildBootArgs(c);
+
+        QStringList missing;
+        for (auto it = readers.cbegin(); it != readers.cend(); ++it) {
+            const QString prefix = QStringLiteral("androidboot.") + it.key() + QLatin1Char('=');
+            bool emitted = false;
+            for (const QString &a : args) emitted = emitted || a.startsWith(prefix);
+            if (!emitted)
+                missing << QStringLiteral("ro.boot.%1 (read by %2)")
+                               .arg(it.key(), it.value().join(QStringLiteral(", ")));
+        }
+        QVERIFY2(missing.isEmpty(),
+                 qPrintable(QStringLiteral("the image reads boot keys buildBootArgs never emits: ")
+                            + missing.join(QStringLiteral("; "))));
+    }
+
     // bd remora-a766 — Android's init writes the HOST kernel's sysrq trigger when a shutdown goes
     // wrong (SIGTERM or SIGKILL to every process, read-only remount, a kernel crash). The props rc
     // is the file every deploy mounts, so it carries the mask: unconditional, at early-init, before
