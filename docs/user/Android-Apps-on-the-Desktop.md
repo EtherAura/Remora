@@ -126,7 +126,8 @@ about a second instead of a cold boot. While it sleeps, the Runners page shows i
 Set `auto_sleep_minutes` in the profile to freeze the device automatically after that many minutes
 with no mirror window attached. It is off by default. The setting is enforced by a watcher,
 `remora auto-sleep [<profile>]`, which the login service below installs for you. The watcher
-re-reads the configuration as it runs, so changing the setting needs no restart.
+re-reads the configuration as it runs, so changing the setting needs no restart. After an upgrade
+the installed watcher restarts itself on the new `remora`, and its idle count then starts over.
 
 ## Start the device at login
 

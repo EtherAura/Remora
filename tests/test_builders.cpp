@@ -2761,6 +2761,60 @@ private slots:
         QVERIFY(!imageCarriesC2Va(overlay));
     }
 
+    // bd remora-1fdc — a CPU-tuned tag (arch_variant appends "-<variant>") is the same build as
+    // the registered tag it extends, so every capability question is asked under the registered
+    // name. Read as unregistered, a tuned A17 image would lose the baked agent (the dev binds
+    // return), the updater channel, and Google apps, and be queued for the engine to probe.
+    void archVariantTagAnswersThroughItsRegistryEntry() {
+        forgetImageRoots();
+        const auto cleanup = qScopeGuard([] { forgetImageRoots(); });
+        RemoraConfig cfg;
+        cfg.image.androidVersion = 17;
+        cfg.image.archVariant = QStringLiteral("broadwell");
+        ResolvedConfig r = resolve(cfg, Backend::Bare);
+        QVERIFY2(r.imageTag.endsWith(QStringLiteral("-broadwell")), qPrintable(r.imageTag));
+        // the right reason: no feature was asked for, so only the registry entry of the untuned
+        // tag can supply the agent and the updater, and the tuned name itself is in no registry
+        QVERIFY(cfg.image.features.isEmpty());
+        const QString base = r.imageTag.chopped(QStringLiteral("-broadwell").size());
+        const ImageTag *entry = findImageTag(base);
+        QVERIFY2(entry, qPrintable(base));
+        QVERIFY(entry->provides.contains(QStringLiteral("mirror_agent")));
+        QVERIFY(entry->provides.contains(QStringLiteral("system_updater")));
+        QVERIFY(!findImageTag(r.imageTag));
+        QVERIFY2(r.unregisteredImage.isEmpty(), qPrintable(r.unregisteredImage));
+        QVERIFY(r.agentBaked);
+        QVERIFY(!r.updaterDir.isEmpty());
+        QCOMPARE(r.capabilityTag(), base);
+
+        // An explicit tuned gapps tag keeps its Google apps: nothing to overlay, nothing swapped.
+        // The pin counts as tuned only when the profile's own release and features select the
+        // untuned tag, so that is checked first. The features name neither mirror_agent nor
+        // system_updater, which leaves the registry as the only source of both here too.
+        const QString gappsBase = QStringLiteral("remora24:x86_64-gapps-wv-hwc2");
+        const QString gappsTuned = QStringLiteral("remora24:x86_64-gapps-wv-hwc2-broadwell");
+        RemoraConfig gapps;
+        gapps.image.androidVersion = 17;
+        gapps.image.features = QStringList{QStringLiteral("gapps"), QStringLiteral("widevine_l3"),
+                                           QStringLiteral("hw_video_decode")};
+        const QStringList &asked = gapps.image.features;
+        QCOMPARE(selectImage(QSet<QString>(asked.begin(), asked.end()), 17).tag, gappsBase);
+        QVERIFY(!findImageTag(gappsTuned));
+        gapps.image.imageTag = gappsTuned;
+        gapps.image.archVariant = QStringLiteral("broadwell");
+        gapps.image.googlePlay = true;
+        gapps.image.playOverlay = QStringLiteral("remora-local:play-ef9798c4d406-07db5d1f5dc7");
+        r = resolve(gapps, Backend::Bare);
+        QVERIFY(r.googlePlay);
+        QVERIFY(r.playIncluded);
+        QVERIFY(r.playBaseTag.isEmpty());
+        QCOMPARE(r.imageTag, gappsTuned);
+        QCOMPARE(r.capabilityTag(), gappsBase);
+        QVERIFY(r.unregisteredImage.isEmpty());
+        QVERIFY(r.agentBaked);
+        QVERIFY(!r.updaterDir.isEmpty());
+    }
+
     // bd remora-3czv — a profile pinned to a layer built by hand over a registered image
     // (image_tag=remora-local:…, no registry entry) answers through the registered image its labels
     // name, once the engine has read them. Before, it answered "nothing": the Viewer page greyed

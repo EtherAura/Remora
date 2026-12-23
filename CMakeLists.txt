@@ -144,6 +144,7 @@ add_library(remora_engine STATIC
     src/engine/Link.cpp
     src/engine/SelfImage.cpp
     src/engine/UpdateWatch.cpp
+    src/engine/AutoSleep.cpp
 )
 target_include_directories(remora_engine PUBLIC src)
 # Network: GuestVm talks to its QEMU's control port and probes loopback ports (bd remora-7oih.5),

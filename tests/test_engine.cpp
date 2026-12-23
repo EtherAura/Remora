@@ -1311,6 +1311,43 @@ struct FakeUpdateHost {
         return o;
     }
 };
+
+// A host for runAutoSleepTick: the profile's setting, the container, the mirror clients, and
+// every operation the tick performs, in order.
+struct FakeIdleHost {
+    std::optional<int> minutes = 1;
+    QString found = QStringLiteral("127.0.0.1:5555");  // what a target lookup answers
+    int clients = 0;
+    bool freezeOk = true;
+    std::function<void()> duringFreeze;
+    QStringList events, said, countedOn;
+
+    QStringList take() { return std::exchange(events, {}); }
+    AutoSleepOps ops() {
+        AutoSleepOps o;
+        o.instance = QStringLiteral("My phone");
+        o.autoSleepMinutes = [this] {
+            events << QStringLiteral("profile");
+            return minutes;
+        };
+        o.resolveTarget = [this] {
+            events << QStringLiteral("resolve");
+            return found;
+        };
+        o.mirrorClients = [this](const QString &target) {
+            events << QStringLiteral("clients");
+            countedOn << target;
+            return clients;
+        };
+        o.freeze = [this] {
+            events << QStringLiteral("freeze");
+            if (duringFreeze) duringFreeze();
+            return freezeOk;
+        };
+        o.say = [this](const QString &line) { said << line; };
+        return o;
+    }
+};
 #endif
 
 // A profile that names its data dir and, optionally, its data_sync_dir (bd remora-z84a).
@@ -1325,6 +1362,7 @@ static RemoraConfig withDataDir(const QString &dataDir,
 class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
+    enum class HandshakePath { Initial, Reconnect, Direct };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
     enum class WipeOutcome { Unreadable, Running, Wiped, RemovalFailed };
 
@@ -4935,7 +4973,103 @@ exit "$CPU_RC"
         QVERIFY(hasCall(sp, "adb reconnect offline"));
     }
 
+    void connectRequiresSuccessfulGetState_data() {
+        QTest::addColumn<HandshakePath>("path");
+        QTest::addColumn<ProcResult>("reply");
+        QTest::addColumn<bool>("ready");
+        const auto row = [](const char *name, const ProcResult &reply, bool ready = false) {
+            QTest::newRow(QByteArray("initial-") + name) << HandshakePath::Initial << reply << ready;
+            QTest::newRow(QByteArray("reconnect-") + name)
+                << HandshakePath::Reconnect << reply << ready;
+            QTest::newRow(QByteArray("direct-") + name) << HandshakePath::Direct << reply << ready;
+        };
+        row("exit-1", {1, "device", {}});
+        row("exit-124", {124, "device", "Timed out"});
+        row("failed-padded", {2, "  device\r\n", {}});
+        row("empty", {0, {}, {}});
+        row("whitespace", {0, " \t\r\n", {}});
+        row("stderr-only", {0, {}, "device"});
+        row("partial", {0, "devi", {}});
+        row("suffix", {0, "device-x", {}});
+        row("extra-line", {0, "device\nextra", {}});
+        row("padded", {0, "  device\r\n", {}}, true);
+    }
 
+    void connectRequiresSuccessfulGetState() {
+        QFETCH(HandshakePath, path);
+        QFETCH(ProcResult, reply);
+        QFETCH(bool, ready);
+        struct StateSpawner : FakeSpawner {
+            QHash<QString, QList<ProcResult>> states;
+            bool failConnect = false;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (argv.mid(0, 2) == QStringList{"adb", "connect"}) {
+                    calls << argv.join(QLatin1Char(' '));
+                    if (failConnect) return {1, "failed to connect to " + argv.at(2), {}};
+                    return {0, "connected to " + argv.at(2), {}};
+                }
+                if (argv.value(0) == "adb" && argv.value(3) == "get-state") {
+                    calls << argv.join(QLatin1Char(' '));
+                    auto &queue = states[argv.at(2)];
+                    if (queue.isEmpty()) return {1, {}, "unexpected get-state"};
+                    return queue.takeFirst();
+                }
+                return FakeSpawner::run(argv, env, log);
+            }
+        } sp;
+        // Make adb connect contradict the probe under test in both directions.
+        sp.failConnect = ready;
+        sp.macvlanIp = QStringLiteral("192.0.2.7");
+        const auto ctx = makeContext(RemoraConfig{}, Backend::Bare);
+        const QString original = ctx.rc.target;
+        const QString direct = sp.macvlanIp + QStringLiteral(":5555");
+        const QString target = path == HandshakePath::Direct ? direct : original;
+        QStringList expected;
+        const auto probe = [&](const QString &endpoint, const ProcResult &state) {
+            sp.states[endpoint].append(state);
+            expected << "adb connect " + endpoint << "adb -s " + endpoint + " get-state";
+        };
+        if (path == HandshakePath::Reconnect) {
+            probe(original, {1, {}, "error: device offline"});
+            expected << "adb disconnect " + original << "adb reconnect offline";
+        } else if (path == HandshakePath::Direct) {
+            for (int i = 0; i < 3; ++i) {
+                probe(original, {1, {}, {}});
+                expected << "adb disconnect " + original;
+            }
+            expected << QStringLiteral("docker inspect -f {{range .NetworkSettings.Networks}}"
+                                       "{{.IPAddress}}{{end}} %1").arg(ctx.rc.containerName);
+        }
+        probe(target, reply);
+        RecordingSink sink;
+        const QRegularExpression handshake(QStringLiteral("^(adb |docker inspect .*NetworkSettings)"));
+        int tries = path == HandshakePath::Direct ? 3 : 1;
+        if (!ready) {
+            // Stop at the refused probe first, then give the original endpoint one more try.
+            if (path != HandshakePath::Reconnect) expected << "adb disconnect " + target;
+            StateSpawner exhausted = sp;
+            QVERIFY(!doConnect(exhausted, ctx, sink, tries, 0, 0, 1, 0).ok);
+            QCOMPARE(exhausted.calls.filter(handshake), expected);
+            QVERIFY(!hasCall(exhausted, "getprop sys.boot_completed"));
+            QVERIFY(!hasCall(exhausted, "mirror -s"));
+            ++tries;
+            probe(original, {0, "  device\r\n", {}});
+        }
+        const StepResult r = doConnect(sp, ctx, sink, tries, 0, 0, 1, 0);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString selected = ready ? target : original;
+        const QString boot = "adb -s " + selected + " shell getprop sys.boot_completed";
+        QCOMPARE(sp.calls.filter("getprop sys.boot_completed"), QStringList{boot});
+        const auto beforeBoot = sp.calls.mid(0, sp.calls.indexOf(boot));
+        QCOMPARE(beforeBoot.filter(handshake), expected);
+        const auto mirrors = sp.calls.filter(" mirror -s ");
+        QCOMPARE(mirrors.size(), 1);
+        QVERIFY(mirrors.first().startsWith("DETACH "));
+        QVERIFY(mirrors.first().contains(" mirror -s " + selected + " "));
+        QVERIFY(sp.calls.indexOf(mirrors.first()) > sp.calls.indexOf(boot));
+    }
 
     // REPLACED (bd remora-28ix.4 step 4; re-landed after a revert ate the first copy). This pinned
     // that a container under the PRE-RENAME name counted as "ours" and auto-consented — needed
@@ -12644,6 +12778,247 @@ esac
         QCOMPARE(log2.calls.size(), 3);  // tried again at every pass
         log2.nextErr = 0;  // the repair
         QCOMPARE(runUpdateWatchPass(w, st, host.ops()), UpdateWatchPass::Restarted);
+    }
+
+    // bd remora-47a5: a replaced binary is exec'd at the top of the next tick, from the launch
+    // path with the original arguments, before the profile is read — even on the tick that would
+    // have frozen the device.
+    void autoSleepReplacedBinaryRestartsBeforeAnythingElse() {
+        QTemporaryDir d;
+        const QString inst = d.filePath("remora"), link = d.filePath("self-exe");
+        const QStringList argv{inst, QStringLiteral("auto-sleep"), QStringLiteral("My phone")};
+        QVERIFY(writeSelfFile(inst, "old image", true));
+        QFile held(inst);  // keeps the replaced inode, as the running process does
+        QVERIFY(held.open(QIODevice::ReadOnly));
+        QVERIFY(pointSelfLink(link, QStringLiteral("/proc/self/fd/%1").arg(held.handle())));
+        SelfExecLog log;
+        SelfImageWatch self = SelfImageWatch::seeded(inst, argv, recordingSelfOps(log), link);
+        FakeIdleHost host;
+        AutoSleepState st;
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
+
+        QVERIFY(QFile::remove(inst));  // an install by unlink + create; the next tick is the freeze
+        QVERIFY(writeSelfFile(inst, "new image", true));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Restarted);
+        QVERIFY(host.take().isEmpty());
+        QVERIFY(host.said.isEmpty());
+        QCOMPARE(log.calls.size(), 1);
+        QCOMPARE(log.calls[0].first, inst);
+        QCOMPARE(log.calls[0].second, argv);
+    }
+
+    // An upgrade that renames the running file to a backup: the tick keeps watching while nothing
+    // runnable is at the launch path, then starts the new file, never the backup. The same when
+    // the rename happened before the watcher started.
+    void autoSleepRenameToBackupRestartsFromTheLaunchPath() {
+        QTemporaryDir d;
+        const QString inst = d.filePath("remora"), bak = d.filePath("remora.bak"),
+                      link = d.filePath("self-exe");
+        const QStringList argv{inst, QStringLiteral("auto-sleep"), QStringLiteral("p")};
+        QVERIFY(writeSelfFile(inst, "old image", true));
+        QVERIFY(pointSelfLink(link, inst));
+        SelfExecLog log;
+        SelfImageWatch self = SelfImageWatch::seeded(inst, argv, recordingSelfOps(log), link);
+        FakeIdleHost host;
+        host.minutes = 60;
+        AutoSleepState st;
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+
+        QVERIFY(QFile::rename(inst, bak));
+        QVERIFY(pointSelfLink(link, bak));  // the kernel's link follows the renamed inode
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QVERIFY(QDir().mkdir(inst));  // a directory in its place is not a program either
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QVERIFY(QDir().rmdir(inst));
+        QVERIFY(writeSelfFile(inst, "new image", false));  // installed, not executable yet
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(st.episode.idleSec, 120);  // the idle count went on meanwhile
+        QVERIFY(log.calls.isEmpty());
+        QVERIFY(host.said.isEmpty());
+
+        QVERIFY(QFile(inst).setPermissions(QFile::ReadOwner | QFile::WriteOwner |
+                                           QFile::ExeOwner));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Restarted);
+        QCOMPARE(log.calls.size(), 1);
+        QCOMPARE(log.calls[0].first, inst);
+        QCOMPARE(log.calls[0].second, argv);
+
+        SelfExecLog lateLog;
+        SelfImageWatch late = SelfImageWatch::seeded(inst, argv, recordingSelfOps(lateLog), link);
+        AutoSleepState fresh;
+        host.take();
+        QCOMPARE(runAutoSleepTick(late, fresh, host.ops(), 30), AutoSleepTick::Restarted);
+        QVERIFY(host.take().isEmpty());
+        QCOMPARE(lateLog.calls.size(), 1);
+        QCOMPARE(lateLog.calls[0].first, inst);
+    }
+
+    // exec refused: the running copy goes on counting and freezing, tries the same file again
+    // every tick (its identity is never adopted as the running one), and says each errno once —
+    // again only after the failure had gone away.
+    void autoSleepFailedExecKeepsServingAndRetriesEveryTick() {
+        QTemporaryDir d;
+        const QString inst = d.filePath("remora"), bak = d.filePath("remora.bak"),
+                      link = d.filePath("self-exe"), next = d.filePath("remora.new");
+        const QStringList argv{inst, QStringLiteral("auto-sleep")};
+        QVERIFY(writeSelfFile(bak, "old image", true));
+        QVERIFY(pointSelfLink(link, bak));
+        QVERIFY(writeSelfFile(inst, "new image", true));
+        SelfExecLog log;
+        SelfImageWatch self = SelfImageWatch::seeded(inst, argv, recordingSelfOps(log), link);
+        FakeIdleHost host;
+        AutoSleepState st;
+        const QString refused = QStringLiteral("could not start the replaced");
+
+        log.nextErr = EACCES;
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
+        QCOMPARE(host.said.filter(refused).size(), 1);
+        QVERIFY(host.said.value(0).contains(inst));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Froze);
+        QCOMPARE(host.take(), (QStringList{"profile", "clients", "freeze"}));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.said.filter(refused).size(), 1);
+        QCOMPARE(log.calls.size(), 3);  // tried at every tick
+
+        log.nextErr = ENOEXEC;  // a different reason is worth a line of its own
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.said.filter(refused).size(), 2);
+        QCOMPARE(log.calls.size(), 5);
+
+        // The old file put back is the running image again: nothing to start, the error is gone.
+        QVERIFY(QFile::rename(inst, next));
+        QVERIFY(QFile::rename(bak, inst));
+        QVERIFY(pointSelfLink(link, inst));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(log.calls.size(), 5);
+        QCOMPARE(st.selfExecErr, 0);
+        QVERIFY(QFile::rename(inst, bak));
+        QVERIFY(QFile::rename(next, inst));
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.said.filter(refused).size(), 3);
+
+        host.take();
+        log.nextErr = 0;  // the repair: the same, unchanged file is started
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Restarted);
+        QVERIFY(host.take().isEmpty());
+        QCOMPARE(log.calls.size(), 7);
+        for (const auto &call : std::as_const(log.calls)) {
+            QCOMPARE(call.first, inst);
+            QCOMPARE(call.second, argv);
+        }
+    }
+
+    void autoSleepTickRunsTheIdleLogic_data() {
+        QTest::addColumn<bool>("byPath");
+        QTest::addColumn<bool>("freezeOk");
+        QTest::newRow("unchanged binary") << true << true;
+        QTest::newRow("unchanged binary, the freeze fails") << true << false;
+        QTest::newRow("launched by a bare name") << false << true;
+    }
+    // The idle logic of an unchanged binary, and of one that cannot restart itself because it was
+    // launched by a bare name: one freeze per idle stretch, whether or not that freeze worked.
+    void autoSleepTickRunsTheIdleLogic() {
+        QFETCH(bool, byPath);
+        QFETCH(bool, freezeOk);
+        QTemporaryDir d;
+        const QString inst = d.filePath("remora"), link = d.filePath("self-exe");
+        QVERIFY(writeSelfFile(inst, "image", true));
+        QVERIFY(pointSelfLink(link, inst));
+        const QString argv0 = byPath ? inst : QStringLiteral("remora");
+        SelfExecLog log;
+        SelfImageWatch self =
+            SelfImageWatch::seeded(launchPathFromArgv0(argv0, d.path()),
+                                   {argv0, QStringLiteral("auto-sleep")}, recordingSelfOps(log), link);
+        if (!byPath) QVERIFY(writeSelfFile(inst, "replaced image", true));
+        FakeIdleHost host;
+        host.freezeOk = freezeOk;
+        AutoSleepState st;
+        const auto tick = [&] { return runAutoSleepTick(self, st, host.ops(), 30); };
+
+        // Off: nothing beyond the profile is looked at.
+        for (const std::optional<int> off : {std::optional<int>(), std::optional<int>(0),
+                                             std::optional<int>(-5)}) {
+            host.minutes = off;
+            QCOMPARE(tick(), AutoSleepTick::Disabled);
+            QCOMPARE(host.take(), (QStringList{"profile"}));
+        }
+
+        // No container: looked up again every tick, and no idle time counted.
+        host.minutes = 1;
+        const QString target = std::exchange(host.found, QString());
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(tick(), AutoSleepTick::NoTarget);
+            QCOMPARE(host.take(), (QStringList{"profile", "resolve"}));
+            QCOMPARE(st.episode.idleSec, 0);
+        }
+
+        // Found: kept from then on, and the freeze comes at the threshold.
+        host.found = target;
+        QCOMPARE(tick(), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
+        QVERIFY(host.said.isEmpty());
+        QCOMPARE(tick(), AutoSleepTick::Froze);
+        QCOMPARE(host.take(), (QStringList{"profile", "clients", "freeze"}));
+        QCOMPARE(host.said, (QStringList{"no client for 60s — freezing 'My phone'"}));
+
+        // Never twice in one idle stretch.
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(tick(), AutoSleepTick::Waiting);
+            QCOMPARE(host.take(), (QStringList{"profile", "clients"}));
+        }
+
+        // A client re-arms it.
+        host.clients = 1;
+        QCOMPARE(tick(), AutoSleepTick::ClientAttached);
+        QCOMPARE(st.episode.idleSec, 0);
+        host.clients = 0;
+        QCOMPARE(tick(), AutoSleepTick::Waiting);
+
+        // Switched off half way to the next freeze and on again: the count starts over.
+        host.minutes = std::nullopt;
+        QCOMPARE(tick(), AutoSleepTick::Disabled);
+        QCOMPARE(st.episode.idleSec, 0);
+        host.minutes = 1;
+        QCOMPARE(tick(), AutoSleepTick::Waiting);
+        QCOMPARE(tick(), AutoSleepTick::Froze);
+        QCOMPARE(host.said.size(), 2);
+
+        for (const QString &asked : std::as_const(host.countedOn)) QCOMPARE(asked, target);
+        QCOMPARE(host.take().count(QStringLiteral("resolve")), 0);
+        QVERIFY(log.calls.isEmpty());
+    }
+
+    // A replacement that lands while the device is being frozen waits for the next tick: the
+    // freeze is marked as attempted in the tick that ran it, with no exec in between.
+    void autoSleepRestartNeverSplitsAFreezeFromItsMark() {
+        QTemporaryDir d;
+        const QString inst = d.filePath("remora"), bak = d.filePath("remora.bak"),
+                      link = d.filePath("self-exe");
+        QVERIFY(writeSelfFile(inst, "old image", true));
+        QVERIFY(pointSelfLink(link, inst));
+        SelfExecLog log;
+        SelfImageWatch self = SelfImageWatch::seeded(inst, {inst, QStringLiteral("auto-sleep")},
+                                                     recordingSelfOps(log), link);
+        FakeIdleHost host;
+        bool replaced = false;
+        host.duringFreeze = [&] {
+            replaced = QFile::rename(inst, bak) && pointSelfLink(link, bak) &&
+                       writeSelfFile(inst, "new image", true);
+        };
+        AutoSleepState st;
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 60), AutoSleepTick::Froze);
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients", "freeze"}));
+        QVERIFY(replaced);
+        QVERIFY(st.episode.slept);
+        QVERIFY(log.calls.isEmpty());
+
+        QCOMPARE(runAutoSleepTick(self, st, host.ops(), 60), AutoSleepTick::Restarted);
+        QVERIFY(host.take().isEmpty());
+        QCOMPARE(log.calls.size(), 1);
+        QCOMPARE(log.calls[0].first, inst);
     }
 #endif
 };
