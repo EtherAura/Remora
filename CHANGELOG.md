@@ -7,6 +7,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.7] - 2026-12-23
+
 ### Added
 
 - Remora Appearance can hide Android's taskbar on the home screen when you use a home app other
@@ -1286,7 +1288,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.6...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.7...HEAD
+[2026.12.7]: https://github.com/EtherAura/Remora/compare/v2026.12.6...v2026.12.7
 [2026.12.6]: https://github.com/EtherAura/Remora/compare/v2026.12.5...v2026.12.6
 [2026.12.5]: https://github.com/EtherAura/Remora/compare/v2026.12.4...v2026.12.5
 [2026.12.4]: https://github.com/EtherAura/Remora/compare/v2026.12.3...v2026.12.4

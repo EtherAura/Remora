@@ -4469,7 +4469,31 @@ private slots:
         return found;
     }
 
-    // The walk must reach nested and symlinked directories, count only added lines, and report
+    // Makes `link` a directory link to `target`, both absolute, and returns why it could not:
+    // empty when it did. On Windows QFile::link writes a shortcut file, which no walk enters, and
+    // a symbolic link needs a privilege; a junction is a directory link that needs none.
+    static QString linkDirectory(const QString &target, const QString &link) {
+#ifdef Q_OS_WIN
+        QProcess p;
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.setProgram(QStringLiteral("cmd.exe"));
+        // Quoted here because QProcess quotes only for spaces, and cmd also splits at & and ^.
+        p.setNativeArguments(
+            QStringLiteral("/d /c mklink /J \"%1\" \"%2\"")
+                .arg(QDir::toNativeSeparators(link), QDir::toNativeSeparators(target)));
+        p.start();
+        if (!p.waitForStarted() || !p.waitForFinished())
+            return QStringLiteral("mklink did not run to its end: ") + p.errorString();
+        if (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) return {};
+        return QStringLiteral("mklink exited %1: ").arg(p.exitCode()) +
+               QString::fromLocal8Bit(p.readAll());
+#else
+        QFile f(target);
+        return f.link(link) ? QString() : f.errorString();
+#endif
+    }
+
+    // The walk must reach nested and linked directories, count only added lines, and report
     // a root it could not walk rather than return an empty, clean-looking result.
     void markerCarryingPatchesWalksEveryPatch() {
         QTemporaryDir tmp;
@@ -4493,24 +4517,25 @@ private slots:
         write(QStringLiteral("plain/clean.patch"), "@@\n+nothing here\n");
         write(QStringLiteral("afile"), "not a directory");
         QVERIFY(QDir().mkpath(vendor + QStringLiteral("empty/sub")));
-        QVERIFY(QFile::link(vendor + QStringLiteral("outside"), vendor + QStringLiteral("r/link")));
-        // On Windows QFile::link writes a shortcut file, which no walk enters. Expect the
-        // linked patch only where the link opens as a directory.
-        const bool linkIsDir = QFile::exists(vendor + QStringLiteral("r/link/linked.patch"));
-#ifndef Q_OS_WIN
-        QVERIFY(linkIsDir);
+        const QString link = vendor + QStringLiteral("r/link");
+#ifdef Q_OS_WIN
+        // Runs before tmp removes the tree, early returns included, so that removal never meets
+        // the junction. rmdir takes the junction alone and leaves what it points to.
+        const auto dropJunction = qScopeGuard([&] { QDir().rmdir(link); });
 #endif
+        const QString linkError = linkDirectory(vendor + QStringLiteral("outside"), link);
+        QVERIFY2(linkError.isEmpty(), qPrintable(linkError));
+        // The link must open as a directory on every platform, or the walk below proves nothing.
+        QVERIFY(QFile::exists(link + QStringLiteral("/linked.patch")));
 
         QStringList problems;
-        QList<QPair<QString, QString>> want{
+        const QList<QPair<QString, QString>> want{
             {QStringLiteral("r/both.patch"), QStringLiteral("/dev/.remora-container")},
             {QStringLiteral("r/both.patch"), QStringLiteral("REMORA_CONTAINER")},
             {QStringLiteral("r/gated.patch"), QStringLiteral("/dev/.remora-container")},
+            {QStringLiteral("r/link/linked.patch"), QStringLiteral("/dev/.remora-container")},
+            {QStringLiteral("r/sub/deep/define.patch"), QStringLiteral("REMORA_CONTAINER")},
         };
-        if (linkIsDir)
-            want.append({QStringLiteral("r/link/linked.patch"),
-                         QStringLiteral("/dev/.remora-container")});
-        want.append({QStringLiteral("r/sub/deep/define.patch"), QStringLiteral("REMORA_CONTAINER")});
         QCOMPARE(markerCarryingPatches(vendor, {QStringLiteral("r/"), QStringLiteral("plain")},
                                        &problems),
                  want);
