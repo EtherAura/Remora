@@ -1325,6 +1325,7 @@ static RemoraConfig withDataDir(const QString &dataDir,
 class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
+    enum class HandshakePath { Initial, Reconnect, Direct };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
     enum class WipeOutcome { Unreadable, Running, Wiped, RemovalFailed };
 
@@ -4935,7 +4936,103 @@ exit "$CPU_RC"
         QVERIFY(hasCall(sp, "adb reconnect offline"));
     }
 
+    void connectRequiresSuccessfulGetState_data() {
+        QTest::addColumn<HandshakePath>("path");
+        QTest::addColumn<ProcResult>("reply");
+        QTest::addColumn<bool>("ready");
+        const auto row = [](const char *name, const ProcResult &reply, bool ready = false) {
+            QTest::newRow(QByteArray("initial-") + name) << HandshakePath::Initial << reply << ready;
+            QTest::newRow(QByteArray("reconnect-") + name)
+                << HandshakePath::Reconnect << reply << ready;
+            QTest::newRow(QByteArray("direct-") + name) << HandshakePath::Direct << reply << ready;
+        };
+        row("exit-1", {1, "device", {}});
+        row("exit-124", {124, "device", "Timed out"});
+        row("failed-padded", {2, "  device\r\n", {}});
+        row("empty", {0, {}, {}});
+        row("whitespace", {0, " \t\r\n", {}});
+        row("stderr-only", {0, {}, "device"});
+        row("partial", {0, "devi", {}});
+        row("suffix", {0, "device-x", {}});
+        row("extra-line", {0, "device\nextra", {}});
+        row("padded", {0, "  device\r\n", {}}, true);
+    }
 
+    void connectRequiresSuccessfulGetState() {
+        QFETCH(HandshakePath, path);
+        QFETCH(ProcResult, reply);
+        QFETCH(bool, ready);
+        struct StateSpawner : FakeSpawner {
+            QHash<QString, QList<ProcResult>> states;
+            bool failConnect = false;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (argv.mid(0, 2) == QStringList{"adb", "connect"}) {
+                    calls << argv.join(QLatin1Char(' '));
+                    if (failConnect) return {1, "failed to connect to " + argv.at(2), {}};
+                    return {0, "connected to " + argv.at(2), {}};
+                }
+                if (argv.value(0) == "adb" && argv.value(3) == "get-state") {
+                    calls << argv.join(QLatin1Char(' '));
+                    auto &queue = states[argv.at(2)];
+                    if (queue.isEmpty()) return {1, {}, "unexpected get-state"};
+                    return queue.takeFirst();
+                }
+                return FakeSpawner::run(argv, env, log);
+            }
+        } sp;
+        // Make adb connect contradict the probe under test in both directions.
+        sp.failConnect = ready;
+        sp.macvlanIp = QStringLiteral("192.0.2.7");
+        const auto ctx = makeContext(RemoraConfig{}, Backend::Bare);
+        const QString original = ctx.rc.target;
+        const QString direct = sp.macvlanIp + QStringLiteral(":5555");
+        const QString target = path == HandshakePath::Direct ? direct : original;
+        QStringList expected;
+        const auto probe = [&](const QString &endpoint, const ProcResult &state) {
+            sp.states[endpoint].append(state);
+            expected << "adb connect " + endpoint << "adb -s " + endpoint + " get-state";
+        };
+        if (path == HandshakePath::Reconnect) {
+            probe(original, {1, {}, "error: device offline"});
+            expected << "adb disconnect " + original << "adb reconnect offline";
+        } else if (path == HandshakePath::Direct) {
+            for (int i = 0; i < 3; ++i) {
+                probe(original, {1, {}, {}});
+                expected << "adb disconnect " + original;
+            }
+            expected << QStringLiteral("docker inspect -f {{range .NetworkSettings.Networks}}"
+                                       "{{.IPAddress}}{{end}} %1").arg(ctx.rc.containerName);
+        }
+        probe(target, reply);
+        RecordingSink sink;
+        const QRegularExpression handshake(QStringLiteral("^(adb |docker inspect .*NetworkSettings)"));
+        int tries = path == HandshakePath::Direct ? 3 : 1;
+        if (!ready) {
+            // Stop at the refused probe first, then give the original endpoint one more try.
+            if (path != HandshakePath::Reconnect) expected << "adb disconnect " + target;
+            StateSpawner exhausted = sp;
+            QVERIFY(!doConnect(exhausted, ctx, sink, tries, 0, 0, 1, 0).ok);
+            QCOMPARE(exhausted.calls.filter(handshake), expected);
+            QVERIFY(!hasCall(exhausted, "getprop sys.boot_completed"));
+            QVERIFY(!hasCall(exhausted, "mirror -s"));
+            ++tries;
+            probe(original, {0, "  device\r\n", {}});
+        }
+        const StepResult r = doConnect(sp, ctx, sink, tries, 0, 0, 1, 0);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        const QString selected = ready ? target : original;
+        const QString boot = "adb -s " + selected + " shell getprop sys.boot_completed";
+        QCOMPARE(sp.calls.filter("getprop sys.boot_completed"), QStringList{boot});
+        const auto beforeBoot = sp.calls.mid(0, sp.calls.indexOf(boot));
+        QCOMPARE(beforeBoot.filter(handshake), expected);
+        const auto mirrors = sp.calls.filter(" mirror -s ");
+        QCOMPARE(mirrors.size(), 1);
+        QVERIFY(mirrors.first().startsWith("DETACH "));
+        QVERIFY(mirrors.first().contains(" mirror -s " + selected + " "));
+        QVERIFY(sp.calls.indexOf(mirrors.first()) > sp.calls.indexOf(boot));
+    }
 
     // REPLACED (bd remora-28ix.4 step 4; re-landed after a revert ate the first copy). This pinned
     // that a container under the PRE-RENAME name counted as "ours" and auto-consented — needed

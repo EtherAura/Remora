@@ -15,6 +15,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Connect no longer assumes the device is ready when an adb state check fails
+  or is interrupted. It keeps retrying.
 - With another home app, Android's taskbar no longer disappears after a visit to Recents and
   stays hidden in the apps you open next. This needs the updated Android image.
 - If Docker cannot provide a single usable device address, Remora now reports that

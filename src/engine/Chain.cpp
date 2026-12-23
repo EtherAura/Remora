@@ -1833,6 +1833,10 @@ StepResult ensureHostEncoder(Spawner &sp, const ResolvedConfig &rc, const LineSi
     return StepResult::fail("host encoder: started but never bound its frame socket");
 }
 
+static bool adbDeviceReady(const ProcResult &state) {
+    return state.rc == 0 && state.out.trimmed() == QLatin1String("device");
+}
+
 StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retries,
                      int retryDelayMs, int livenessDelayMs, int mirrorRetries, int bootWaitMs,
                      bool waitLit, int bootStableMs, int mirrorHoldMs) {
@@ -1987,7 +1991,7 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
     for (int i = 0; i < retries; ++i) {
         const ProcResult conn = sp.run({"adb", "connect", target}, {}, log);
         const ProcResult state = sp.run({"adb", "-s", target, "get-state"}, {}, log);
-        if (state.out.trimmed() == QLatin1String("device")) {
+        if (adbDeviceReady(state)) {
             connected = true;
             break;
         }
@@ -2016,8 +2020,7 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                                "re-handshake").arg(target));
             sp.run({"adb", "reconnect", "offline"}, {}, log);
             sp.run({"adb", "connect", target}, {}, log);
-            if (sp.run({"adb", "-s", target, "get-state"}, {}, log).out.trimmed() ==
-                QLatin1String("device")) {
+            if (adbDeviceReady(sp.run({"adb", "-s", target, "get-state"}, {}, log))) {
                 connected = true;
                 break;
             }
@@ -2069,8 +2072,7 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
             if (!cip.isEmpty()) {
                 const QString direct = cip + QStringLiteral(":5555");
                 sp.run({"adb", "connect", direct}, {}, log);
-                if (sp.run({"adb", "-s", direct, "get-state"}, {}, log).out.trimmed() ==
-                    QLatin1String("device")) {
+                if (adbDeviceReady(sp.run({"adb", "-s", direct, "get-state"}, {}, log))) {
                     log(QStringLiteral("stdout"),
                         QStringLiteral("forwarder unreachable but adbd answers directly — "
                                        "switching this session to %1")
