@@ -60,6 +60,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   requested size. This needs the updated Android image.
 - A window resize that arrives while the encoder is starting is no longer missed. Before,
   the video could stay at the previous size until the next resize.
+- A video session no longer ends when the encoder takes too long to start or stop on a busy
+  computer. Remora starts the encoder again at the same size, with a new encoder if the old
+  one cannot be reset. Before, the session could end, or continue at a smaller size. This
+  needs the updated Android image.
 - `remora plan`, `remora check` and deployment now explain when CPU compatibility could not be checked.
 - Mirroring a CPU-tuned build of the public Android 17 image now uses the same hardware
   H.265 and software H.264 encoders as the portable build, including with Google Play or add-ons.

@@ -7,6 +7,7 @@ import static com.remora.agent.EncoderWatchdog.RetryAction.FAIL;
 import static com.remora.agent.EncoderWatchdog.RetryAction.FALLBACK;
 import static com.remora.agent.EncoderWatchdog.RetryAction.SAME_SIZE;
 import static com.remora.agent.EncoderWatchdog.RetryAction.SMALLER_SIZE;
+import static com.remora.agent.EncoderWatchdog.RetryAction.START_OVER;
 
 public final class EncoderWatchdogTest {
     private static void expect(EncoderWatchdog.Action expected, EncoderWatchdog.Action actual) {
@@ -45,10 +46,18 @@ public final class EncoderWatchdogTest {
     }
 
     private static void startupErrors() {
+        // A first start that fails gets one more at the same size, then the smaller sizes.
         EncoderWatchdog.Retry startup = new EncoderWatchdog.Retry();
+        expect(START_OVER, startup.afterError(true, false, false, true));
         expect(SMALLER_SIZE, startup.afterError(true, false, false, true));
         expect(FALLBACK, startup.afterError(true, false, false, false));
         expect(FAIL, startup.afterError(false, true, false, false));
+        expect(START_OVER, new EncoderWatchdog.Retry().afterError(false, false, false, false));
+
+        // A stream that has shown a picture retries from its own budget, never from the start.
+        EncoderWatchdog.Retry shown = new EncoderWatchdog.Retry();
+        shown.onFrameSent();
+        expect(SAME_SIZE, shown.afterError(true, false, false, true));
 
         // A configuration failure before any input can still leave a genuinely cold display.
         EncoderWatchdog replacement = new EncoderWatchdog(true);

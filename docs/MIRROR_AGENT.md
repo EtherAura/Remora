@@ -231,6 +231,15 @@ only the newest frame when the encoder falls behind.
 A RESIZE that arrives while a codec is being configured cannot interrupt it. The agent
 checks for one before the codec's first FORMAT and starts over at the new size.
 
+On a busy computer a codec call can outlive the platform's deadline. The codec then reports
+an error from `start()` or `stop()`, and `reset()` reports the same error instead of clearing
+it. Before the first picture, the agent repeats the first start once at the same size. Only
+a second failure moves on to a smaller size and then to the default encoder. After a picture
+has been sent, the agent retries at the same size, up to three errors in a row. A codec that
+`reset()` cannot clear is released, and a new instance of the same encoder takes its place.
+The display is not detached during a retry. A display without a surface is powered off, and
+the app-exit watch could take that for the app having left.
+
 The agent replies `u8 status  u32 sessionId`; a non-zero status is followed by a u16-prefixed UTF-8
 reason. On success the connection then *is* the session's control socket: control messages flow
 client → agent and device messages agent → client, as records (MIRROR_PROTOCOL.md §3–4).

@@ -245,6 +245,8 @@ public final class ScreenEncoder {
                 boolean codecStarted = false;
                 boolean captureStarted = false;
                 boolean directNext = false;
+                boolean retrying = false;
+                boolean codecDead = false;
                 String fallBackBecause = null;
                 try {
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -303,6 +305,11 @@ public final class ScreenEncoder {
                         final boolean timedOut = e instanceof NoOutputException;
                         final int smallerSize = smallerMaxSize(size[0], size[1]);
                         switch (retry.afterError(pinnedSilent, timedOut, fellBack, smallerSize > 0)) {
+                            case START_OVER:
+                                // Nothing has been shown yet: this is the first start again, and
+                                // it waits for the display's first frame as that one did.
+                                SystemClock.sleep(50);
+                                break;
                             case SAME_SIZE:
                                 SystemClock.sleep(50);
                                 watchdog.onRetry();
@@ -324,17 +331,19 @@ public final class ScreenEncoder {
                                         + " did the default " + activeEncoder + " (" + e.getMessage()
                                         + ")");
                         }
+                        retrying = true;
                         alive = true;
                     }
                 } finally {
                     runningCodec = null;
                     if (input != null) input.stop();
                     try {
-                        // On a resize, and when a probe hands the display to the codec, start()
-                        // replaces the surface on this same display. Setting it to null in
-                        // between powers the display off, and Android can deliver that sleep
-                        // request after the new surface is already showing the app.
-                        if (captureStarted && (stopped || !(clientResized || directNext)
+                        // On a resize, when a probe hands the display to the codec and on a
+                        // retry, start() replaces the surface on this same display. Setting it
+                        // to null in between powers the display off: Android can deliver that
+                        // sleep request after the new surface is already showing the app, and
+                        // a retry that takes seconds would look like the app having left.
+                        if (captureStarted && (stopped || !(clientResized || directNext || retrying)
                                 || !(capture instanceof NewDisplayCapture))) capture.stop();
                     } finally {
                         try {
@@ -346,6 +355,10 @@ public final class ScreenEncoder {
                                 }
                             }
                             codec.reset();
+                        } catch (IllegalStateException e) {
+                            // A call that outlived its deadline leaves an error that reset()
+                            // reports instead of clearing. Only a new instance can go on.
+                            codecDead = true;
                         } finally {
                             try {
                                 if (input != null) input.close();
@@ -361,6 +374,13 @@ public final class ScreenEncoder {
                     codec = null;
                     failed.release();
                     codec = createFallbackCodec(fallBackBecause);
+                } else if (codecDead && alive) {
+                    Ln.w("session " + sessionId + " video encoder " + activeEncoder
+                         + " could not be reset; using a new instance");
+                    final MediaCodec dead = codec;
+                    codec = null;
+                    dead.release();
+                    codec = MediaCodec.createByCodecName(activeEncoder);
                 }
             } while (alive);
         } finally {

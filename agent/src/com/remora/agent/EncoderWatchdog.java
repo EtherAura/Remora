@@ -7,12 +7,13 @@ final class EncoderWatchdog {
 
     enum Action { WAIT, NUDGE, TIMEOUT }
 
-    enum RetryAction { SAME_SIZE, SMALLER_SIZE, FALLBACK, FAIL }
+    enum RetryAction { START_OVER, SAME_SIZE, SMALLER_SIZE, FALLBACK, FAIL }
 
     /** Stream history survives codec restarts. Only another video frame replenishes the budget. */
     static final class Retry {
         private static final int MAX_CONSECUTIVE_ERRORS = 3;
         private boolean frameSent;
+        private boolean startedOver;
         private int consecutiveErrors;
 
         void onFrameSent() {
@@ -27,6 +28,12 @@ final class EncoderWatchdog {
                         ? RetryAction.SAME_SIZE : RetryAction.FAIL;
             }
             if (pinnedSilent && timedOut) return fellBack ? RetryAction.FAIL : RetryAction.FALLBACK;
+            // On a busy host a codec call can outlive its deadline and work a moment later.
+            // The stream gets one more first start before it settles for a smaller size.
+            if (!startedOver) {
+                startedOver = true;
+                return RetryAction.START_OVER;
+            }
             if (smallerSizeAvailable) return RetryAction.SMALLER_SIZE;
             return pinnedSilent && !fellBack ? RetryAction.FALLBACK : RetryAction.FAIL;
         }
