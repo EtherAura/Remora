@@ -15,6 +15,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Connect no longer assumes the device is ready when an adb state check fails
+  or is interrupted. It keeps retrying.
 - With another home app, Android's taskbar no longer disappears after a visit to Recents and
   stays hidden in the apps you open next. This needs the updated Android image.
 - If Docker cannot provide a single usable device address, Remora now reports that
@@ -28,6 +30,12 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   the device is stopped or its container no longer exists.
 - If Sleep cannot read the device's state, it now reports the problem and leaves
   the mirror open without trying to pause the device.
+- The auto-sleep service (`remora auto-sleep`, installed by `remora service`) restarts itself on
+  the new `remora` after an upgrade or a rebuild, at its next 30-second check, as the update
+  watcher does. Before, it ran the old copy until it was restarted by hand. A replacement that
+  cannot be started yet is retried at each check, and the running copy keeps watching meanwhile.
+  The restart starts a fresh idle count, so the first freeze after it can come up to
+  `auto_sleep_minutes` later.
 - If SSH drops or Docker returns an incomplete reply, Smart Connect now says it could
   not read the device's state and leaves the running device alone.
 - Remora now stops deployment if you enter several GPU modes, as in `gpu_mode=host,guest`.

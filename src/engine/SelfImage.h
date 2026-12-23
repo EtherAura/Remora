@@ -8,9 +8,9 @@
 namespace remora {
 
 // A long-running watcher that notices its own program file was replaced and starts the new one in
-// its place (`remora update-watch`). An upgrade renames the old binary away (or unlinks it) and
-// installs a new file at the path the unit runs; the running process keeps executing the old inode
-// until something restarts it, and nothing did.
+// its place (`remora update-watch` and `remora auto-sleep`). An upgrade renames the old binary away
+// (or unlinks it) and installs a new file at the path the unit runs; the running process keeps
+// executing the old inode until something restarts it, and nothing did.
 //
 // Two different things are needed, and they come from two different places:
 //   - WHAT IS RUNNING: the identity of the executing image, from a stat of the executing-image

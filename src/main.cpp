@@ -701,7 +701,7 @@ static int cmdUp(const QStringList &a) {
 }
 
 // The path this process was launched as and its arguments: captured first thing in main() and only
-// read after that, on the main thread (update-watch restarts itself from them).
+// read after that, on the main thread (update-watch and auto-sleep restart themselves from them).
 static QString gLaunchPath;
 static QStringList gStartArgv;
 
@@ -880,7 +880,7 @@ static int cmdUpdateWatch(const QStringList &a) {
 // remora auto-sleep [<profile>] — the idle watcher: when no local mirror client has been attached
 // to the profile's target for auto_sleep_minutes, freeze the device (docker pause — any Connect
 // wakes it in ~1s). Installed as a systemd unit by `remora service`; the config is re-read every
-// tick, so the GUI toggle applies without a restart.
+// tick, so the GUI toggle applies without a restart. One tick is runAutoSleepTick (AutoSleep.h).
 static int cmdAutoSleep(const QStringList &a) {
     const QStringList pos = positional(a);
     const QString path = defaultRemorarcPath();
@@ -888,29 +888,33 @@ static int cmdAutoSleep(const QStringList &a) {
     RealSpawner sp;
     ConsoleSink sink;
     QTextStream(stderr) << "remora auto-sleep: watching '" << inst << "' (Ctrl-C to stop)\n";
+    // A replaced remora (an upgrade installs a new file at the path the unit runs) takes over at
+    // the top of the next tick (AutoSleep.h has the order and what a fresh process starts over).
+    SelfImageWatch selfImage = SelfImageWatch::seeded(gLaunchPath, gStartArgv, realSelfImageOps());
+#ifdef Q_OS_UNIX
+    if (gLaunchPath.isEmpty())
+        QTextStream(stderr) << "remora auto-sleep: launched by a bare name — a replaced remora "
+                               "is not restarted automatically\n";
+#endif
     constexpr int kPollSec = 30;
-    AutoSleepEpisode episode;  // engine/AutoSleep.h: the idle count and the one-freeze mark
-    QString target;            // cached; macvlan auto-IP re-resolves after a miss
+    // Re-read by ops.autoSleepMinutes on every tick and used by the rest of that tick.
+    RemoraConfig cfg;
+    AutoSleepOps ops;
+    ops.instance = inst;
+    ops.autoSleepMinutes = [&] {
+        cfg = loadInstance(path, inst);
+        return cfg.advanced.autoSleepMinutes;
+    };
+    ops.resolveTarget = [&] { return resolveAdbTarget(sp, makeContext(cfg, inferBackend(cfg))); };
+    ops.mirrorClients = [&](const QString &target) { return countMirrorClients(sp, target); };
+    ops.freeze = [&] {
+        return sleepRun(inferBackend(cfg), cfg, sink, sp, std::nullopt, inst);
+    };
+    ops.say = [](const QString &line) { QTextStream(stderr) << line << Qt::endl; };
+    AutoSleepState state;
     for (;;) {
         QThread::sleep(kPollSec);
-        const RemoraConfig cfg = loadInstance(path, inst);
-        const std::optional<int> mins = cfg.advanced.autoSleepMinutes;
-        if (!mins || *mins <= 0) {  // disabled — stay resident so enabling applies live
-            episode.reset();
-            continue;
-        }
-        const Backend b = inferBackend(cfg);
-        if (target.isEmpty()) target = resolveAdbTarget(sp, makeContext(cfg, b));
-        if (target.isEmpty()) continue;  // container gone — nothing to freeze; retry next tick
-        if (countMirrorClients(sp, target) > 0) {
-            episode.reset();
-            continue;
-        }
-        if (!episode.idle(kPollSec, *mins)) continue;
-        QTextStream(stderr) << "no client for " << episode.idleSec << "s — freezing '" << inst
-                            << "'\n";
-        sleepRun(b, cfg, sink, sp, std::nullopt, inst);
-        episode.markAttempted();  // even on failure; a client reset re-arms
+        runAutoSleepTick(selfImage, state, ops, kPollSec);
     }
 }
 
