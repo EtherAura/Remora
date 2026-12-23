@@ -598,11 +598,12 @@ QVector<Step> imageBuildSteps(Spawner &sp, const ResolvedConfig &rc, const Image
 struct ClusterState {
     QVector<ContainerFacts> local;
     std::optional<QVector<ContainerFacts>> guest;  // nullopt = the docker host was unreachable
+    std::optional<QString> guestHome;  // only needed for remote data directories using ~
 };
 class ExclusionService {
 public:
     ExclusionService(Spawner &sp, QString guest) : sp_(sp), guest_(std::move(guest)) {}
-    ClusterState probe(bool includeGuest);
+    ClusterState probe(const ResolvedConfig &rc);
     // Stop one named container: `backend` selects the transport (local docker vs ssh). `target`
     // is the container's adb serial when the caller can resolve it — it lets the teardown reap
     // take the mirror clients too, not just the encoder (bd remora-e5x.19.1).
@@ -884,6 +885,9 @@ struct CheckinRestore {
 // identity files from memory, so a restore against a running one can be silently undone.
 CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QString &containerName,
                                       const QString &sshHost, const QString &instance);
+
+// The shape probe and bind comparison expand the same two forms, ~ and ~/...
+bool dataDirUsesHome(const QString &dataDir);
 
 // How the instance's data dir is laid out, read on whichever host will run docker — the LOCAL
 // filesystem for bare, over ssh for remote. Runs BEFORE the container exists, which is the whole

@@ -87,6 +87,8 @@ static QString smartImageId(bool stale = false) {
     return QStringLiteral("sha256:") + QString(64, QLatin1Char(stale ? 'b' : 'a'));
 }
 
+static const QString kGuestHomeCommand = QStringLiteral("printf '%s\\n' \"${HOME:?}\"");
+
 class FakeSpawner : public Spawner {
 public:
     bool inDocker = true, ashmem = true, imagePresent = true;
@@ -122,6 +124,7 @@ public:
     QHash<QString, QString> exclPorts;  // container name -> host port, e.g. "5555"
     QHash<QString, QString> exclBinds;  // container name -> bind, e.g. "/data-dir:/data"
     QHash<QString, QString> exclDevices;  // container name -> device, e.g. "/dev/video0"
+    ProcResult guestHomeResult;  // empty by default, so only explicitly staged homes can match
     // What the host-side /data shape probe reports: missing / empty / layered / flat. Default
     // "missing" — a host with nothing on it yet, which is what the rest of this fake models and
     // what a first deploy sees, so no existing test acquires a shape it never declared.
@@ -723,6 +726,7 @@ private:
     }
     ProcResult ssh(const QString &remote) {
         auto R = [](int rc, QString out = {}, QString err = {}) { return ProcResult{rc, out, err}; };
+        if (remote == kGuestHomeCommand) return guestHomeResult;
         if (remote == "echo ok") return sshProbeResult.value_or(sshOk ? R(0, "ok\n") : R(1));
         if (remote == "docker info >/dev/null 2>&1 && echo ok" && remoteDockerProbeResult)
             return *remoteDockerProbeResult;
@@ -5451,6 +5455,131 @@ exit "$CPU_RC"
                             [&](const Conflict &c) { seen = c; return false; }));
         QCOMPARE(seen.holder, QStringLiteral("other"));
         QVERIFY(seen.reason.contains(QStringLiteral(".remora-bm-data")));
+    }
+
+    void remoteHomeBindConflict() {
+        FakeSpawner sp;
+        sp.guestPs = QStringLiteral("holder\n");
+        sp.exclPorts["holder"] = QStringLiteral("5555");
+        sp.exclBinds["holder"] = QStringLiteral("/srv/guest/remora-data:/data-diff");
+        sp.guestHomeResult = {0, "/srv/guest\n", {}};
+        RemoraConfig cfg = withGuest();  // default remote data directory is ~/remora-data
+        cfg.backend.containerName = QStringLiteral("second");
+        cfg.backend.hostAdbPort = 5599;
+        RecordingSink sink;
+        std::optional<Conflict> seen;
+        const bool ok = connectRun(Backend::Remote, cfg, sink, sp, std::nullopt, {},
+                                   [&](const Conflict &c) { seen = c; return false; });
+        QVERIFY2(seen.has_value(),
+                 "No conflict reported for ~/remora-data bound as /srv/guest/remora-data");
+        QCOMPARE(seen->holder, QStringLiteral("holder"));
+        QCOMPARE(seen->reason, QStringLiteral("the data dir ~/remora-data"));
+        QVERIFY(!seen->sameName);
+        QVERIFY(!ok);
+        QVERIFY(!hasCall(sp, "docker rm"));
+        QVERIFY(!hasCall(sp, "docker run"));
+        QCOMPARE(sp.spawnCount, 0);
+        const auto probe = Spawner::sshArgv(*cfg.backend.sshHost, kGuestHomeCommand);
+        QCOMPARE(sp.calls.count(probe.join(QLatin1Char(' '))), 1);
+        QCOMPARE(sp.timedCallsMs, QList<int>{10000});
+    }
+
+    void remoteHomeBindPaths_data() {
+        QTest::addColumn<QString>("dir");
+        QTest::addColumn<QString>("bind");
+        QTest::addColumn<QString>("home");
+        QTest::addColumn<bool>("ask");
+        QTest::addColumn<bool>("match");
+        const auto row = [](const char *name, const QString &dir, const QString &bind, bool ask,
+                            bool match, const QString &home = QStringLiteral("/srv/guest")) {
+            QTest::newRow(name) << dir << bind << home << ask << match;
+        };
+        row("home", "~", "/srv/guest:/data", true, true);
+        row("spaces", "~/Phone's data", "/srv/guest dir /Phone's data:/data:rw", true, true,
+            "/srv/guest dir ");
+        row("literal", "~/remora-data", "~/remora-data:/data-diff", true, true);
+        row("other-home", "~/remora-data", "/srv/other/remora-data:/data", true, false);
+        row("longer-dir", "~/remora-data", "/srv/guest/remora-data-old:/data", true, false);
+        row("shared-base", "~/remora-data", "/srv/guest/remora-data-base:/data-base", true, false);
+        row("absolute", "/srv/guest/data", "/srv/guest/data:/data", false, true);
+        row("named-tilde", "~other/data", "/srv/guest/data:/data", false, false);
+        row("embedded-tilde", "dir/~/data", "/srv/guest/data:/data", false, false);
+        row("empty-dir", "", "/srv/guest:/data", false, false);
+        row("no-containers", "~/remora-data", "", false, false);
+    }
+
+    void remoteHomeBindPaths() {
+        QFETCH(QString, dir);
+        QFETCH(QString, bind);
+        QFETCH(QString, home);
+        QFETCH(bool, ask);
+        QFETCH(bool, match);
+        FakeSpawner sp;
+        if (!bind.isEmpty()) {
+            sp.guestPs = QStringLiteral("holder\n");
+            sp.exclBinds["holder"] = bind;
+        }
+        sp.guestHomeResult = {0, home + QLatin1Char('\n'), {}};
+        const auto rc = resolve(withGuest(withDataDir(dir)), Backend::Remote);
+        const auto state = ExclusionService(sp, *rc.sshHost).probe(rc);
+        const auto probe = Spawner::sshArgv(*rc.sshHost, kGuestHomeCommand);
+        QCOMPARE(sp.calls.count(probe.join(QLatin1Char(' '))), ask ? 1 : 0);
+        QCOMPARE(state.guestHome.has_value(), ask);
+        if (ask) QCOMPARE(*state.guestHome, home);
+        QCOMPARE(conflictFor(state, Backend::Remote, rc).has_value(), match);
+        QCOMPARE(rc.dataDir, dir);
+    }
+
+    void invalidRemoteHomePreservesFacts_data() {
+        QTest::addColumn<ProcResult>("reply");
+        QTest::newRow("failed") << ProcResult{1, "/srv/guest\n", {}};
+        QTest::newRow("timeout") << ProcResult{124, "/srv/guest\n", "Timed out"};
+        QTest::newRow("empty") << ProcResult{};
+        QTest::newRow("empty-line") << ProcResult{0, "\n", {}};
+        QTest::newRow("stderr-only") << ProcResult{0, {}, "/srv/guest\n"};
+        QTest::newRow("relative") << ProcResult{0, "srv/guest\n", {}};
+        QTest::newRow("leading-space") << ProcResult{0, " /srv/guest\n", {}};
+        QTest::newRow("unterminated") << ProcResult{0, "/srv/guest", {}};
+        QTest::newRow("two-lines") << ProcResult{0, "/srv/guest\n/srv/other\n", {}};
+        QTest::newRow("extra-newline") << ProcResult{0, "/srv/guest\n\n", {}};
+        QTest::newRow("embedded-cr") << ProcResult{0, "/srv/guest\rother\n", {}};
+        QTest::newRow("embedded-nul") << ProcResult{0, QStringLiteral("/srv/guest\0other\n"), {}};
+    }
+
+    void invalidRemoteHomePreservesFacts() {
+        QFETCH(ProcResult, reply);
+        FakeSpawner sp;
+        sp.guestPs = QStringLiteral("holder\n");
+        sp.exclBinds["holder"] = QStringLiteral("/srv/guest/remora-data:/data-diff");
+        sp.exclPorts["holder"] = QStringLiteral("5599");
+        sp.exclDevices["holder"] = QStringLiteral("/dev/video0");
+        sp.guestHomeResult = reply;
+        const auto rc = resolve(withGuest(), Backend::Remote);
+        const auto state = ExclusionService(sp, *rc.sshHost).probe(rc);
+        QCOMPARE(sp.timedCallsMs, QList<int>{10000});
+        QVERIFY(!state.guestHome);
+        QVERIFY(!conflictFor(state, Backend::Remote, rc));
+
+        // Reuse the same inspection so a failed home lookup cannot silently drop other facts.
+        const auto check = [&](const ResolvedConfig &profile, const QString &reason, bool sameName = false) {
+            const auto conflict = conflictFor(state, Backend::Remote, profile);
+            QVERIFY(conflict);
+            QCOMPARE(conflict->holder, QStringLiteral("holder"));
+            QCOMPARE(conflict->reason, reason);
+            QCOMPARE(conflict->sameName, sameName);
+        };
+        auto absolute = rc;
+        absolute.dataDir = QStringLiteral("/srv/guest/remora-data");
+        check(absolute, QStringLiteral("the data dir /srv/guest/remora-data"));
+        auto named = rc;
+        named.containerName = QStringLiteral("holder");
+        check(named, QStringLiteral("the same container name"), true);
+        auto port = rc;
+        port.hostAdbPort = 5599;
+        check(port, QStringLiteral("the host adb port 5599"));
+        auto camera = rc;
+        camera.cameraDevices = QStringList{QStringLiteral("/dev/video0")};
+        check(camera, QStringLiteral("the device /dev/video0"));
     }
 
     // dataBaseDir is the SHARED overlayfs lowerdir — every profile on the host is meant to bind it,

@@ -15,6 +15,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora now warns when another container is using a remote profile's data directory,
+  even for paths like `~/remora-data`.
 - Connect no longer assumes the device is ready when an adb state check fails
   or is interrupted. It keeps retrying.
 - With another home app, Android's taskbar no longer disappears after a visit to Recents and

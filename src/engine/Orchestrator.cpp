@@ -241,8 +241,7 @@ bool connectRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner
     if (learnImageRoot(sp, ctx.rc) || managed)
         ctx = makeContext(cfg, backend, caps, windowTitle, fullscreenDisplay);
     ExclusionService excl(sp, ctx.guest);
-    const bool includeGuest = (backend == Backend::Remote);
-    const ClusterState state = excl.probe(includeGuest);
+    const ClusterState state = excl.probe(ctx.rc);
     if (const auto conflict = conflictFor(state, backend, ctx.rc)) {
         const bool consent = onConflict ? onConflict(*conflict) : false;
         if (!consent) return false;

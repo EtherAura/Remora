@@ -345,6 +345,10 @@ CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QStrin
     return res;
 }
 
+bool dataDirUsesHome(const QString &dataDir) {
+    return dataDir == QLatin1String("~") || dataDir.startsWith(QLatin1String("~/"));
+}
+
 // The data dir's shape, in one round trip on the host that will run docker. One word out:
 // missing / empty / layered / flat.
 //
@@ -357,9 +361,9 @@ CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QStrin
 // Require a nonempty HOME so ~/... cannot turn into an absolute path at the filesystem root.
 // Quote the literal suffix and every use of D. sshArgv quotes the entire script separately.
 static QString dataShapeScan(const QString &dataDir) {
-    const bool useHome = dataDir == QLatin1String("~") || dataDir.startsWith(QLatin1String("~/"));
-    const QString path = useHome ? QStringLiteral("\"${HOME:?}\"") + shellQuote(dataDir.mid(1))
-                                 : shellQuote(dataDir);
+    const QString path = dataDirUsesHome(dataDir)
+                             ? QStringLiteral("\"${HOME:?}\"") + shellQuote(dataDir.mid(1))
+                             : shellQuote(dataDir);
     return QStringLiteral(
                "D=%1; if [ ! -d \"$D\" ]; then echo missing; "
                "elif [ -d \"$D/upper\" ]; then echo layered; "

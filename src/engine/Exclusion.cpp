@@ -31,20 +31,35 @@ QVector<ContainerFacts> inspectAll(Spawner &sp, const QSet<QString> &names, cons
     return r.rc == 0 ? parseDockerInspectFacts(r.out) : QVector<ContainerFacts>{};
 }
 
+std::optional<QString> probeGuestHome(Spawner &sp, const QString &guest) {
+    const QString cmd = QStringLiteral("printf '%s\\n' \"${HOME:?}\"");
+    const auto r = sp.runTimed(Spawner::sshArgv(guest, cmd), 10000);
+    // Require the complete printf record. Trimming could hide an extra line or change a path.
+    if (r.rc != 0 || !r.out.startsWith(QLatin1Char('/')) || !r.out.endsWith(QLatin1Char('\n')))
+        return std::nullopt;
+    const QString home = r.out.chopped(1);
+    if (home.contains(QLatin1Char('\n')) || home.contains(QLatin1Char('\r')) ||
+        home.contains(QChar::Null))
+        return std::nullopt;
+    return home;
+}
+
 }  // namespace
 
-ClusterState ExclusionService::probe(bool includeGuest) {
+ClusterState ExclusionService::probe(const ResolvedConfig &rc) {
     ClusterState st;
-    // includeGuest is "the docker host is not this machine". In that case the local containers
-    // are irrelevant to the decision, so do not pay for a second local call to inspect them.
-    if (!includeGuest) {
+    // Only inspect containers on the host that will run this profile.
+    if (rc.backend == Backend::Bare) {
         st.local = inspectAll(
             sp_, parseDockerPsNames(sp_.run({"docker", "ps", "--format", "{{.Names}}"}).out),
             QString());
         return st;
     }
     auto r = sp_.run(Spawner::sshArgv(guest_, "docker ps --format '{{.Names}}'"));
-    if (r.rc == 0) st.guest = inspectAll(sp_, parseDockerPsNames(r.out), guest_);
+    if (r.rc != 0) return st;
+    st.guest = inspectAll(sp_, parseDockerPsNames(r.out), guest_);
+    if (!st.guest->isEmpty() && dataDirUsesHome(rc.dataDir))
+        st.guestHome = probeGuestHome(sp_, guest_);
     return st;
 }
 
@@ -92,6 +107,11 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     // writing one /data is corruption. dataBaseDir is deliberately NOT checked — under
     // use_overlayfs it is the shared lowerdir that every profile on the host is meant to share.
     const QString port = QString::number(rc.hostAdbPort);
+    // Docker sees the source after the remote shell expands ~. Keep the profile's spelling too.
+    std::optional<QString> expandedDataDir;
+    if (backend == Backend::Remote && s.guestHome && dataDirUsesHome(rc.dataDir))
+        expandedDataDir = *s.guestHome + rc.dataDir.mid(1);
+
     // Device nodes this profile claims EXCLUSIVELY. GPU render nodes are deliberately absent:
     // they are genuinely multi-client and every instance is meant to share one. Cameras are not —
     // V4L2 capture is single-opener, so the second instance's camera simply fails to open. That is
@@ -102,7 +122,8 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     for (const ContainerFacts &c : running) {
         if (c.hostPorts.contains(port))
             return Conflict{c.name, QStringLiteral("the host adb port %1").arg(port), false};
-        if (!rc.dataDir.isEmpty() && c.bindSources.contains(rc.dataDir))
+        if ((!rc.dataDir.isEmpty() && c.bindSources.contains(rc.dataDir)) ||
+            (expandedDataDir && c.bindSources.contains(*expandedDataDir)))
             return Conflict{c.name, QStringLiteral("the data dir %1").arg(rc.dataDir), false};
         for (const QString &dev : exclusive)
             if (c.devices.contains(dev))

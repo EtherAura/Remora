@@ -1991,6 +1991,138 @@ private slots:
         }
     }
 
+    // The agent's init rc comes in a pair, one per delivery road: the bind-mounted rc beside the
+    // dev dex, and the rc the image bakes beside the jar it built. The baked one says it is the
+    // mounted one with only the class path changed; this holds it to that, and holds each class
+    // path to what its road really puts there. A drift in any of them stops the agent starting on
+    // one road while everything else stays green.
+    static QStringList agentRcStanza(const QString &rel) {
+        QFile f(sourcePath(rel));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        // init reads `#` at the start of a token as a comment to the end of the line.
+        static const QRegularExpression comment(QStringLiteral("(^|\\s)#.*$"));
+        QStringList lines;
+        for (QString l : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'))) {
+            l.remove(comment);
+            l = l.trimmed();
+            if (!l.isEmpty()) lines << l;
+        }
+        return lines;
+    }
+    static QStringList classPaths(const QStringList &lines) {
+        static const QRegularExpression cp(QStringLiteral("(?:^|\\s)-Djava\\.class\\.path=(\\S*)"));
+        QStringList out;
+        for (const QString &l : lines)
+            for (auto it = cp.globalMatch(l); it.hasNext();) out << it.next().captured(1);
+        return out;
+    }
+    static QString bpModule(const QString &bp, const QString &type) {
+        const QRegularExpression re(QStringLiteral("(?:^|\\n)\\s*%1\\s*\\{([^}]*)\\}")
+                                        .arg(QRegularExpression::escape(type)));
+        QStringList blocks;
+        for (auto it = re.globalMatch(bp); it.hasNext();) blocks << it.next().captured(1);
+        return blocks.size() == 1 ? blocks.first() : QString();
+    }
+    static QString bpField(const QString &block, const QString &key) {
+        const QRegularExpression re(QStringLiteral("(?:^|\\n)\\s*%1\\s*:\\s*([^,\\n]+),?")
+                                        .arg(QRegularExpression::escape(key)));
+        const auto m = re.match(block);
+        return m.hasMatch() ? m.captured(1).trimmed() : QString();
+    }
+
+    void agentInitRcPairMatchesBothRoads() {
+        const QString mountRel = QStringLiteral("vendor/container-scripts/remora-agent.rc");
+        const QString bakeDir = QStringLiteral("vendor/source-build/features/remora_agent");
+        const QStringList mount = agentRcStanza(mountRel);
+        const QStringList baked = agentRcStanza(bakeDir + QStringLiteral("/remora-agent.rc"));
+        QVERIFY2(!mount.isEmpty(), "the bind-mount agent rc is missing or empty");
+        QVERIFY2(!baked.isEmpty(), "the baked agent rc is missing or empty");
+
+        // One service stanza each, and that one is remora_agent. init splits words on tabs too.
+        static const QRegularExpression serviceLine(QStringLiteral("^service\\s"));
+        static const QRegularExpression blank(QStringLiteral("\\s+"));
+        for (const QStringList *rc : {&mount, &baked}) {
+            const QStringList services = rc->filter(serviceLine);
+            QCOMPARE(services.size(), 1);
+            QCOMPARE(services.first().split(blank).at(1), QStringLiteral("remora_agent"));
+        }
+
+        // (a) Identical once comments are gone, except for the one class path value.
+        const QStringList mountCp = classPaths(mount);
+        const QStringList bakedCp = classPaths(baked);
+        QCOMPARE(mountCp.size(), 1);
+        QCOMPARE(bakedCp.size(), 1);
+        QVERIFY(!mountCp.first().isEmpty());
+        QVERIFY(!bakedCp.first().isEmpty());
+        const auto neutral = [](QStringList rc, const QString &cp) {
+            const QString from = QStringLiteral("-Djava.class.path=") + cp;
+            for (QString &l : rc)
+                if (l.contains(from)) l.replace(from, QStringLiteral("-Djava.class.path=<cp>"));
+            return rc;
+        };
+        QCOMPARE(neutral(baked, bakedCp.first()), neutral(mount, mountCp.first()));
+
+        // (b) The mounted rc loads the dex exactly where buildDockerRunArgv mounts it.
+        ResolvedConfig c = bareCfg();
+        c.agentDexPath = QString("/opt/remora/vendor/agent/agent.dex");
+        c.agentInitRcPath = QString("/opt/remora/vendor/container-scripts/remora-agent.rc");
+        const QString prefix = *c.agentDexPath + QLatin1Char(':');
+        QStringList dexDest;
+        for (const QString &a : buildDockerRunArgv(c))
+            if (a.startsWith(prefix) && a.endsWith(QStringLiteral(":ro")))
+                dexDest << a.mid(prefix.size(), a.size() - prefix.size() - 3);
+        QCOMPARE(dexDest.size(), 1);
+        QCOMPARE(mountCp.first(), dexDest.first());
+
+        // (c) The baked rc loads the jar Android.bp builds, from where it installs it, and
+        // Android.bp installs that rc where init reads it.
+        QFile bpFile(sourcePath(bakeDir + QStringLiteral("/Android.bp")));
+        QVERIFY(bpFile.open(QIODevice::ReadOnly));
+        // Without its comments. Strings match first and stay: "src/**/*.java" opens no comment.
+        static const QRegularExpression bpComment(
+            QStringLiteral("(\"(?:[^\"\\\\\\n]|\\\\.)*\"|`[^`]*`)|//[^\\n]*|/\\*.*?(?:\\*/|\\z)"),
+            QRegularExpression::DotMatchesEverythingOption);
+        const QString bp =
+            QString::fromUtf8(bpFile.readAll()).replace(bpComment, QStringLiteral("\\1 "));
+        const QString lib = bpModule(bp, QStringLiteral("java_library"));
+        QVERIFY2(!lib.isEmpty(), "Android.bp has no single java_library");
+        const QRegularExpression quoted(QStringLiteral("^\"([^\"]+)\"$"));
+        const auto libName = quoted.match(bpField(lib, QStringLiteral("name")));
+        QVERIFY(libName.hasMatch());
+        QCOMPARE(bpField(lib, QStringLiteral("system_ext_specific")), QStringLiteral("true"));
+        QCOMPARE(bpField(lib, QStringLiteral("installable")), QStringLiteral("true"));
+        QCOMPARE(bakedCp.first(),
+                 QStringLiteral("/system_ext/framework/%1.jar").arg(libName.captured(1)));
+        const QString etc = bpModule(bp, QStringLiteral("prebuilt_etc"));
+        QVERIFY2(!etc.isEmpty(), "Android.bp has no single prebuilt_etc for the rc");
+        QCOMPARE(bpField(etc, QStringLiteral("src")), QStringLiteral("\"remora-agent.rc\""));
+        QCOMPARE(bpField(etc, QStringLiteral("sub_dir")), QStringLiteral("\"init\""));
+        QCOMPARE(bpField(etc, QStringLiteral("system_ext_specific")), QStringLiteral("true"));
+
+        // (d) The main class the service line names is one the agent's sources define.
+        const QStringList tok = baked.filter(serviceLine).first().split(blank);
+        QVERIFY(tok.size() >= 6);
+        QCOMPARE(tok.at(2), QStringLiteral("/system/bin/app_process"));
+        const QString mainClass = tok.last();
+        QVERIFY(QRegularExpression(QStringLiteral("^[A-Za-z_][\\w]*(\\.[A-Za-z_][\\w]*)+$"))
+                    .match(mainClass)
+                    .hasMatch());
+        const QString mainSrc = sourcePath(QStringLiteral("agent/src/")
+                                           + QString(mainClass).replace(QLatin1Char('.'), QLatin1Char('/'))
+                                           + QStringLiteral(".java"));
+        QVERIFY2(QFileInfo(mainSrc).isFile(), qPrintable(mainSrc + QStringLiteral(" is missing")));
+
+        // (e) The start menu's icon dump loads the same jar the baked service does.
+        QFile appMenu(sourcePath(QStringLiteral("src/engine/AppMenu.cpp")));
+        QVERIFY(appMenu.open(QIODevice::ReadOnly));
+        const QString menu = QString::fromUtf8(appMenu.readAll());
+        static const QRegularExpression classpath(QStringLiteral("CLASSPATH=([^\\s\"]+)"));
+        QStringList menuCp;
+        for (auto it = classpath.globalMatch(menu); it.hasNext();) menuCp << it.next().captured(1);
+        QVERIFY2(!menuCp.isEmpty(), "AppMenu.cpp no longer names a CLASSPATH");
+        for (const QString &cp : menuCp) QCOMPARE(cp, bakedCp.first());
+    }
+
     // bd remora-28ix.3.4 — where agentBaked comes from: the profile requesting the mirror_agent
     // build feature (a source build stages it whether or not any tag advertises it), or the
     // resolved tag being registered as providing it. Since the flip, the A17 tags advertise the

@@ -27,15 +27,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Qt WebEngine is the heavy one and it is genuinely required (CMakeLists asks for
-      # WebEngineWidgets); FFmpeg's dev headers are what the mirror decodes with, and
-      # libffmpeg-nvenc-dev is FFmpeg's NVIDIA loader (ffnvcodec), which the mirror's CUDA interop
-      # includes — it loads the driver at runtime, so no NVIDIA driver or CUDA toolkit is needed.
+      # Qt WebEngine is the heavy one, and the default build requires it (CMakeLists asks for
+      # WebEngineWidgets unless REMORA_WEBENGINE=OFF); FFmpeg's dev headers are what the mirror
+      # decodes with, and libffmpeg-nvenc-dev is FFmpeg's NVIDIA loader (ffnvcodec), which the
+      # mirror's CUDA interop includes — it loads the driver at runtime, so no NVIDIA driver or
+      # CUDA toolkit is needed.
       # The build also compiles the native helpers in vendor/native: fwd and uinput-kbd statically
       # (libc.a comes with build-essential's libc6-dev), and the host frame decoder against libva.
       # The host frame encoder needs FFmpeg 7 and is skipped here — this runner has 6.1.
       # release.yml installs the same list for the .deb, and the sanitizers job below, codeql.yml
-      # and coverage.yml install it to build the same tree; keep them in step.
+      # and coverage.yml install it to build the same tree; keep them in step. The no-webengine job
+      # below installs it with one difference: libqt6opengl6-dev in place of qt6-webengine-dev.
       - name: Install dependencies
         uses: ./.github/actions/apt-install
         with:
@@ -107,6 +109,43 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: ctest --test-dir build/sanitize --output-on-failure
+
+  # The build a package without Qt WebEngine makes (REMORA_WEBENGINE=OFF: Reddit sign-in is manual),
+  # built and put through the whole test suite. The build and sanitizers jobs install WebEngine and
+  # build with it, so neither would notice this build breaking. The package is left out on purpose:
+  # a REQUIRED that asks for WebEngine whatever the option says fails Configure here, and an include
+  # of one of its headers outside the code REMORA_HAVE_WEBENGINE guards fails Build.
+  no-webengine:
+    name: build + test without Qt WebEngine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The build job's list with one difference: libqt6opengl6-dev in place of qt6-webengine-dev.
+      # It holds the development files of OpenGLWidgets, which the mirror's window needs, and is
+      # named so that finding them does not hang on what else happens to pull it in.
+      - name: Install dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            build-essential cmake ninja-build extra-cmake-modules
+            qt6-base-dev libqt6sql6-sqlite qt6-multimedia-dev libqt6opengl6-dev
+            libgl1-mesa-dev libffmpeg-nvenc-dev
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+            libva-dev libssl-dev
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON \
+            -DREMORA_WEBENGINE=OFF
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build --output-on-failure
 
   scripts:
     name: shell scripts
