@@ -29,6 +29,7 @@
 #include "core/Resolver.h"
 #include "core/SourcePatches.h"
 #include "engine/AppTransfer.h"
+#include "engine/Appearance.h"
 #include "engine/HostShell.h"
 #include "engine/PlayInstall.h"
 #include "engine/RedditLogin.h"
@@ -169,6 +170,7 @@ public:
     QString playInstallOut;
     int playInstallRc = 0;
     bool containerHasC2 = true;     // smart connect: container was booted with the c2 boot arg
+    bool containerOverlayfs = true;
     // The canned container's fps boot arg. Defaults to 60 because the RESOLVER defaults fps to
     // 60 (a17-30hz fix) — a current container carries it, so the whole-set compare
     // (bd remora-wlun) reads the default canned container as current. nullopt or another value
@@ -454,12 +456,14 @@ public:
                                              "androidboot.remora_width=3760\n"
                                              "androidboot.remora_height=1992\n"
                                              "androidboot.remora_dpi=320\n"
-                                             "androidboot.use_remora_overlayfs=1\n"
-                                             "%3%4%5"
-                                             "binds=%6\n"
-                                             "devs=%7\n"
-                                             "nets=%8\n%9")
+                                             "%3%4%5%6"
+                                             "binds=%7\n"
+                                             "devs=%8\n"
+                                             "nets=%9\n%10")
                                   .arg(smartImageId(), probeGpuMode,
+                                       containerOverlayfs
+                                           ? QStringLiteral("androidboot.use_remora_overlayfs=1\n")
+                                           : QString(),
                                        containerHasC2
                                            ? QStringLiteral("androidboot.use_remora_c2=1\n")
                                            : QString(),
@@ -1225,6 +1229,34 @@ static QVector<PrereqResult> storeRows(const QVector<PrereqResult> &rows) {
     return out;
 }
 
+// Answers runTimed() from a list of replies in order and records every argv. A call with no reply
+// left, or one that does not come through runTimed(), gets rc -1 and is counted in `unscripted`.
+class ScriptedSpawner : public Spawner {
+public:
+    explicit ScriptedSpawner(const QList<ProcResult> &script) : replies(script) {}
+
+    QList<ProcResult> replies;  // what is left of the script
+    QList<QStringList> calls;
+    int unscripted = 0;
+
+    ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                   const LineSink &) override {
+        calls << argv;
+        ++unscripted;
+        return {-1, {}, {}};
+    }
+    ProcResult runTimed(const QStringList &argv, int, const LineSink &) override {
+        if (replies.isEmpty()) return run(argv, {}, {});
+        calls << argv;
+        return replies.takeFirst();
+    }
+    Detached spawnDetached(const QStringList &argv, const QMap<QString, QString> &) override {
+        run(argv, {}, {});
+        return {};
+    }
+    bool detachedAlive(const Detached &) override { return false; }
+};
+
 #ifdef Q_OS_LINUX
 // SelfImageWatch fixtures: real files and stat/access in a private temporary directory, with only
 // exec replaced by a recorder, so nothing is ever exec'd in the test runner.
@@ -1363,11 +1395,80 @@ static RemoraConfig withDataDir(const QString &dataDir,
     return c;
 }
 
+// An `ssh` that behaves as OpenSSH 10.1 and newer do towards a server with no post-quantum key
+// exchange: the warning on stderr, CR LF and all, then whatever `reply` does (remora-uguj). With
+// QUIET_SSH set it is the same ssh without the warning. Builtins only, so PATH may hold nothing else.
+static void writeWarningSsh(const QString &dir, const QByteArray &reply) {
+    writeExec(QDir(dir).filePath(QStringLiteral("ssh")), R"sh(#!/bin/sh
+[ -n "$QUIET_SSH" ] || printf '%s\r\n' \
+    '** WARNING: connection is not using a post-quantum key exchange algorithm.' \
+    '** This session may be vulnerable to "store now, decrypt later" attacks.' \
+    '** The server may need to be upgraded. See https://openssh.com/pq.html' >&2
+)sh" + reply);
+}
+
+// …replying with what the test put in the environment.
+static const QByteArray kReplayReply =
+    "printf '%s' \"$REPLY_OUT\"\nprintf '%s' \"$REPLY_ERR\" >&2\nexit \"$REPLY_RC\"\n";
+
+// …replying as a healthy docker host with one running device, to every probe `check`, `status` and
+// Connect send. $6 is the payload, still in the quotes Spawner::sshArgv puts around it.
+static const QByteArray kHealthyHostReply = R"sh(
+case "$6" in
+    *"docker info --format"*) echo '{"Driver":"overlay2"}' ;;
+    *"echo ok"*) echo ok ;;
+    *"ip -o -4 route"*)
+        echo 'default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.5 metric 100'
+        echo '--'
+        echo '2: eth0    inet 192.0.2.5/24 brd 192.0.2.255 scope global eth0' ;;
+    *"for r in /dev/dri/renderD"*) echo '/dev/dri/renderD128 amdgpu /dev/dri/card1' ;;
+    *"ls /dev/video"*) echo /dev/video0 ;;
+    *"echo layered"*) echo layered ;;
+    *"remora.arch_variant"*) printf 'arch_variant=sandybridge\nflags : avx f16c\n' ;;
+    *"{{.State}}"*) printf 'other running\nremora-probe running\n' ;;
+    *"{{range .Args}}"*) echo androidboot.remora_gpu_node=/dev/dri/renderD128 ;;
+    *"fwd_l="*) printf 'fwd_l=1\nadbd_l=1\nsvc=running\n' ;;
+    *"checkin_id_token"*) printf '%s\n' 4242424242 1 77777 1000 900000000 ;;
+    *"getprop sys.boot_completed"*) echo 1 ;;
+    *"getprop ro.hardware.gralloc"*) echo gbm ;;
+    *"dumpsys SurfaceFlinger"*) echo 'GLES: AMD, Radeon Graphics, OpenGL ES 3.2' ;;
+esac
+)sh";
+
+// The scripted device behind a real ssh process: each ssh call leaves through RealSpawner and the
+// stand-in on PATH, which prints the warning and then the reply FakeSpawner had for it. adb, the
+// mirror and every other local command stay fake.
+class WarningSshSpawner : public FakeSpawner {
+public:
+    int sshRuns = 0, warned = 0;
+
+    ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                   const LineSink &log) override {
+        const ProcResult reply = FakeSpawner::run(argv, env, log);
+        if (argv.value(0) != QLatin1String("ssh")) return reply;
+        ++sshRuns;
+        const ProcResult r = RealSpawner().run(argv,
+                                               {{QStringLiteral("REPLY_OUT"), reply.out},
+                                                {QStringLiteral("REPLY_ERR"), reply.stderrTail},
+                                                {QStringLiteral("REPLY_RC"), QString::number(reply.rc)}},
+                                               log);
+        if (r.stderrTail.startsWith(QLatin1String("** WARNING: "))) ++warned;
+        return r;
+    }
+};
+
 class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
     enum class HandshakePath { Initial, Reconnect, Direct };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
+    enum class BootOutcome { Ready, Unfinished, Unreadable, Intermittent, Unstable, Lost };
+    struct BootCall {
+        int timeoutMs;
+        ProcResult reply;
+        int runtimeMs = 0;
+        bool reconnect = false;
+    };
     enum class WipeOutcome { Unreadable, Running, Wiped, RemovalFailed };
 
 private slots:
@@ -5439,6 +5540,64 @@ exit "$CPU_RC"
         QVERIFY(!seen.sameName);
     }
 
+    void macvlanDoesNotClaimHostAdbPort_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("pinned");
+        QTest::addColumn<bool>("claimsPort");
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "pinned") << backend << QStringLiteral("macvlan") << true << false;
+            QTest::newRow(prefix + "automatic") << backend << QStringLiteral("macvlan") << false << false;
+            QTest::newRow(prefix + "bridge") << backend << QStringLiteral("bridge") << false << true;
+            QTest::newRow(prefix + "unset") << backend << QString{} << false << true;
+        }
+    }
+
+    void macvlanDoesNotClaimHostAdbPort() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, mode);
+        QFETCH(bool, pinned);
+        QFETCH(bool, claimsPort);
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("second");
+        cfg.backend.hostAdbPort = 5555;
+        cfg.backend.dataDir = QStringLiteral("/srv/profiles/second");
+        cfg.input.cameraDevices = QStringList{QStringLiteral("/dev/video0")};
+        if (!mode.isEmpty()) cfg.network.networkMode = mode;
+        if (pinned) cfg.network.macvlanIp = QStringLiteral("192.0.2.77");
+        const auto rc = resolve(cfg, backend);
+        QCOMPARE(rc.hostAdbPort, 5555);
+        QCOMPARE(rc.macvlanIp.has_value(), pinned);
+
+        ClusterState state;
+        const bool remote = backend == Backend::Remote;
+        auto &running = remote ? state.guest.emplace() : state.local;
+        ContainerFacts holder{QStringLiteral("first"), {QStringLiteral("5555")}, {}, {}};
+        const auto check = [&](const QString &reason, bool sameName = false) {
+            running = {holder};
+            const auto conflict = conflictFor(state, rc.backend, rc);
+            QCOMPARE(conflict.has_value(), !reason.isEmpty());
+            if (conflict) {
+                QCOMPARE(conflict->reason, reason);
+                QCOMPARE(conflict->holder, holder.name);
+                QCOMPARE(conflict->sameName, sameName);
+            }
+        };
+        if (claimsPort) {
+            check(QStringLiteral("the host adb port 5555"));
+            return;
+        }
+        check(QString{});
+        holder.bindSources = {rc.dataDir};
+        check(QStringLiteral("the data dir /srv/profiles/second"));
+        holder.bindSources.clear();
+        holder.devices = {QStringLiteral("/dev/video0")};
+        check(QStringLiteral("the device /dev/video0"));
+        holder.name = rc.containerName;
+        check(QStringLiteral("the same container name"), true);
+    }
+
     // The collision that corrupts rather than merely fails: two Android instances writing one /data.
     void sameDataDirIsAConflictEvenWithDifferentNames() {
         SKIP_ON_WINDOWS(kBareHost);
@@ -5516,6 +5675,106 @@ exit "$CPU_RC"
             QCOMPARE(conflict->reason, QStringLiteral("the data dir %1").arg(dir));
             QVERIFY(!conflict->sameName);
         }
+    }
+
+    void remoteInspectRecoversAfterContainerDisappears_data() {
+        QTest::addColumn<QList<ProcResult>>("replies");
+        QTest::addColumn<bool>("expectHolder");
+        QTest::addColumn<bool>("decline");
+        const auto row = [](const char *name, QList<ProcResult> replies, bool holder = false,
+                            bool decline = false) {
+            QTest::newRow(name) << replies << holder << decline;
+        };
+        const ProcResult both{0, "holder-old\nholder\n", {}};
+        const ProcResult survivor{0, "holder\n", {}};
+        const ProcResult gone{1, {}, "No such container"};
+        const ProcResult bind{0, "/holder\t\t/srv/guest/data:/data|\t\n", {}};
+        row("survivor", {both, gone, survivor, bind}, true);
+        row("decline", {both, gone, survivor, bind}, true, true);
+        row("first-batch", {both, {0, bind.out + "/holder-old\t\t\t\n", {}}}, true);
+        row("empty-list", {{}});
+        row("empty-relist", {both, gone, {}});
+        row("empty-inspect", {both, gone, survivor, {}});
+        for (int code : {1, 124, 255}) {
+            const QByteArray suffix = QByteArray::number(code);
+            const ProcResult partial{code, bind.out, {}};
+            row("first-list-" + suffix, {{code, both.out, {}}});
+            row("first-inspect-" + suffix, {both, partial, {}});
+            row("relist-" + suffix, {both, gone, {code, survivor.out, {}}});
+            row("both-inspects-" + suffix, {both, partial, survivor, partial});
+        }
+    }
+
+    void remoteInspectRecoversAfterContainerDisappears() {
+        QFETCH(QList<ProcResult>, replies);
+        QFETCH(bool, expectHolder);
+        QFETCH(bool, decline);
+        struct InspectSpawner : FakeSpawner {
+            QList<ProcResult> replies;
+            QList<int> timedAt;
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (argv.first() != "ssh" || (!argv.last().contains("docker ps --format") &&
+                                              !argv.last().contains("HostConfig.PortBindings")))
+                    return FakeSpawner::run(argv, env, log);
+                calls << argv.join(QLatin1Char(' '));
+                return replies.isEmpty() ? ProcResult{1, {}, {}} : replies.takeFirst();
+            }
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                timedAt << calls.size();
+                return FakeSpawner::runTimed(argv, timeoutMs, log);
+            }
+        } sp;
+        sp.replies = replies;
+        sp.guestHomeResult = {0, "/srv/guest\n", {}};
+        auto cfg = withGuest(withDataDir("~/data"));
+        cfg.backend.containerName = QStringLiteral("second");
+        if (decline) {
+            RecordingSink sink;
+            std::optional<Conflict> seen;
+            const bool ok = connectRun(Backend::Remote, cfg, sink, sp, std::nullopt, {},
+                                       [&](const Conflict &c) { seen = c; return false; });
+            QVERIFY(seen);
+            QCOMPARE(seen->holder, QStringLiteral("holder"));
+            QCOMPARE(seen->reason, QStringLiteral("the data dir ~/data"));
+            QVERIFY(!seen->sameName);
+            QVERIFY(!ok);
+            for (const char *cmd : {"docker run", "docker start", "docker stop", "docker rm", "DETACH "})
+                QVERIFY2(!hasCall(sp, cmd), cmd);
+            QVERIFY(sp.stops.isEmpty());
+            QCOMPARE(sp.timedCallsMs, QList<int>({10000, 10000, 10000}));
+            return;
+        }
+
+        if (expectHolder) cfg.backend.dataDir = QStringLiteral("/srv/guest/./data");
+        const auto rc = resolve(cfg, Backend::Remote);
+        const auto state = ExclusionService(sp, *rc.sshHost).probe(rc);
+        const auto conflict = conflictFor(state, Backend::Remote, rc);
+        if (expectHolder) {
+            QVERIFY2(conflict, "Remote inspection missed the surviving data directory holder");
+            QCOMPARE(conflict->holder, QStringLiteral("holder"));
+            QCOMPARE(conflict->reason, QStringLiteral("the data dir /srv/guest/./data"));
+            QVERIFY(!conflict->sameName);
+        } else {
+            QVERIFY(!conflict);
+            QVERIFY(!state.guest || state.guest->isEmpty());
+        }
+        QVERIFY(!state.guestHome);
+        QCOMPARE(sp.waitedMs, 0);
+        QCOMPARE(sp.calls.size(), replies.size());
+        const auto ps = Spawner::sshArgv(*rc.sshHost, "docker ps --format '{{.Names}}'");
+        QCOMPARE(sp.calls[0], ps.join(QLatin1Char(' ')));
+        if (replies.size() >= 2) {
+            QVERIFY(sp.calls[1].contains("docker inspect --format"));
+            QVERIFY(sp.calls[1].endsWith(" holder holder-old'"));
+        }
+        if (replies.size() >= 3) QCOMPARE(sp.calls[2], sp.calls[0]);
+        if (replies.size() == 4)
+            QCOMPARE(sp.calls[3], QString(sp.calls[1]).remove(" holder-old"));
+        QList<int> timedAt;
+        for (int i = 2; i < replies.size(); ++i) timedAt << i;
+        QCOMPARE(sp.timedAt, timedAt);
+        QCOMPARE(sp.timedCallsMs, QList<int>(timedAt.size(), 10000));
     }
 
     void remoteHomeBindConflict() {
@@ -6976,7 +7235,7 @@ exit "$CPU_RC"
         // is a different program, so there every probe failed at once and the gate spent its whole
         // 60 s on each deploy (bd remora-7oih.2).
         QVERIFY(!spawnsProgram(sp, "timeout"));
-        QCOMPARE(sp.timedCallsMs, QList<int>{8000});
+        QCOMPARE(sp.timedCallsMs, QList<int>({5000, 8000}));  // boot probe, then screencap
     }
 
     // The real halves of the three seams that replaced local shell plumbing (bd remora-7oih.2).
@@ -7654,6 +7913,26 @@ exit "$CPU_RC"
         QVERIFY(hasCall(sp, "chgrp 1023 /data/media/0/media"));
     }
 
+    // A restart loses the bind inside the overlay, so even a warm reconnect must recheck it.
+    void smartConnectRebindsStagedSharesOnWarmReconnect() {
+        FakeSpawner sp;
+        sp.probeGpuMode = QStringLiteral("guest");
+        sp.containerBinds = QStringLiteral("/srv/in:/remora/share/Downloads");
+        RemoraConfig cfg;
+        cfg.integration.sharedFolders = {QStringLiteral("/srv/in:Downloads")};
+        RecordingSink sink;
+        QVERIFY(smartRun(Backend::Remote, withGuest(cfg), sink, sp));
+        QVERIFY(!hasCall(sp, "docker rm"));
+        QVERIFY(!hasCall(sp, "docker start"));
+        QVERIFY(!hasCall(sp, "docker run"));
+
+        const QString fixup = QStringLiteral(
+            "mountpoint -q /data/media/0/Downloads || { mkdir -p /data/media/0/Downloads; "
+            "mount --bind /remora/share/Downloads /data/media/0/Downloads; }; "
+            "chgrp 1023 /data/media/0/Downloads; chmod g+rws /data/media/0/Downloads;");
+        QVERIFY(hasCall(sp, fixup));
+    }
+
     // Companion apps are docker-run binds too (bd remora-fgj.3), and both directions matter more
     // quietly than shares do: the app is a SYSTEM app, so one removed from the profile keeps its
     // Settings tile AND its WRITE_SECURE_SETTINGS reach until a recreate, while one added never
@@ -7699,6 +7978,95 @@ exit "$CPU_RC"
         RecordingSink sink;
         QVERIFY(smartRun(Backend::Remote, withGuest(cfg), sink, sp));
         QVERIFY(hasCall(sp, "docker run"));
+    }
+
+    void smartConnectMatchesWholeBindRecords_data() {
+        QTest::addColumn<QStringList>("shares");
+        QTest::addColumn<QStringList>("apps");
+        QTest::addColumn<QString>("binds");
+        QTest::addColumn<QStringList>("newBinds");  // empty means reconnect
+        QTest::addColumn<bool>("overlay");
+        QTest::addColumn<QString>("extraArg");
+        const auto row = [](const char *name, const QStringList &shares, const QStringList &apps,
+                            const QString &binds, const QStringList &newBinds = {},
+                            bool overlay = true, const QString &extraArg = {}) {
+            QTest::newRow(name) << shares << apps << binds << newBinds << overlay << extraArg;
+        };
+
+        const QStringList share{QStringLiteral("/srv/in:Photos")};
+        const QStringList app{QStringLiteral("/apps/Tools")};
+        const QString photos = QStringLiteral("/srv/in:/remora/share/Photos");
+        const QString direct = QStringLiteral("/srv/in:/data/media/0/Photos");
+        const QString tools = QStringLiteral("/apps/Tools:/system/system_ext/app/Tools:ro");
+        row("shorter-share-alias", share, {}, photos + "-old", {photos});
+        row("longer-share-source", share, {}, "/mnt" + photos, {photos});
+        row("moved-companion-app", {}, app, "/opt" + tools, {tools});
+        row("shorter-direct-alias", share, {}, direct + "-old", {direct}, false);
+        row("extra-app-option", {}, app, tools + ",z", {tools});
+        row("missing-app-option", {}, app, tools.chopped(3), {tools});
+        row("duplicate-share", share, {}, photos + '\n' + photos, {photos});
+        row("split-record", share, {}, "/srv/in:/remora/share/Pho\ntos", {photos});
+        row("bind-only-in-boot-arg", share, {}, "/other:/data", {photos}, true,
+            "debug.binds=" + photos);
+        row("missing-share", share, {}, {}, {photos});
+
+        row("no-binds", {}, {}, {});
+        row("overlay", share, {}, photos);
+        row("direct", share, {}, direct, {}, false);
+        row("reordered", {"/srv/in:Photos", "/srv/music"}, app,
+            tools + "\n/srv/music:/remora/share/music\n" + photos);
+        row("unrelated-mounts", share, app,
+            "/remora/share/cache:/cache\n" + photos + "\n/srv/data:/data\n" + tools +
+                "\n/other:/system/system_ext/app-backup/Tools:ro");
+        row("explicit-names", share, {"/apps/bin:Tools"},
+            photos + "\n/apps/bin:/system/system_ext/app/Tools:ro");
+        row("devs-in-source", {"/srv/devs=in:Photos"}, app,
+            "/srv/devs=in:/remora/share/Photos\n" + tools);
+        row("binds-in-source", {"/srv/binds=in:Photos"}, app,
+            "/srv/binds=in:/remora/share/Photos\n" + tools);
+        row("labels-in-boot-arg", share, {}, photos, {}, true, "debug.binds=old/devs=none");
+    }
+
+    void smartConnectMatchesWholeBindRecords() {
+        QFETCH(QStringList, shares);
+        QFETCH(QStringList, apps);
+        QFETCH(QString, binds);
+        QFETCH(QStringList, newBinds);
+        QFETCH(bool, overlay);
+        QFETCH(QString, extraArg);
+        auto cfg = withGuest();
+        cfg.integration.sharedFolders = shares;
+        cfg.integration.companionApps = apps;
+        cfg.advanced.useOverlayfs = overlay;
+        const auto rc = resolve(cfg, Backend::Remote);
+        FakeSpawner sp;
+        sp.probeGpuMode = QStringLiteral("guest");
+        sp.guestPs = rc.containerName + '\n';
+        sp.containerOverlayfs = overlay;
+        sp.containerExtraBootArgs = extraArg;
+        sp.containerBinds = binds;
+        if (binds.isEmpty()) {
+            // An empty range prints no separator between the two labels.
+            const QString out = QStringLiteral("true %1 c2=%2\nbinds=devs=\nnets=bridge= \n%1")
+                                    .arg(smartImageId(), buildBootArgs(rc).join(QLatin1Char('\n')));
+            sp.smartInspectResult = ProcResult{0, out, {}};
+        }
+        RecordingSink sink;
+        QVERIFY(smartRun(Backend::Remote, cfg, sink, sp));
+        const auto runs = sp.calls.filter(QStringLiteral("docker run "));
+        if (newBinds.isEmpty()) {
+            QVERIFY(!hasCall(sp, "docker rm"));
+            QVERIFY(runs.isEmpty());
+        } else {
+            QVERIFY(hasCall(sp, "docker rm -f " + rc.containerName));
+            QCOMPARE(runs.size(), 1);
+            const QStringList argv = runs.first().split(QLatin1Char(' '));
+            for (const QString &bind : newBinds) {
+                const auto i = argv.indexOf(bind);
+                QVERIFY2(i > 0 && argv.at(i - 1) == QLatin1String("-v"), qPrintable(bind));
+            }
+        }
+        QVERIFY(hasCall(sp, "mirror -s"));
     }
 
     // androidboot.remora_fps is baked at docker run (first-write-wins ro. prop): a changed
@@ -7946,6 +8314,167 @@ exit "$CPU_RC"
         QVERIFY(!r.ok);
         QVERIFY(r.detail.contains(QStringLiteral("did not finish booting")));
         QVERIFY(!hasCall(sp, "mirror -s"));  // mirror never launched into a half-booted system
+    }
+
+    void connectVerifiesBootWithinBudget_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<int>("budgetMs");
+        QTest::addColumn<int>("holdMs");
+        QTest::addColumn<BootOutcome>("expected");
+        QTest::addColumn<QList<BootCall>>("script");
+        QTest::addColumn<QList<int>>("pauses");
+        QTest::addColumn<int>("reboots");
+        const ProcResult up{0, " \t1\r\n", {}};
+        const ProcResult zero{0, " 0\r\n", {}};
+        const ProcResult unset{0, "\n", {}};
+        const ProcResult failed{1, "1\n", "connection lost"};
+        const ProcResult timeout{124, "1\n", "timed out"};
+        const auto reconnect = [](int timeoutMs, int runtimeMs = 0, int rc = 0) {
+            return BootCall{timeoutMs, {rc, {}, {}}, runtimeMs, true};
+        };
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const QByteArray &name, int budget, int hold, BootOutcome result,
+                                 QList<BootCall> calls, QList<int> waits = {}, int resets = 0) {
+                QTest::newRow(prefix + name) << b << budget << hold << result << calls << waits
+                                             << resets;
+            };
+            // Each reply alone must stop a warm connect. Between good samples it must make
+            // a fresh boot earn both samples again. Only a confirmed drop warrants a reboot log.
+            const auto sample = [&](const char *name, ProcResult reply, bool unfinished = false) {
+                row(name, 0, 0, unfinished ? BootOutcome::Unfinished : BootOutcome::Unreadable,
+                    {{1000, reply}});
+                row(QByteArray("hold-") + name, 4000, 2000, BootOutcome::Ready,
+                    {{4000, up}, {3000, reply}, reconnect(3000), {2000, up}, {1000, up}},
+                    {1000, 1000, 1000}, unfinished ? 1 : 0);
+            };
+            sample("empty", {0, {}, {}}, true);
+            sample("whitespace", {0, " \t\r\n", {}}, true);
+            sample("stderr-only", {0, {}, "1"}, true);
+            sample("zero", zero, true);
+            sample("exit-1", failed);
+            sample("exit-124", timeout);
+            sample("failed-zero", {1, "0\n", {}});
+            sample("failed-empty", {1, {}, {}});
+            sample("timeout-empty", {124, {}, {}});
+            sample("extra-before", {0, "extra\n1\n", {}});
+            sample("extra-after", {0, "1\nextra\n", {}});
+            sample("ten", {0, "10", {}});
+
+            // A first boot can return just a line ending for every poll, with adb working.
+            row("bare-line-ending", 2500, 2000, BootOutcome::Unfinished,
+                {{2500, unset}, {1500, unset}, {500, unset}}, {1000, 1000, 500});
+            row("zero-budget-ready", 0, 0, BootOutcome::Ready, {{1000, up, 10}});
+            row("zero-budget-hold", 0, 2000, BootOutcome::Unstable, {{1000, up}});
+            row("instant-failures", 2200, 2000, BootOutcome::Unreadable,
+                {{2200, failed}, reconnect(2200), {1200, failed}, reconnect(1200),
+                 {200, failed}, reconnect(200)}, {1000, 1000, 200});
+            row("slow-failed-reconnect", 4900, 2000, BootOutcome::Ready,
+                {{4900, failed, 350}, reconnect(4550, 1250, 1), {2300, up, 200}, {1100, up, 120}},
+                {1000, 1000});
+            row("probe-timeout-recovery", 6500, 0, BootOutcome::Ready,
+                {{5000, timeout, 5000}, reconnect(1500, 100), {400, up, 200}}, {1000});
+            row("probe-exhausts-budget", 1250, 0, BootOutcome::Unreadable,
+                {{1250, timeout, 1250}});
+            row("reconnect-timeout", 6200, 0, BootOutcome::Unreadable,
+                {{5000, failed, 300}, reconnect(5000, 5000, 124)}, {900});
+            row("reconnect-exhausts-budget", 1300, 0, BootOutcome::Unreadable,
+                {{1300, failed, 150}, reconnect(1150, 1150, 124)});
+            row("late-success", 500, 0, BootOutcome::Unstable, {{500, up, 501}});
+            row("partial-hold", 1800, 3000, BootOutcome::Unstable,
+                {{1800, up, 100}, {700, up, 200}}, {1000, 500});
+            row("link-loss", 2100, 2000, BootOutcome::Lost,
+                {{2100, up}, {1100, failed}, reconnect(1100), {100, timeout, 100}}, {1000, 1000});
+            row("intermittent", 1500, 0, BootOutcome::Intermittent,
+                {{1500, zero}, {500, failed}, reconnect(500)}, {1000, 500});
+            row("reboot", 3000, 2000, BootOutcome::Unstable,
+                {{3000, up}, {2000, unset, 200}, reconnect(1800, 300), {500, zero}}, {1000, 1000, 500},
+                1);
+        }
+    }
+
+    void connectVerifiesBootWithinBudget() {
+        QFETCH(Backend, backend);
+        QFETCH(int, budgetMs);
+        QFETCH(int, holdMs);
+        QFETCH(BootOutcome, expected);
+        QFETCH(QList<BootCall>, script);
+        QFETCH(QList<int>, pauses);
+        QFETCH(int, reboots);
+        struct BootSpawner : FakeSpawner {
+            qint64 now = 100000;
+            bool advanceOnWait = false;
+            QList<BootCall> replies;
+            QList<QStringList> timed;
+            QList<int> waits;
+            qint64 monotonicMs() const override { return now; }
+            void waitMs(int ms) override {
+                if (ms > 0) waits << ms;
+                if (advanceOnWait) now += ms;
+            }
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &) override {
+                calls << argv.join(' ');
+                timed << argv;
+                timedCallsMs << timeoutMs;
+                if (replies.isEmpty()) return {1, {}, "unexpected call"};
+                const BootCall call = replies.takeFirst();
+                now += call.runtimeMs;
+                return call.reply;
+            }
+        };
+        struct BootSink : LogSink {
+            QStringList lines;
+            void line(const QString &, const QString &, const QString &text) override {
+                lines << text;
+            }
+        };
+        const auto ctx = makeContext(withGuest(), backend);
+        const QStringList probe{"adb", "-s", ctx.rc.target, "shell", "getprop", "sys.boot_completed"};
+        const QStringList reconnect{"adb", "connect", ctx.rc.target};
+        QList<QStringList> commands;
+        QList<int> deadlines;
+        for (const auto &call : script) {
+            commands << (call.reconnect ? reconnect : probe);
+            deadlines << call.timeoutMs;
+        }
+        // Count instant fake waits and real elapsed waits exactly once in either case.
+        for (bool advance : {false, true}) {
+            BootSpawner sp;
+            sp.advanceOnWait = advance;
+            sp.replies = script;
+            BootSink sink;
+            const StepResult r = doConnect(sp, ctx, sink, 1, 0, 0, 1, budgetMs, false, holdMs);
+            const bool ready = expected == BootOutcome::Ready;
+            QCOMPARE(r.ok, ready);
+            QCOMPARE(sp.timed, commands);
+            QCOMPARE(sp.timedCallsMs, deadlines);
+            QCOMPARE(sp.waits, pauses);
+            QCOMPARE(countCalls(sp, "getprop sys.boot_completed"), commands.count(probe));
+            // The initial get-state handshake always has one untimed adb connect.
+            QCOMPARE(countCalls(sp, "adb connect "), 1 + commands.count(reconnect));
+            QCOMPARE(sink.lines.filter("device rebooted during first-boot setup").size(), reboots);
+            QCOMPARE(countCalls(sp, "settings put system multi_audio_focus_enabled"), ready ? 1 : 0);
+            QCOMPARE(countCalls(sp, " mirror -s "), ready ? 1 : 0);
+            QCOMPARE(countCalls(sp, "touch /data/adb/.remora-boot-stable"), ready && holdMs ? 1 : 0);
+            if (ready) continue;
+
+            const bool unfinished = expected == BootOutcome::Unfinished;
+            const bool unreadable = expected == BootOutcome::Unreadable;
+            const bool mixed = expected == BootOutcome::Intermittent;
+            const bool lost = expected == BootOutcome::Lost;
+            QCOMPARE(r.detail.contains("did not finish booting"), unfinished || mixed);
+            QCOMPARE(r.detail.contains("system_server"), unfinished);
+            QCOMPARE(r.detail.contains("logcat"), unfinished);
+            QCOMPARE(r.detail.contains("adb could not read the boot state"), unreadable);
+            QCOMPARE(r.detail.contains("intermittently"), mixed || lost);
+            QCOMPARE(r.detail.contains("Check the adb connection"), unreadable || mixed || lost);
+            QCOMPARE(r.detail.contains("confirm a stable boot"), expected == BootOutcome::Unstable || lost);
+            if (!pauses.isEmpty() && (unfinished || unreadable)) {
+                QCOMPARE(sink.lines.filter("Android still booting").size(), unfinished ? 1 : 0);
+                QCOMPARE(sink.lines.filter("Waiting for adb to read the boot state").size(),
+                         unreadable ? 1 : 0);
+            }
+        }
     }
 
     void reconnectReappliesNetfixOnAdbFailure() {
@@ -11486,6 +12015,196 @@ esac
         QVERIFY(!unknown.forwarder.adbdListening.has_value());
     }
 
+    void remoteForwarderScriptArrivesIntact() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir bin(QStringLiteral("forwarder-XXXXXX"));
+        QVERIFY(bin.isValid());
+        writeExec(bin.filePath("docker"), "#!/bin/sh\nprintf '%s\\000' \"$@\"\n");
+
+        struct ForwarderSpawner : FakeSpawner {
+            const QString host = *withGuest().backend.sshHost;
+            QStringList bareArgs, remoteArgs;
+            QProcess shell;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (!argv.last().contains("fwd_l=")) return FakeSpawner::run(argv, env, log);
+                if (argv.first() == "docker") {
+                    bareArgs = argv.mid(1);
+                    return {};
+                }
+
+                // SSH joins everything after the destination for the login shell. Let it
+                // parse the actual /bin/sh -c wrapper before the stub records Docker's argv.
+                const auto dest = argv.indexOf(host);
+                if (argv.first() != "ssh" || dest < 0) return {1, {}, {}};
+                const QString command = argv.mid(dest + 1).join(QLatin1Char(' '));
+                shell.start(QStringLiteral("/bin/sh"), {"-c", command});
+                if (!shell.waitForFinished(5000) || shell.exitStatus() != QProcess::NormalExit
+                    || shell.exitCode() != 0)
+                    return {1, {}, QString::fromUtf8(shell.readAllStandardError())};
+                QString record = QString::fromUtf8(shell.readAllStandardOutput());
+                if (!record.endsWith(QChar::Null)) return {1, {}, {}};
+                record.chop(1);
+                remoteArgs = record.split(QChar::Null);
+                if (remoteArgs != bareArgs) return {1, {}, {}};
+                return {0, QStringLiteral("fwd_l=0\nadbd_l=1\nsvc=stopped\n"), {}};
+            }
+        } sp;
+        const QString container = QStringLiteral("probe-device");
+        sp.localPs = container + " running\n";
+        QVERIFY(probeStatus(Backend::Bare, sp, {}, container).bareRunning);
+        QCOMPARE(sp.bareArgs.size(), 5);
+        QCOMPARE(sp.bareArgs.mid(0, 4), (QStringList{"exec", container, "sh", "-c"}));
+        QCOMPARE(sp.bareArgs.last().count("/proc/net/tcp /proc/net/tcp6"), 2);
+
+        QProcessEnvironment env;
+        env.insert("PATH", bin.path());
+        sp.shell.setProcessEnvironment(env);
+        sp.guestPs = sp.localPs;
+        sp.localPs.clear();
+        const StatusReport r = probeStatus(Backend::Remote, sp, sp.host, container);
+        QVERIFY(r.remoteRunning);
+        QCOMPARE(sp.remoteArgs, sp.bareArgs);
+        QCOMPARE(r.forwarder.fwdListening, std::optional(false));
+        QCOMPARE(r.forwarder.adbdListening, std::optional(true));
+        QCOMPARE(r.forwarder.service, std::optional(QStringLiteral("stopped")));
+    }
+
+    void statusRejectsFailedCommandOutput_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("sshReply");
+        QTest::addColumn<bool>("sshOk");
+        QTest::addColumn<QString>("missing");
+        QTest::addColumn<int>("queryRc");
+
+        const auto ssh = [](const char *name, const ProcResult &reply, bool ok = false) {
+            QTest::newRow(name) << Backend::Remote << reply << ok << QString() << 0;
+        };
+        ssh("ssh-disconnected", {255, "ok\n", {}});
+        ssh("ssh-timeout", {124, "ok\n", {}});
+        ssh("ssh-empty", {0, {}, {}});
+        ssh("ssh-stderr-only", {0, {}, "ok\n"});
+        ssh("ssh-partial", {0, "o", {}});
+        ssh("ssh-longer", {0, "okay\n", {}});
+        ssh("ssh-extra-line", {0, "ok\nextra\n", {}});
+        ssh("ssh-banner", {0, "banner\nok\n", {}});
+        ssh("ssh-padded", {0, "  ok\r\n", {}}, true);
+        ssh("remote-success", {0, "ok", {}}, true);
+        QTest::newRow("bare-success") << Backend::Bare << ProcResult{} << false << QString() << 0;
+
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const bool remote = b == Backend::Remote;
+            const QByteArray prefix = remote ? "remote-" : "bare-";
+            const auto query = [&](const char *field) {
+                // Exit zero with no output, then failures with the same output as the controls.
+                for (const int rc : {0, 1, 124, 255}) {
+                    const QByteArray suffix = rc == 0 ? "empty" : QByteArray::number(rc);
+                    QTest::newRow(prefix + field + "-" + suffix)
+                        << b << ProcResult{0, "ok\n", {}} << remote << QString::fromLatin1(field) << rc;
+                }
+            };
+            query("boot_completed");
+            query("gles");
+            query("adb_front_door");
+            if (remote) {
+                query("gpu_node");
+                query("gralloc");
+            }
+        }
+    }
+
+    void statusRejectsFailedCommandOutput() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, sshReply);
+        QFETCH(bool, sshOk);
+        QFETCH(QString, missing);
+        QFETCH(int, queryRc);
+
+        struct StatusSpawner : FakeSpawner {
+            QStringList sshCheck;
+            int checks = 0;
+            QString missing;
+            int queryRc = 0;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                const ProcResult result = FakeSpawner::run(argv, env, log);
+                // Let capabilities succeed even when the next SSH check loses the connection.
+                if (argv == sshCheck && ++checks == 1) return {0, "ok\n", {}};
+                const auto device = [&](const QString &key, const QString &out) {
+                    if (key != missing) return ProcResult{0, out, {}};
+                    return ProcResult{queryRc, queryRc == 0 ? QString() : out, {}};
+                };
+                const QString &cmd = calls.last();
+                if (cmd.contains("getprop sys.boot_completed")) return device("boot_completed", "1\n");
+                if (cmd.contains("dumpsys SurfaceFlinger"))
+                    return device("gles", "GLES: Mesa, llvmpipe, OpenGL ES 3.0\n");
+                if (cmd.contains("fwd_l=")) return device("adb_front_door", forwarderProbe);
+                if (cmd.contains("{{range .Args}}"))
+                    return device("gpu_node", "androidboot.remora_gpu_node=/dev/dri/renderD128\n");
+                if (cmd.contains("getprop ro.hardware.gralloc")) return device("gralloc", "gbm\n");
+                return result;
+            }
+        } sp;
+        const bool remote = backend == Backend::Remote;
+        const QString host = remote ? QStringLiteral("tester@guest.invalid") : QString();
+        sp.sshCheck = Spawner::sshArgv(host, "echo ok");
+        sp.sshProbeResult = sshReply;
+        sp.missing = missing;
+        sp.queryRc = queryRc;
+        if (remote) sp.guestPs = QStringLiteral("remora-remote running\n");
+        else sp.localPs = QStringLiteral("remora-bm running\n");
+
+        const StatusReport r = probeStatus(backend, sp, host);
+        const QJsonObject json = QJsonDocument::fromJson(statusToJson(r).toUtf8()).object();
+        const QJsonObject row = json.value(remote ? "remote" : "bare").toObject();
+        if (remote) {
+            QVERIFY(r.host.sshReachable.value_or(false));
+            QCOMPARE(r.remoteSshOk, sshOk);
+            QCOMPARE(row.value("ssh_ok"), QJsonValue(sshOk));
+            const QString calls = sp.calls.filter("ssh ").join('\n');
+            QCOMPARE(calls.contains("docker ps"), sshOk);
+            if (!sshOk) {
+                QVERIFY(!calls.contains("docker inspect"));
+                QVERIFY(!calls.contains("docker exec"));
+                return;
+            }
+        }
+
+        QVERIFY(remote ? r.remoteRunning : r.bareRunning);
+        QVERIFY(row.value("running").toBool());
+        const auto check = [&](const QString &key, const auto &datum, const auto &expected) {
+            if (missing == key) {
+                QVERIFY(!datum.has_value());
+                QVERIFY(!row.contains(key));
+            } else {
+                QCOMPARE(datum, std::optional(expected));
+                QCOMPARE(row.value(key), QJsonValue(expected));
+            }
+        };
+        check("boot_completed", remote ? r.remoteBoot : r.bareBoot, true);
+        check("gles", remote ? r.remoteGles : r.bareGles, QStringLiteral("GLES: Mesa, llvmpipe"));
+        if (remote) {
+            check("gpu_node", r.remoteGpuNode, QStringLiteral("/dev/dri/renderD128"));
+            check("gralloc", r.remoteGralloc, QStringLiteral("gbm"));
+        }
+        if (missing == QLatin1String("adb_front_door")) {
+            QVERIFY(!r.forwarder.fwdListening.has_value());
+            QVERIFY(!r.forwarder.adbdListening.has_value());
+            QVERIFY(!r.forwarder.service.has_value());
+            QVERIFY(!json.contains("adb_front_door"));
+        } else {
+            QVERIFY(r.forwarder.fwdListening.value_or(false));
+            QVERIFY(r.forwarder.adbdListening.value_or(false));
+            QCOMPARE(r.forwarder.service.value_or(QString()), QStringLiteral("running"));
+            const QJsonObject door = json.value("adb_front_door").toObject();
+            QVERIFY(door.value("forwarder_listening").toBool());
+            QVERIFY(door.value("adbd_listening").toBool());
+            QCOMPARE(door.value("service").toString(), QStringLiteral("running"));
+        }
+    }
+
     // The same datum as the JSON consumers read it: the object is there, with real booleans, only
     // when a running container was probed, and absent (not null, not empty, not false) otherwise.
     void statusJsonShowsFrontDoorOnlyWhenProbed() {
@@ -11839,6 +12558,184 @@ esac
         FakeSpawner sp;
         QVERIFY(assertAdbEndpoint(sp, QString()).isEmpty());  // no target resolved upstream
         QVERIFY(sp.calls.isEmpty());
+    }
+
+    // The companion takes an update in one process, or in separate calls on an Android build
+    // without the shell runtime, which the one-process command reports as exit 127.
+    void appearanceSyncFallsBackToSeparateCalls_data() {
+        QTest::addColumn<AppearanceTransfer>("start");
+        QTest::addColumn<QList<ProcResult>>("replies");
+        QTest::addColumn<QList<QStringList>>("calls");
+        QTest::addColumn<QString>("result");
+        QTest::addColumn<AppearanceTransfer>("end");
+
+        const QStringList shell{"adb", "-s", "phone.invalid:5555", "shell", "-n"};
+        const QStringList call = shell + QStringList{"content", "call", "--uri",
+                                                     "content://org.remora.appearance", "--method"};
+        const QStringList status = call + QStringList{"status"};
+        const QStringList apply = call + QStringList{"apply", "--extra", "accent:s:527d90"};
+        const QStringList together =
+            shell + QStringList{"org.remora.appearance.AppearanceShell - 527d90"};
+
+        const ProcResult offersOneProcess{0, QStringLiteral(
+            "Result: Bundle[{status=ready, transfer=single_process, wallpaper=, accent=112233}]"), {}};
+        const ProcResult offersNoTransfer{0, QStringLiteral(
+            "Result: Bundle[{status=ready, wallpaper=, accent=112233}]"), {}};
+        const ProcResult applied{0, QStringLiteral(
+            "Result: Bundle[{status=ready, wallpaper=, accent=527d90}]"), {}};
+        const ProcResult applyFailed{0, QStringLiteral(
+            "Result: Bundle[{status=apply_failed, transfer=single_process}]"), {}};
+        const ProcResult noRuntime{127, {}, {}};
+        const ProcResult timedOut{124, {}, {}};
+
+        QTest::newRow("detect-no-runtime")
+            << AppearanceTransfer::Detect
+            << QList<ProcResult>{offersOneProcess, noRuntime, applied}
+            << QList<QStringList>{status, together, apply} << QString()
+            << AppearanceTransfer::SeparateCalls;
+        QTest::newRow("single-process-no-runtime")
+            << AppearanceTransfer::SingleProcess
+            << QList<ProcResult>{noRuntime, offersOneProcess, applied}
+            << QList<QStringList>{together, status, apply} << QString()
+            << AppearanceTransfer::SeparateCalls;
+        QTest::newRow("single-process-apply-failed")
+            << AppearanceTransfer::SingleProcess << QList<ProcResult>{applyFailed}
+            << QList<QStringList>{together}
+            << QStringLiteral("Android could not apply the wallpaper or accent.")
+            << AppearanceTransfer::Detect;
+        // Only exit 127 means there is no shell runtime; another failed exit is not a fallback.
+        QTest::newRow("single-process-timed-out")
+            << AppearanceTransfer::SingleProcess << QList<ProcResult>{timedOut}
+            << QList<QStringList>{together}
+            << QStringLiteral("Android could not apply the wallpaper or accent.")
+            << AppearanceTransfer::Detect;
+        QTest::newRow("detect-no-transfer-field")
+            << AppearanceTransfer::Detect << QList<ProcResult>{offersNoTransfer, applied}
+            << QList<QStringList>{status, apply} << QString() << AppearanceTransfer::SeparateCalls;
+    }
+
+    void appearanceSyncFallsBackToSeparateCalls() {
+        QFETCH(AppearanceTransfer, start);
+        QFETCH(QList<ProcResult>, replies);
+        QFETCH(QList<QStringList>, calls);
+        QFETCH(QString, result);
+        QFETCH(AppearanceTransfer, end);
+
+        ScriptedSpawner sp(replies);
+        QString accent = QStringLiteral("527d90");
+        AppearanceTransfer transfer = start;
+        int refreshes = 0;
+        const QString got = syncAppearance(sp, QStringLiteral("phone.invalid:5555"), {}, accent,
+                                           transfer, [&refreshes] {
+                                               ++refreshes;
+                                               return QStringLiteral("445566");
+                                           });
+
+        // Of the one-process command, compare the class and its arguments, not the script that
+        // finds the companion's package first.
+        QList<QStringList> made = sp.calls;
+        for (QStringList &argv : made) {
+            const qsizetype at = argv.last().indexOf(
+                QLatin1String("org.remora.appearance.AppearanceShell"));
+            if (at > 0) argv.last().remove(0, at);
+        }
+        QCOMPARE(made, calls);
+        QCOMPARE(sp.unscripted, 0);
+        QCOMPARE(sp.replies.size(), 0);
+        QCOMPARE(got, result);
+        QCOMPARE(transfer, end);
+        QCOMPARE(accent, QStringLiteral("527d90"));
+        QCOMPARE(refreshes, 0);
+    }
+
+    // In separate calls a new wallpaper goes first, through adb itself rather than the Spawner. The
+    // accent is sampled again after it, and a failed upload applies nothing.
+    void appearanceSyncUploadsTheWallpaperFirst_data() {
+        QTest::addColumn<bool>("hasAdb");
+        QTest::addColumn<QByteArray>("adbEnd");  // how the stand-in ends once it has read its input
+        QTest::addColumn<QString>("sampled");
+        QTest::addColumn<QString>("applied");  // the accent applied; empty: the upload failed
+
+        const QString sampled = QStringLiteral("445566");
+        QTest::newRow("new-accent") << true << QByteArray() << sampled << sampled;
+        QTest::newRow("no-new-accent") << true << QByteArray() << QString()
+                                       << QStringLiteral("527d90");
+        QTest::newRow("adb-fails") << true << QByteArray("exit 1\n") << sampled << QString();
+        // adb exits 0 although the command on the device failed; only stderr tells.
+        QTest::newRow("adb-writes-to-stderr")
+            << true << QByteArray("echo 'Error while accessing provider' >&2\nexit 0\n") << sampled
+            << QString();
+        QTest::newRow("no-adb") << false << QByteArray() << sampled << QString();
+    }
+
+    void appearanceSyncUploadsTheWallpaperFirst() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for adb");
+        QFETCH(bool, hasAdb);
+        QFETCH(QByteArray, adbEnd);
+        QFETCH(QString, sampled);
+        QFETCH(QString, applied);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString adb = dir.filePath(QStringLiteral("adb"));
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&path] { qputenv("PATH", path); });
+        QByteArray searched = dir.path().toLocal8Bit();
+        if (hasAdb) {
+            writeExec(adb, R"sh(#!/bin/sh
+dir=${0%/*}
+printf '%s\n' "$@" > "$dir/args"
+cat > "$dir/stdin"
+)sh" + adbEnd);
+            searched += ':' + path;  // the stand-in needs cat
+        }
+        qputenv("PATH", searched);
+        // Never this machine's own adb.
+        QCOMPARE(QStandardPaths::findExecutable(QStringLiteral("adb")), hasAdb ? adb : QString());
+
+        const QString target = QStringLiteral("phone.invalid:5555");
+        const QString digest(64, QLatin1Char('b'));
+        const AppearanceWallpaper wallpaper{QByteArrayLiteral("\xff\xd8\0\r\nwallpaper\n\0"), digest};
+        const QString reply = QStringLiteral("Result: Bundle[{status=ready, wallpaper=%1, accent=%2}]");
+        QList<ProcResult> replies{
+            {0, reply.arg(QString(64, QLatin1Char('a')), QStringLiteral("112233")), {}}};
+        const QStringList call{"adb", "-s", target, "shell", "-n", "content", "call", "--uri",
+                               "content://org.remora.appearance", "--method"};
+        QList<QStringList> calls{call + QStringList{"status"}};
+        const bool uploaded = !applied.isEmpty();
+        if (uploaded) {
+            replies << ProcResult{0, reply.arg(digest, applied), {}};
+            calls << call + QStringList{"apply", "--extra", "wallpaper:s:" + digest, "--extra",
+                                        "accent:s:" + applied};
+        }
+
+        const auto saved = [&dir](const QString &name) {
+            QFile f(dir.filePath(name));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        ScriptedSpawner sp(replies);
+        QString accent = QStringLiteral("527d90");
+        AppearanceTransfer transfer = AppearanceTransfer::SeparateCalls;
+        QList<QByteArray> sentBeforeSample;  // one entry for each time the accent is sampled
+        const QString got = syncAppearance(sp, target, wallpaper, accent, transfer, [&] {
+            sentBeforeSample << saved(QStringLiteral("stdin"));
+            return sampled;
+        });
+
+        if (hasAdb) {
+            QCOMPARE(saved(QStringLiteral("args")),
+                     QByteArray("-s\nphone.invalid:5555\nshell\n-T\ncontent\nwrite\n--uri\n"
+                                "content://org.remora.appearance/wallpaper\n"));
+            QCOMPARE(saved(QStringLiteral("stdin")), wallpaper.jpeg);
+        }
+        QCOMPARE(sp.calls, calls);
+        QCOMPARE(sp.unscripted, 0);
+        QCOMPARE(sp.replies.size(), 0);
+        QCOMPARE(got, uploaded ? QString()
+                               : QStringLiteral("Could not send the wallpaper to Android."));
+        QCOMPARE(transfer, AppearanceTransfer::SeparateCalls);
+        QCOMPARE(accent, uploaded ? applied : QStringLiteral("527d90"));
+        QCOMPARE(sentBeforeSample, uploaded ? QList<QByteArray>{wallpaper.jpeg} : QList<QByteArray>{});
     }
 
     // ─────────── the flow probe's gate (bd remora-d3t) ───────────
@@ -12209,6 +13106,376 @@ esac
                  (QStringList{QStringLiteral("-o"), QStringLiteral("ConnectTimeout=6"),
                               QStringLiteral("-o"), QStringLiteral("BatchMode=yes"),
                               QStringLiteral("user@host.invalid"), QStringLiteral("sh"), command}));
+    }
+
+    // ─────────── ssh's own words on stderr (remora-uguj) ───────────
+
+    // From OpenSSH 10.1 on, ssh warns on stderr about a connection that works. runShellRc merged
+    // that into the text its callers parse, so the free space on a build host read as 0. Asked from
+    // both sides of the GUI thread, which wait in different ways, and with more on each channel
+    // than a pipe holds, because the process stalls if either is left unread.
+    void hostShellKeepsSshWarningsOutOfTheReply() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), R"sh(IFS= read -r command
+case "$command" in
+    "df "*) echo 123456789 ;;
+    "docker ps "*) printf 'other running\nremora-probe paused\n' ;;
+    flood)
+        line=0123456789012345678901234567890123456789012345678901234567890123
+        i=0
+        while [ $i -lt 4000 ]; do echo "$line"; echo "$line" >&2; i=$((i + 1)); done ;;
+    hang) echo partial; exec sleep 30 ;;
+    crash) kill -9 $$ ;;
+esac
+)sh");
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", dir.path().toLocal8Bit() + ':' + path);
+        const QString host = QStringLiteral("user@host.invalid");
+        const QString warning = QStringLiteral("** WARNING: connection is not using a post-quantum");
+
+        ShellResult free, ps, flood;
+        const auto ask = [&] {
+            free = runShellRc(host, QStringLiteral("df -Pk /srv/tree | tail -1"), 10000);
+            ps = runShellRc(host, QStringLiteral("docker ps --format '{{.Names}} {{.State}}' 2>&1"),
+                            10000);
+            flood = runShellRc(host, QStringLiteral("flood"), 30000);
+        };
+        for (const bool onMainThread : {true, false}) {
+            if (onMainThread) {
+                ask();
+            } else {
+                free = ps = flood = {};
+                const std::unique_ptr<QThread> thread(QThread::create(ask));
+                thread->start();
+                QVERIFY(thread->wait(60000));
+            }
+            QCOMPARE(free.rc, 0);
+            bool number = false;
+            QCOMPARE(free.out.trimmed().toLongLong(&number), 123456789LL);
+            QVERIFY(number);
+            QVERIFY2(free.err.startsWith(warning), qPrintable(free.err));
+            QCOMPARE(ps.rc, 0);
+            QCOMPARE(ps.out, QStringLiteral("other running\nremora-probe paused\n"));
+            QCOMPARE(parseDockerPsState(ps.out, QStringLiteral("remora-probe")), PsState::Paused);
+            QCOMPARE(flood.rc, 0);
+            QCOMPARE(flood.out.size(), 4000 * 65);
+            QCOMPARE(withoutSshWarning(flood.err).size(), 4000 * 65);
+        }
+
+        // The other ways a run ends keep their codes, and what had arrived by then.
+        const ShellResult hung = runShellRc(host, QStringLiteral("hang"), 1500);
+        QCOMPARE(hung.rc, 124);
+        QCOMPARE(hung.out, QStringLiteral("partial\n"));
+        QVERIFY(hung.err.startsWith(warning));
+        const ShellResult crashed = runShellRc(host, QStringLiteral("crash"), 10000);
+        QCOMPARE(crashed.rc, 128);
+        QVERIFY(crashed.out.isEmpty());
+        QCOMPARE(failureLine(crashed, QStringLiteral("docker ps")),
+                 QStringLiteral("docker ps exited 128"));
+        // With no ssh to start, the reason is Remora's own and it is the line to show.
+        QVERIFY(QFile::remove(dir.filePath(QStringLiteral("ssh"))));
+        qputenv("PATH", dir.path().toLocal8Bit());
+        const ShellResult absent = runShellRc(host, QStringLiteral("true"));
+        QCOMPARE(absent.rc, 127);
+        QVERIFY2(failureLine(absent, QStringLiteral("docker ps"))
+                     .startsWith(QStringLiteral("could not start ssh: ")),
+                 qPrintable(absent.out));
+    }
+
+    void failureLineGivesTheReasonNotSshsWarning_data() {
+        QTest::addColumn<QByteArray>("out");
+        QTest::addColumn<QByteArray>("err");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("line");
+
+        const QByteArray down = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                                "Is the docker daemon running?";
+        const QByteArray banner = "Authorized users only\r\n";
+        const auto row = [](const char *name, const QByteArray &out, const QByteArray &err, int rc,
+                            const QByteArray &line) {
+            QTest::newRow(name) << out << err << rc << QString::fromUtf8(line);
+        };
+        // ssh itself failed: its reason is on stderr, wherever among its lines.
+        row("permission-denied", "", "user@host.invalid: Permission denied (publickey).\r\n", 255,
+            "user@host.invalid: Permission denied (publickey).");
+        row("unknown-host", "",
+            "ssh: Could not resolve hostname host.invalid: Name or service not known\r\n", 255,
+            "ssh: Could not resolve hostname host.invalid: Name or service not known");
+        row("after-a-banner", "", banner + "Permission denied (publickey).\r\n", 255,
+            "Authorized users only — Permission denied (publickey).");
+        row("jump-host", "",
+            "ssh: Could not resolve hostname jump.invalid: Name or service not known\r\n"
+            "Connection closed by UNKNOWN port 65535\r\n",
+            255,
+            "ssh: Could not resolve hostname jump.invalid: Name or service not known — "
+            "Connection closed by UNKNOWN port 65535");
+        row("dropped-mid-reply", "remora-probe running\n", "Connection reset by peer\r\n", 255,
+            "Connection reset by peer");
+        // The command failed: its 2>&1 puts the reason on stdout, whatever ssh said beside it.
+        row("docker-down", down + '\n', "", 1, down);
+        row("docker-down-after-a-banner", down + '\n', banner, 1, down);
+        row("docker-exits-255", down + '\n', "", 255, down);
+        row("no-redirect", "", "Error response from daemon: No such image: fixture:1\n", 1,
+            "Error response from daemon: No such image: fixture:1");
+        // Nobody gave a reason, and the warning is not one.
+        row("silent", "", "", 1, "docker ps exited 1");
+        row("silent-ssh", "", "", 255, "docker ps exited 255");
+        row("blank-lines", "\n \n", "\r\n", 1, "docker ps exited 1");
+    }
+
+    void failureLineGivesTheReasonNotSshsWarning() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QFETCH(QByteArray, out);
+        QFETCH(QByteArray, err);
+        QFETCH(int, rc);
+        QFETCH(QString, line);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), "IFS= read -r command\n" + kReplayReply);
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] {
+            qputenv("PATH", path);
+            for (const char *name : {"REPLY_OUT", "REPLY_ERR", "REPLY_RC"}) qunsetenv(name);
+        });
+        qputenv("PATH", dir.path().toLocal8Bit());
+        qputenv("REPLY_OUT", out);
+        qputenv("REPLY_ERR", err);
+        qputenv("REPLY_RC", QByteArray::number(rc));
+        const ShellResult r =
+            runShellRc(QStringLiteral("user@host.invalid"), QStringLiteral("docker ps 2>&1"), 10000);
+        QCOMPARE(r.rc, rc);
+        QCOMPARE(failureLine(r, QStringLiteral("docker ps")), line);
+        QCOMPARE(r.out, QString::fromUtf8(out));
+    }
+
+    // `check` and `status` as a user runs them, against a healthy host. The warning changes nothing:
+    // stdout is byte for byte what an ssh without it gives, so no probe behind either command reads
+    // stderr, including the ones that have no row of their own.
+    void sshWarningChangesNoCheckOrStatusAnswer() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir home(QDir(cache).filePath("warned-XXXXXX"));
+        QVERIFY(home.isValid());
+        RemoraConfig cfg = withGuest(withDataDir(QStringLiteral("/diff")));
+        cfg.backend.backend = Backend::Remote;
+        cfg.backend.containerName = QStringLiteral("remora-probe");
+        cfg.backend.dataBaseDir = QStringLiteral("/base");
+        cfg.advanced.useOverlayfs = true;
+        cfg.image.imageTag = QStringLiteral("fixture:check");
+        saveInstance(home.filePath("remorarc"), QStringLiteral("probe"), cfg);
+        writeExec(home.filePath("sh"), "#!/bin/sh\n[ \"$2\" = 'command -v adb >/dev/null 2>&1' ]\n");
+        writeWarningSsh(home.path(),
+                        "echo run >> \"$HOME/ssh-runs$QUIET_SSH\"\n" + kHealthyHostReply);
+
+        struct Answer {
+            int rc = -1;
+            QString out, err;
+        };
+        const auto remora = [&](const QString &command, bool warn) {
+            QProcessEnvironment env;
+            env.insert(QStringLiteral("HOME"), home.path());
+            env.insert(QStringLiteral("XDG_CONFIG_HOME"), home.path());
+            env.insert(QStringLiteral("PATH"), home.path());
+            if (!warn) env.insert(QStringLiteral("QUIET_SSH"), QStringLiteral("-quiet"));
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.start(QCoreApplication::applicationDirPath() + QStringLiteral("/remora"),
+                    {command, QStringLiteral("probe")});
+            if (!p.waitForFinished(20000) || p.exitStatus() != QProcess::NormalExit) return Answer{};
+            return Answer{p.exitCode(), QString::fromUtf8(p.readAllStandardOutput()),
+                          QString::fromUtf8(p.readAllStandardError())};
+        };
+
+        const Answer check = remora(QStringLiteral("check"), true);
+        QVERIFY2(check.rc == 0, qPrintable(check.out + check.err));
+        for (const char *row :
+             {"[  ok   ] remote host reachable over ssh", "[  ok   ] docker usable on the remote",
+              "Docker image store: overlay2 graph driver", "diff /diff (layered, upper/ present)",
+              "fixture:check was built for sandybridge — tester@guest.invalid can execute it"})
+            QVERIFY2(check.out.contains(QString::fromUtf8(row)), qPrintable(row + ('\n' + check.out)));
+        QCOMPARE(check.out, remora(QStringLiteral("check"), false).out);
+
+        const Answer status = remora(QStringLiteral("status"), true);
+        QCOMPARE(status.rc, 0);
+        QJsonParseError parsed;
+        const QJsonObject json = QJsonDocument::fromJson(status.out.toUtf8(), &parsed).object();
+        QVERIFY2(parsed.error == QJsonParseError::NoError, qPrintable(status.out));
+        QCOMPARE(json.value("remote").toObject(),
+                 (QJsonObject{{"ssh_ok", true},
+                              {"running", true},
+                              {"asleep", false},
+                              {"boot_completed", true},
+                              {"gpu_node", "/dev/dri/renderD128"},
+                              {"gralloc", "gbm"},
+                              {"gles", "GLES: AMD, Radeon Graphics"}}));
+        QCOMPARE(json.value("play_cert").toObject(),
+                 (QJsonObject{{"gsf_android_id", "4242424242"}, {"certified", true}}));
+        QCOMPARE(json.value("adb_front_door").toObject(),
+                 (QJsonObject{{"forwarder_listening", true},
+                              {"adbd_listening", true},
+                              {"service", "running"}}));
+        QCOMPARE(json.value("host").toObject().value("render_node").toString(),
+                 QStringLiteral("/dev/dri/renderD128"));
+        QCOMPARE(status.out, remora(QStringLiteral("status"), false).out);
+
+        // Both ssh stand-ins really ran, equally often.
+        const auto runs = [&](const char *name) {
+            QFile f(home.filePath(QString::fromLatin1(name)));
+            return f.open(QIODevice::ReadOnly) ? f.readAll().count('\n') : 0;
+        };
+        QVERIFY(runs("ssh-runs") > 10);
+        QCOMPARE(runs("ssh-runs-quiet"), runs("ssh-runs"));
+    }
+
+    // The host facts `check` gathers and Connect resolves the profile with, one by one: several have
+    // no row in the case above.
+    void sshWarningLeavesEveryRemoteCapabilityReadable() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), kHealthyHostReply);
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", dir.path().toLocal8Bit());
+        RealSpawner sp;
+        const HostCapabilities c = probeCapabilities(
+            Backend::Remote, QStringLiteral("tester@guest.invalid"), sp, ImageStoreQuery::Ask);
+        QCOMPARE(c.sshReachable, std::optional(true));
+        QCOMPARE(c.remoteDockerOk, std::optional(true));
+        QVERIFY(c.dockerImageStore.has_value());
+        QCOMPARE(c.dockerImageStore->driver, QStringLiteral("overlay2"));
+        QVERIFY(c.hostLan.has_value());
+        QCOMPARE(c.hostRenderNode, std::optional(QStringLiteral("/dev/dri/renderD128")));
+        QCOMPARE(c.hostRenderDriver, std::optional(QStringLiteral("amdgpu")));
+        QCOMPARE(c.renderNodes.size(), 1);
+        QCOMPARE(c.videoNodes, QStringList{QStringLiteral("/dev/video0")});
+        QCOMPARE(c.python3Present, std::optional(true));
+    }
+
+    // When docker on the far side does fail, status gives docker's reason. It took the first line
+    // of stderr, which is now the warning.
+    void statusGivesDockersReasonNotSshsWarning() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), R"sh(case "$6" in
+    *"echo ok"*) echo ok ;;
+    *"{{.State}}"*) [ -n "$SILENT_DOCKER" ] || echo 'permission denied: /var/run/docker.sock' >&2; exit 1 ;;
+esac
+)sh");
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] {
+            qputenv("PATH", path);
+            qunsetenv("SILENT_DOCKER");
+        });
+        qputenv("PATH", dir.path().toLocal8Bit());
+        RealSpawner sp;
+        const auto dockerError = [&] {
+            const StatusReport r = probeStatus(Backend::Remote, sp,
+                                               QStringLiteral("tester@guest.invalid"),
+                                               QStringLiteral("remora-probe"));
+            return r.remoteSshOk ? r.remoteDockerError.value_or(QString()) : QStringLiteral("no ssh");
+        };
+        QCOMPARE(dockerError(), QStringLiteral("permission denied: /var/run/docker.sock"));
+        qputenv("SILENT_DOCKER", "1");
+        QCOMPARE(dockerError(), QStringLiteral("docker ps failed with no output"));
+    }
+
+    // Connect, with every ssh call it makes answered by a real process that warns first. Each run
+    // takes exactly the steps it takes with an ssh that says nothing: a running device is
+    // reconnected, a missing one is deployed, a LAN address is discovered.
+    void sshWarningChangesNoConnectDecision_data() {
+        QTest::addColumn<bool>("running");
+        QTest::addColumn<bool>("macvlan");
+        QTest::newRow("reconnect") << true << false;
+        QTest::newRow("deploy") << false << false;
+        QTest::newRow("discovered-address") << true << true;
+    }
+
+    void sshWarningChangesNoConnectDecision() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QFETCH(bool, running);
+        QFETCH(bool, macvlan);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), kReplayReply);
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", dir.path().toLocal8Bit() + ':' + path);
+
+        const RemoraConfig cfg = macvlan ? withMacvlan() : withGuest();
+        const auto connect = [&](FakeSpawner &sp, RecordingSink &sink) {
+            sp.probeGpuMode = QStringLiteral("guest");  // remote resolves guest
+            sp.containerRunning = running;
+            if (!macvlan) return smartRun(Backend::Remote, cfg, sink, sp);
+            // doConnect alone: the smart probe would redeploy over the network the fake reports.
+            return doConnect(sp, makeContext(cfg, Backend::Remote), sink, 5, 0, 0).ok;
+        };
+        FakeSpawner quiet;
+        RecordingSink quietSink;
+        QVERIFY(connect(quiet, quietSink));
+        WarningSshSpawner warned;
+        RecordingSink warnedSink;
+        QVERIFY2(connect(warned, warnedSink), qPrintable(warnedSink.failureStderr));
+
+        QCOMPARE(warned.calls, quiet.calls);
+        QCOMPARE(warnedSink.details, quietSink.details);
+        QVERIFY(warned.sshRuns > 0);
+        QCOMPARE(warned.warned, warned.sshRuns);
+        QCOMPARE(hasCall(warned, "docker run"), !running);
+        QVERIFY(hasCall(warned, macvlan ? "mirror -s 192.168.0.90:" : "mirror -s"));
+    }
+
+    // …and the probes that come before the chain, by their answers.
+    void sshWarningLeavesConnectsHostProbesReadable() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for ssh");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        writeWarningSsh(dir.path(), kReplayReply);
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", dir.path().toLocal8Bit() + ':' + path);
+
+        WarningSshSpawner sp;
+        sp.guestPs = QStringLiteral("holder\n");
+        sp.exclBinds.insert(QStringLiteral("holder"), QStringLiteral("/srv/guest/data:/data"));
+        sp.guestHomeResult = {0, "/srv/guest\n", {}};
+        sp.dataDirShape = QStringLiteral("layered\n");
+        sp.imageArchVariant = QStringLiteral("sandybridge");
+        sp.hostCpuFlags = QStringLiteral("flags : avx f16c");
+        sp.imageRootTags = kPublicImageTag + QStringLiteral("\n");
+        const ResolvedConfig rc = resolve(withGuest(withDataDir("~/data")), Backend::Remote);
+        const QString host = *rc.sshHost;
+
+        // The exclusion probe: who is running, what they hold, and where ~ is.
+        const ClusterState state = ExclusionService(sp, host).probe(rc);
+        QCOMPARE(state.guestHome, std::optional(QStringLiteral("/srv/guest")));
+        const auto conflict = conflictFor(state, Backend::Remote, rc);
+        QVERIFY(conflict.has_value());
+        QCOMPARE(conflict->holder, QStringLiteral("holder"));
+        QCOMPARE(conflict->reason, QStringLiteral("the data dir ~/data"));
+
+        QCOMPARE(probeDataDirShape(sp, Backend::Remote, rc.dataDir, host), DataDirShape::Layered);
+        const auto av = probeArchVariant(sp, Backend::Remote, QStringLiteral("fixture:1"), host);
+        QCOMPARE(av.variant, QStringLiteral("sandybridge"));
+        QCOMPARE(probeImageRoot(sp, Backend::Remote, QStringLiteral("fixture:1"), host),
+                 std::optional(QString(kPublicImageTag)));
+
+        // Confirmed absence is the one answer read from stderr, by its last line.
+        WarningSshSpawner gone;
+        gone.containerRunning = false;
+        const ProcResult missing = gone.run(
+            Spawner::sshArgv(host, QStringLiteral("docker inspect -f '{{.State.Running}}' gone")),
+            {}, {});
+        QVERIFY(missing.stderrTail.startsWith(QLatin1String("** WARNING: ")));
+        QVERIFY(dockerReportsMissing(missing, QLatin1String("container"), QStringLiteral("gone")));
+
+        QCOMPARE(sp.warned, sp.sshRuns);
+        QVERIFY(sp.sshRuns >= 6);
     }
 
     // The push/fetch pipe, without a local sh: two processes joined by Qt. The data arrives

@@ -301,11 +301,7 @@ QList<DockerImage> scanDockerImages(const QString &buildHost, QString *dockerErr
         const ShellResult ping = runShellRc(
             buildHost, QStringLiteral("docker version --format '{{.Server.Version}}' 2>&1"), 20000);
         if (ping.rc != 0) {
-            if (dockerError) {
-                *dockerError = ping.out.trimmed().section(QLatin1Char('\n'), 0, 0);
-                if (dockerError->isEmpty())
-                    *dockerError = QStringLiteral("docker version exited %1").arg(ping.rc);
-            }
+            if (dockerError) *dockerError = failureLine(ping, QStringLiteral("docker version"));
             return out;
         }
     }
@@ -4799,8 +4795,7 @@ void MainWindow::onDeleteArchive() {
             runShellRc(host, QStringLiteral("rm -f %1 2>&1 && echo ok").arg(path), 30000);
         if (rm.rc != 0 || !rm.out.trimmed().endsWith(QLatin1String("ok")))
             QMessageBox::warning(this, QStringLiteral("Delete failed"),
-                                 rm.out.trimmed().isEmpty() ? QStringLiteral("rm exited %1").arg(rm.rc)
-                                                            : rm.out.trimmed());
+                                 failureLine(rm, QStringLiteral("rm")));
     } else if (!imageTag.isEmpty()) {  // a docker image on the build/source host
         const QString where = host.isEmpty() ? QStringLiteral("local") : host;
         // Every name the row stands for: removing only the one shown would untag it and leave
@@ -6758,13 +6753,10 @@ void MainWindow::probeRunStatuses() {
                 QStringLiteral("docker ps --filter name=^%1$ --format '{{.Names}} {{.State}}' 2>&1")
                     .arg(rc.containerName),
                 12000);
-            if (ps.rc != 0) {
-                st.dockerError = ps.out.trimmed().section(QLatin1Char('\n'), 0, 0);
-                if (st.dockerError.isEmpty())
-                    st.dockerError = QStringLiteral("docker ps exited %1").arg(ps.rc);
-            } else {
+            if (ps.rc != 0)
+                st.dockerError = failureLine(ps, QStringLiteral("docker ps"));
+            else
                 st.container = parseDockerPsState(ps.out, rc.containerName);
-            }
             states.insert(d.name, st);
         }
         const QString guestDir = GuestVm::stateDir();
@@ -7710,7 +7702,8 @@ void MainWindow::probeArmApps() {
                            "echo \"$p=$o\";; esac; done; exit 0' 2>/dev/null")
                 .arg(container),
             30000);
-        // runShellRc merges stderr, so the parser keeps only lines shaped like an answer.
+        // `out` is stdout alone, but the far side's login shell can print there before the loop
+        // does, so the parser keeps only lines shaped like an answer.
         const QHash<QString, QString> owners = parseArmAppOwners(r.out);
         const QSet<QString> pkgs(owners.keyBegin(), owners.keyEnd());
         const bool reached = r.rc == 0;
@@ -8553,19 +8546,21 @@ void MainWindow::onPushImage() {
         ShellResult r = runHostPipe({srcHost, {QStringLiteral("docker"), QStringLiteral("save"), tag}},
                                     {target, {QStringLiteral("docker"), QStringLiteral("load")}},
                                     1800000);
+        QString retagError;  // why the retag failed; a failed pipe's reason ends its log instead
         if (r.rc == 0 && !promoteBase.isEmpty()) {
             // MOVE the tag like onPromoteImage does (tag then untag -src); the subshell keeps a
             // benign rmi failure from failing the whole push, while a failed `docker tag` still
             // does. Then the same move on the source, so its plain tag tracks the promoted build
             // instead of going stale (bd remora-blo).
             const QString retag =
-                QStringLiteral("docker tag %1 %2 && (docker rmi %1 >/dev/null 2>&1 || true)")
+                QStringLiteral("docker tag %1 %2 2>&1 && (docker rmi %1 >/dev/null 2>&1 || true)")
                     .arg(tag, promoteBase);
             for (const QString &h : {target, srcHost}) {
                 const ShellResult t = runShellRc(h, retag, 120000);
-                r.out += t.out;
+                r.out += t.err + t.out;
                 if (t.rc != 0) {
                     r.rc = t.rc;
+                    retagError = failureLine(t, QStringLiteral("docker tag"));
                     break;
                 }
             }
@@ -8582,7 +8577,7 @@ void MainWindow::onPushImage() {
         const qint64 s = clock.elapsed() / 1000;
         const QString took = QStringLiteral("%1:%2").arg(s / 60).arg(s % 60, 2, 10,
                                                                      QLatin1Char('0'));
-        QMetaObject::invokeMethod(this, [this, r, tag, target, took, promoteBase] {
+        QMetaObject::invokeMethod(this, [this, r, tag, target, took, promoteBase, retagError] {
             const bool okk = r.rc == 0;
             const QString where = target.isEmpty() ? QStringLiteral("local") : target;
             onState(QStringLiteral("push-image"),
@@ -8593,7 +8588,10 @@ void MainWindow::onPushImage() {
                                                 "in %4 — press Connect to deploy it")
                                      .arg(tag, where, promoteBase, took))
                         : QStringLiteral("push failed (exit %1): %2")
-                              .arg(r.rc).arg(r.out.trimmed().section(QLatin1Char('\n'), -1)),
+                              .arg(r.rc)
+                              .arg(retagError.isEmpty()
+                                       ? r.out.trimmed().section(QLatin1Char('\n'), -1)
+                                       : retagError),
                     r.out);
             setRunning(false);
             onRefreshArchives();  // the target now has the image

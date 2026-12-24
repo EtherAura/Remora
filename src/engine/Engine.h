@@ -60,6 +60,8 @@ public:
     // during a build (bd remora-eoy.9). Virtual with a real default so RealSpawner and any future
     // implementation keep the blocking behaviour without opting in.
     virtual void waitMs(int ms);
+    // Measure command runtime and pauses on the same clock, even if the wall clock changes.
+    virtual qint64 monotonicMs() const;
     // The mirror clients running on THIS machine (bd remora-7oih.1): what the registry holds,
     // plus — on Linux — any mirror an older Remora started before there was one. Every find,
     // stop and count of mirrors goes through here instead of through pgrep, which Windows has

@@ -109,17 +109,44 @@ QString runShell(const QString &host, const QString &cmd, int timeoutMs) {
 }
 
 ShellResult runShellRc(const QString &host, const QString &cmd, int timeoutMs) {
+    // The channels stay apart, QProcess's default. It reads both while it waits, so neither can fill
+    // its pipe and stall the command.
     QProcess p;
-    p.setProcessChannelMode(QProcess::MergedChannels);
     QString why;
     if (!startShell(p, host, cmd, &why)) return {127, why};
-    if (!waitForProcess(p, timeoutMs)) {
+    int rc = 124;
+    if (waitForProcess(p, timeoutMs)) {
+        rc = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : 128;
+    } else {
         p.kill();
         p.waitForFinished(2000);
-        return {124, QString::fromUtf8(p.readAll())};
     }
-    const int rc = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : 128;
-    return {rc, QString::fromUtf8(p.readAll())};
+    return {rc, QString::fromUtf8(p.readAllStandardOutput()),
+            QString::fromUtf8(p.readAllStandardError())};
+}
+
+QString withoutSshWarning(const QString &err) {
+    QStringList kept;
+    for (const QString &line : err.split(QLatin1Char('\n')))
+        if (!line.startsWith(QLatin1String("** "))) kept << line;
+    return kept.join(QLatin1Char('\n'));
+}
+
+// Trimmed, because ssh ends its own lines with CR LF.
+static QStringList spokenLines(const QString &text) {
+    QStringList lines;
+    for (const QString &line : text.split(QLatin1Char('\n')))
+        if (const QString t = line.trimmed(); !t.isEmpty()) lines << t;
+    return lines;
+}
+
+QString failureLine(const ShellResult &r, const QString &what) {
+    constexpr int kSshFailed = 255;
+    const QStringList out = spokenLines(r.out);
+    const QStringList err = spokenLines(withoutSshWarning(r.err));
+    const QStringList &said = out.isEmpty() || (r.rc == kSshFailed && !err.isEmpty()) ? err : out;
+    if (said.isEmpty()) return QStringLiteral("%1 exited %2").arg(what, QString::number(r.rc));
+    return said.join(QStringLiteral(" — "));
 }
 
 QStringList hostCommandArgv(const HostCommand &c) {
