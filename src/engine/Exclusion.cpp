@@ -44,6 +44,14 @@ std::optional<QString> probeGuestHome(Spawner &sp, const QString &guest) {
     return home;
 }
 
+QString pathForComparison(const QString &path) {
+    if (!path.startsWith(QLatin1Char('/'))) return path;
+    QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    // Keep ".." because the preceding component may be a symlink with a different parent.
+    parts.removeAll(QStringLiteral("."));
+    return QLatin1Char('/') + parts.join(QLatin1Char('/'));
+}
+
 }  // namespace
 
 ClusterState ExclusionService::probe(const ResolvedConfig &rc) {
@@ -108,9 +116,10 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     // use_overlayfs it is the shared lowerdir that every profile on the host is meant to share.
     const QString port = QString::number(rc.hostAdbPort);
     // Docker sees the source after the remote shell expands ~. Keep the profile's spelling too.
+    const QString dataDir = pathForComparison(rc.dataDir);
     std::optional<QString> expandedDataDir;
     if (backend == Backend::Remote && s.guestHome && dataDirUsesHome(rc.dataDir))
-        expandedDataDir = *s.guestHome + rc.dataDir.mid(1);
+        expandedDataDir = pathForComparison(*s.guestHome + rc.dataDir.mid(1));
 
     // Device nodes this profile claims EXCLUSIVELY. GPU render nodes are deliberately absent:
     // they are genuinely multi-client and every instance is meant to share one. Cameras are not —
@@ -122,9 +131,12 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     for (const ContainerFacts &c : running) {
         if (c.hostPorts.contains(port))
             return Conflict{c.name, QStringLiteral("the host adb port %1").arg(port), false};
-        if ((!rc.dataDir.isEmpty() && c.bindSources.contains(rc.dataDir)) ||
-            (expandedDataDir && c.bindSources.contains(*expandedDataDir)))
-            return Conflict{c.name, QStringLiteral("the data dir %1").arg(rc.dataDir), false};
+        for (const QString &source : c.bindSources) {
+            if (dataDir.isEmpty() || source.isEmpty()) continue;
+            const QString bind = pathForComparison(source);
+            if (bind == dataDir || (expandedDataDir && bind == *expandedDataDir))
+                return Conflict{c.name, QStringLiteral("the data dir %1").arg(rc.dataDir), false};
+        }
         for (const QString &dev : exclusive)
             if (c.devices.contains(dev))
                 return Conflict{c.name, QStringLiteral("the device %1").arg(dev), false};

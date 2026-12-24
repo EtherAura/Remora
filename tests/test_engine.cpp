@@ -5457,6 +5457,67 @@ exit "$CPU_RC"
         QVERIFY(seen.reason.contains(QStringLiteral(".remora-bm-data")));
     }
 
+    void equivalentAbsoluteDataPathsConflict_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("dir");
+        QTest::addColumn<QString>("bind");
+        QTest::addColumn<bool>("match");
+        const QString one = QStringLiteral("/srv/profiles/one");
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const QByteArray &name, const QString &dir, const QString &bind,
+                                 bool match) {
+                QTest::newRow(prefix + name) << backend << dir << bind << match;
+            };
+            const auto both = [&](const QByteArray &name, const QString &path) {
+                row(name + "-profile", path, one, true);
+                row(name + "-bind", one, path, true);
+            };
+            both("repeated-slashes", "/srv//profiles/one");
+            both("dot", "/srv/./profiles/./one");
+            both("trailing-slash", "/srv/profiles/one/");
+            both("combined", "/srv/profiles//./one/");
+            row("sibling", one, "/srv/profiles/two", false);
+            row("longer-name", one, "/srv/profiles/one-old", false);
+            row("case", one, "/srv/profiles/One", false);
+            row("empty-dir", "", one, false);
+            row("empty-bind", one, "", false);
+            row("shared-base", one, "/srv/profiles/base", false);
+            row("parent", "/srv/link/../one", "/srv/one", false);
+            if (backend == Backend::Remote) row("home", "~//./one/", one, true);
+        }
+    }
+
+    void equivalentAbsoluteDataPathsConflict() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, dir);
+        QFETCH(QString, bind);
+        QFETCH(bool, match);
+        ResolvedConfig rc{};
+        rc.backend = backend;
+        rc.containerName = QStringLiteral("second");
+        rc.hostAdbPort = 5599;
+        rc.dataDir = dir;
+        rc.useOverlayfs = true;
+        rc.dataBaseDir = QStringLiteral("/srv/profiles/base");
+        const ContainerFacts holder{QStringLiteral("holder"), {QStringLiteral("5555")}, {bind}, {}};
+        ClusterState state;
+        if (backend == Backend::Bare) {
+            state.local = {holder};
+        } else {
+            state.guest = QVector<ContainerFacts>{holder};
+            state.guestHome = QStringLiteral("/srv/profiles");
+        }
+        const auto conflict = conflictFor(state, backend, rc);
+        QCOMPARE(conflict.has_value(), match);
+        QCOMPARE(rc.dataDir, dir);
+        if (conflict) {
+            QCOMPARE(conflict->holder, holder.name);
+            QCOMPARE(conflict->reason, QStringLiteral("the data dir %1").arg(dir));
+            QVERIFY(!conflict->sameName);
+        }
+    }
+
     void remoteHomeBindConflict() {
         FakeSpawner sp;
         sp.guestPs = QStringLiteral("holder\n");

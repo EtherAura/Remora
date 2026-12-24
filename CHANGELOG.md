@@ -9,6 +9,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora now warns you when another container uses the same data directory, even when
+  one path contains extra slashes or `./`.
 - An image built without the mirror agent no longer carries a stale agent left in the shared
   source tree by an earlier build that had it.
 
