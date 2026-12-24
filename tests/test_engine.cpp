@@ -10257,6 +10257,123 @@ esac
                      .contains(QLatin1String("WITH_AGENT")));
     }
 
+    // bd remora-ktvg — the source tree is shared between profiles, so a feature that is off has to
+    // come back out of it, and the agent was the one staged feature that did not. Runs the real
+    // stage-features.sh; only stage-x264.sh is a stub, because the real one downloads and compiles.
+    void agentIsUnstagedWhenItsFlagIsOff() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString root = tmp.path() + QStringLiteral("/a checkout");
+        const QString tree = tmp.path() + QStringLiteral("/a tree");
+        const QString bin = tmp.path() + QStringLiteral("/bin");
+        const QString features = root + QStringLiteral("/vendor/source-build/features");
+        const QString agentDir = tree + QStringLiteral("/vendor/remora_agent");
+        const QString staleSource = agentDir + QStringLiteral("/src/Stale.java");
+        // An unrelated directory, under a name that contains the agent's.
+        const QString unrelated = tree + QStringLiteral("/vendor/remora_agent_other/keep");
+        const QString productMk = tree + QStringLiteral("/device/remora/remora_x86_64.mk");
+
+        const auto put = [](const QString &path, const QByteArray &body) {
+            QFile f(path);
+            return QDir().mkpath(QFileInfo(path).path()) && f.open(QIODevice::WriteOnly)
+                   && f.write(body) == body.size();
+        };
+        const auto text = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const auto plantStaleAgent = [&] {
+            return put(agentDir + QStringLiteral("/Android.bp"), "// stale\n")
+                   && put(staleSource, "class Stale {}\n");
+        };
+        struct Run {
+            int rc = -1;
+            QByteArray out;
+        };
+        // `agent` is WITH_AGENT's value, nullptr for unset; `binFirst` goes in front of PATH.
+        const auto run = [&](const char *agent, const QString &binFirst = QString()) {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            const QStringList inherited = env.keys();
+            for (const QString &key : inherited)
+                if (key.startsWith(QLatin1String("WITH_"))) env.remove(key);
+            if (agent) env.insert(QStringLiteral("WITH_AGENT"), QString::fromLatin1(agent));
+            if (!binFirst.isEmpty())
+                env.insert(QStringLiteral("PATH"),
+                           binFirst + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+            QProcess sh;
+            sh.setProcessEnvironment(env);
+            sh.setProcessChannelMode(QProcess::MergedChannels);
+            sh.start(QStringLiteral("/bin/sh"),
+                     {sourcePath(QStringLiteral("vendor/source-build/stage-features.sh")), tree,
+                      features});
+            Run r;
+            if (sh.waitForFinished(30000) && sh.exitStatus() == QProcess::NormalExit)
+                r.rc = sh.exitCode();
+            r.out = sh.readAll();
+            return r;
+        };
+
+        QVERIFY(put(productMk, "# product\n"));
+        QVERIFY(put(unrelated, "keep\n"));
+        QVERIFY(put(features + QStringLiteral("/remora_agent/Android.bp"), "// current\n"));
+        QVERIFY(put(features + QStringLiteral("/remora_agent/agent.mk"), "# agent\n"));
+        QVERIFY(put(features + QStringLiteral("/remora_agent/stage-x264.sh"),
+                    "mkdir -p \"$2\" && printf '%s\\n' \"$@\" > \"$2/args\"\n"));
+        QVERIFY(put(root + QStringLiteral("/agent/src/com/Current.java"), "class Current {}\n"));
+
+        // Off, in every form it takes: the stale agent goes and nothing else does.
+        for (const char *off : {static_cast<const char *>(nullptr), "false", ""}) {
+            QVERIFY(plantStaleAgent());
+            const Run r = run(off);
+            QVERIFY2(r.rc == 0, r.out.constData());
+            QVERIFY2(!QFileInfo::exists(agentDir), r.out.constData());
+            QCOMPARE(text(unrelated), QByteArray("keep\n"));
+            QVERIFY(!text(productMk).contains("remora_agent"));
+        }
+
+        // Nothing to take out: still a success, and it does not claim to have removed anything.
+        const Run none = run(nullptr);
+        QVERIFY2(none.rc == 0, none.out.constData());
+        QVERIFY2(!none.out.contains("unstaging"), none.out.constData());
+
+        // A link in its place: the link goes, what it points at stays.
+        const QString linked = tmp.path() + QStringLiteral("/linked");
+        QVERIFY(put(linked + QStringLiteral("/keep"), "keep\n"));
+        QVERIFY(QFile::link(linked, agentDir));
+        const Run link = run(nullptr);
+        QVERIFY2(link.rc == 0, link.out.constData());
+        QVERIFY(!QFileInfo(agentDir).isSymLink());
+        QCOMPARE(text(linked + QStringLiteral("/keep")), QByteArray("keep\n"));
+
+        // A removal that fails must fail the staging, not report it done.
+        QVERIFY(plantStaleAgent());
+        QVERIFY(QDir().mkpath(bin));
+        writeExec(bin + QStringLiteral("/rm"), "#!/bin/sh\nexit 1\n");
+        const Run stuck = run(nullptr, bin);
+        QVERIFY2(stuck.rc > 0, stuck.out.constData());
+        QVERIFY2(!stuck.out.contains("features staged"), stuck.out.constData());
+        QVERIFY(QFileInfo::exists(staleSource));
+
+        // On, over that same stale agent: replaced by the current one.
+        const Run on = run("true");
+        QVERIFY2(on.rc == 0, on.out.constData());
+        QCOMPARE(text(agentDir + QStringLiteral("/Android.bp")), QByteArray("// current\n"));
+        QCOMPARE(text(agentDir + QStringLiteral("/src/com/Current.java")),
+                 QByteArray("class Current {}\n"));
+        QVERIFY(!QFileInfo::exists(staleSource));
+        QVERIFY(text(productMk).contains(
+            "$(call inherit-product-if-exists, vendor/remora_agent/agent.mk)"));
+        QCOMPARE(text(agentDir + QStringLiteral("/x264/args")),
+                 (tree + QLatin1Char('\n') + agentDir + QStringLiteral("/x264\n")).toLocal8Bit());
+
+        // Off again after a build that had it.
+        const Run again = run(nullptr);
+        QVERIFY2(again.rc == 0, again.out.constData());
+        QVERIFY2(!QFileInfo::exists(agentDir), again.out.constData());
+        QCOMPARE(text(unrelated), QByteArray("keep\n"));
+    }
+
     // bd remora-phvx — the public_release profile is a refusal contract held by THREE steps
     // (staging, the in-container build, assembly), and the dead-toggle history above is why each
     // is pinned separately: a flag that reaches two of them builds an image that looks public and

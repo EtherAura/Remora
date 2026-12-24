@@ -7,6 +7,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Fixed
+
+- An image built without the mirror agent no longer carries a stale agent left in the shared
+  source tree by an earlier build that had it.
+
 ## [2026.12.7] - 2026-12-23
 
 ### Added

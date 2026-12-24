@@ -103,6 +103,7 @@ unstage() {  # <feature-name> <vendor-subdir>
 [ "$WITH_CAMERA" = true ] || unstage "External camera"  camera_external
 [ "$WITH_USB_AUDIO" = true ] || unstage "USB audio"       usb_audio
 [ "$WITH_MESA_SOURCE" = true ] || unstage "Mesa from source" mesa_source
+[ "$WITH_AGENT" = true ]  || unstage "Remora agent"     remora_agent
 
 [ "$WITH_GAPPS" = true ]  && stage "GApps"            gapps           vendor/gapps/gapps.mk
 [ "$WITH_MICROG" = true ] && stage "microG"           microg          vendor/microg/microg.mk
