@@ -15,6 +15,7 @@
 #include "core/Builders.h"
 #include "engine/PlayInstall.h"
 #include "engine/Addons.h"
+#include "engine/SourceBuild.h"  // shellQuote
 
 namespace remora {
 
@@ -228,9 +229,35 @@ static bool guestUp(Spawner &sp, const RunContext &ctx, LogSink &sink) {
     return runChain(steps, sink);
 }
 
+// A refusal the deployer's preflight would give as well, reported in its name but ahead of the
+// guest start, the overlay builds and the takeover of another container, which all precede it.
+static bool failPreflight(LogSink &sink, const QString &refusal) {
+    sink.state(QStringLiteral("preflight"), StepState::Failed, refusal);
+    return false;
+}
+
+// Whether docker says, in so many words, that this profile's container is running. Asks and
+// starts nothing, so a guest that is down or a host that does not answer is a plain no.
+static bool containerConfirmedRunning(Spawner &sp, const RunContext &ctx) {
+    const QString format = QStringLiteral("{{.State.Running}}");
+    const QString &name = ctx.rc.containerName;
+    ProcResult st;
+    if (ctx.backend == Backend::Bare)
+        st = sp.run({"docker", "inspect", "-f", format, name}, {}, {});
+    else if (!ctx.guest.isEmpty())
+        st = sp.run(Spawner::sshArgv(ctx.guest, QStringLiteral("docker inspect -f '%1' ").arg(format) +
+                                                    shellQuote(name)),
+                    {}, {});
+    else
+        return false;
+    return st.rc == 0 && st.out.trimmed() == QLatin1String("true");
+}
+
 bool connectRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &sp,
                 const std::optional<HostCapabilities> &caps, const QString &windowTitle,
                 const ConflictFn &onConflict, bool fullscreenDisplay) {
+    if (const QString proxy = proxyTypeRefusal(cfg.network.proxyType); !proxy.isEmpty())
+        return failPreflight(sink, proxy);
     backend = effectiveBackend(backend);
     RunContext ctx = makeContext(cfg, backend, caps, windowTitle, fullscreenDisplay);
     const bool managed = managedHost(ctx.guest).has_value();
@@ -425,6 +452,14 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
               const std::optional<HostCapabilities> &caps, const QString &windowTitle,
               const ConflictFn &onConflict, bool fullscreenDisplay) {
     backend = effectiveBackend(backend);
+    if (const QString proxy = proxyTypeRefusal(profile.network.proxyType); !proxy.isEmpty()) {
+        // The proxy is fixed when the container is created, so an edit made since cannot change a
+        // running device, and one more window on it is still fine. Anything else could deploy.
+        const RunContext w = makeContext(profile, backend, caps, windowTitle, fullscreenDisplay);
+        if (w.extraWindow() && containerConfirmedRunning(sp, w))
+            return reconnectRun(backend, profile, sink, sp, caps, windowTitle, fullscreenDisplay);
+        return failPreflight(sink, proxy);
+    }
     if (const RunContext g = makeContext(profile, backend, caps, windowTitle, fullscreenDisplay);
         managedHost(g.guest) && !guestUp(sp, g, sink))
         return false;

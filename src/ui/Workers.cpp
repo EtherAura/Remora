@@ -159,7 +159,7 @@ void CertificationWorker::run() {
     // Passing instance_ is what makes this read KEEP the identity it just saw.
     const PlayCertification c = probePlayCertification(sp, backend_, rc.containerName, host,
                                                        recheck_ || restore_, instance_);
-    emit sigDone(c.certified.has_value() || c.androidId.has_value(), c.certified.value_or(false),
+    emit sigDone(c.certified.has_value() || c.pendingEvaluation, c.certified.value_or(false),
                  c.androidId.value_or(QString()), checkinSnapshotNote(instance_, c), restoreDetail,
                  c.pendingEvaluation ? pendingEvaluationNote(c.identityAgeSec.value_or(0))
                                      : QString());

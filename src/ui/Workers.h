@@ -109,8 +109,8 @@ private:
 
 // Play Protect certification for the active profile's device, off the GUI thread: remote costs an
 // ssh round trip, and recheck deliberately waits several seconds for GMS to check in again.
-// `known` is false when the container is down or unreachable — the card must be able to say
-// "unknown" rather than accuse a sleeping device of being uncertified (bd remora-4ei.83).
+// `known` is true only for a verdict or a pending evaluation. An id can be readable before the
+// notification service is ready, when the card must still say "unknown".
 // `instance` is not decoration: it keys the checkin-identity snapshot, so a worker constructed
 // without it reads the device and keeps nothing — which would leave GUI-only users with no snapshot
 // to restore from after a /data rebuild (bd remora-4ei.84).

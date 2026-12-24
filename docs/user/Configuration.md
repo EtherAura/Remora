@@ -139,7 +139,12 @@ Malformed binding values are refused with an error, not quietly replaced.
 | `macvlan_host_route` | on | add a host-side route so this machine can reach its own macvlan container (`bare`) |
 | `macvlan_shim_ip` | one below the range | the host shim's own address |
 | `dns` | image default | up to four DNS servers |
-| `proxy_type` / `proxy_host` / `proxy_port` | unset | system proxy: `static` with host and port, or `none` |
+| `proxy_type` / `proxy_host` / `proxy_port` | unset | system proxy: `static` with a host and an optional port (default 3128), or `none` to disable the proxy. Omit the key for Android's default. A blank value or any other spelling fails preflight |
+
+If `proxy_type` holds a value Remora refuses, the workspace's *Proxy* menu says it is invalid.
+Choosing a setting there corrects it, choosing *(no proxy configured)* removes the key, and editing
+anything else leaves it as it is. You can still open an app or desktop window on a device that is
+already running.
 
 ## Apps and desktop integration
 

@@ -149,6 +149,8 @@ public:
     // The Play-certification scan (id / verdict / token) and the identity-restore script's answer.
     // Default empty scan = a device that answers nothing, which is UNKNOWN, not uncertified.
     QString checkinScanOut;
+    int checkinScanRc = 0;
+    QStringList checkinScanArgv;
     QString checkinRestoreOut = QStringLiteral("OK\n");
     QStringList bootStates{"1"};
     // A container that stopped while booting: what `docker inspect` reports for its state and
@@ -364,7 +366,10 @@ public:
         // The checkin identity pair (bd remora-4ei.84). Restore first: both scripts name the
         // misc_ce path, and only the restore force-stops GMS.
         if (cmd.contains("am force-stop com.google.android.gms")) return R(0, checkinRestoreOut);
-        if (cmd.contains("misc_ce/0/checkin/checkin_id_token")) return R(0, checkinScanOut);
+        if (cmd.contains("misc_ce/0/checkin/checkin_id_token")) {
+            checkinScanArgv = argv;
+            return R(checkinScanRc, checkinScanOut);
+        }
         // Matched on the joined argv so ONE rule answers both backends: bare sends it as a
         // `docker exec` argv, vm as the tail of an ssh payload. Ahead of the ssh dispatch below
         // for that reason. Matched on the PATTERN alone, not on the surrounding `pgrep -f '…'`:
@@ -896,6 +901,12 @@ static int countCalls(const FakeSpawner &sp, const QString &sub) {
     for (const QString &c : sp.calls)
         if (c.contains(sub)) ++n;
     return n;
+}
+
+// Nothing was asked of the machine in any form: no command, no wait, no look at open mirrors.
+static bool spawnerUntouched(const FakeSpawner &sp) {
+    return sp.calls.isEmpty() && sp.timedCallsMs.isEmpty() && sp.stops.isEmpty() &&
+           sp.mirrorQueries == 0 && sp.spawnCount == 0 && sp.waitedMs == 0;
 }
 
 // One registry entry as a running mirror reports it. Live and a minute old unless a test says
@@ -3072,6 +3083,73 @@ esac
         QCOMPARE(hostCfg.gpu.mode, std::optional<GpuMode>(GpuMode::Host));
     }
 
+    // The device matches proxy_type exactly and says nothing about a value it does not know, so
+    // Static or a blank deployed with no proxy. Read from a remorarc written by hand: a key that is
+    // there but empty has to stay distinct from no key at all.
+    void proxyTypeIsCheckedInPreflight_data() {
+        QTest::addColumn<QByteArray>("rc");
+        QTest::addColumn<QString>("shown");  // the value as the refusal names it; null = accepted
+        const QByteArray p = "[Instance-P]\n";
+        const QByteArray host = "proxy_host=192.0.2.1\n";
+        QTest::newRow("unset") << p + "width=800\n" << QString();
+        QTest::newRow("static-host-only") << p + "proxy_type=static\n" + host << QString();
+        QTest::newRow("static-quoted") << p + "proxy_type=\"static\"\n" + host << QString();
+        QTest::newRow("none") << p + "proxy_type=none\n" << QString();
+        QTest::newRow("profile-over-defaults")
+            << "[Defaults]\nproxy_type=pac\n\n" + p + "proxy_type=none\n" << QString();
+        QTest::newRow("empty") << p + "proxy_type=\n" << QStringLiteral("\"\"");
+        QTest::newRow("empty-over-defaults")
+            << "[Defaults]\nproxy_type=static\n" + host + "\n" + p + "proxy_type=\n"
+            << QStringLiteral("\"\"");
+        QTest::newRow("pac") << p + "proxy_type=pac\n" << QStringLiteral("pac");
+        QTest::newRow("pac-from-defaults")
+            << "[Defaults]\nproxy_type=pac\n\n" + p + "width=800\n" << QStringLiteral("pac");
+        QTest::newRow("Static") << p + "proxy_type=Static\n" + host << QStringLiteral("Static");
+        QTest::newRow("trailing-space")
+            << p + "proxy_type=\"static \"\n" + host << QStringLiteral("static ");
+        QTest::newRow("blank") << p + "proxy_type=\" \"\n" << QStringLiteral(" ");
+        QTest::newRow("longer") << p + "proxy_type=nonesuch\n" << QStringLiteral("nonesuch");
+        QTest::newRow("newline")
+            << p + "proxy_type=\"static\\nnone\"\n" + host << QStringLiteral("static\nnone");
+        QTest::newRow("placeholder") << p + "proxy_type=%1\n" << QStringLiteral("%1");
+    }
+
+    void proxyTypeIsCheckedInPreflight() {
+        QFETCH(QByteArray, rc);
+        QFETCH(QString, shown);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("remorarc"));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(rc), qint64(rc.size()));
+        f.close();
+        const RemoraConfig cfg = withGuest(loadInstance(path, QStringLiteral("P")));
+        QCOMPARE(cfg.network.proxyType.has_value(), rc.contains("proxy_type="));
+
+        for (const Backend b : deployTargets()) {
+            FakeSpawner sp;
+            RecordingSink sink;
+            const bool ok = runChain(makeDeployer(b, sp, 24, 0)->steps(makeContext(cfg, b)), sink);
+            if (shown.isNull()) {
+                QCOMPARE(sink.of("preflight"), StepState::Ok);
+                QCOMPARE(sink.of("provision"), StepState::Ok);
+                continue;
+            }
+            QVERIFY(!ok);
+            QCOMPARE(sink.of("preflight"), StepState::Failed);
+            QCOMPARE(sink.of("provision"), StepState::Skipped);
+            QVERIFY2(spawnerUntouched(sp), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+            const QString said = sink.details.join(QLatin1Char(' '));
+            const QString named = QStringLiteral("proxy_type=") + shown + QStringLiteral(" is not");
+            QVERIFY2(said.contains(named), qPrintable(said));
+            QVERIFY2(said.contains(QStringLiteral("proxy_type=static with proxy_host")),
+                     qPrintable(said));
+            QVERIFY2(said.contains(QStringLiteral("proxy_type=none for no proxy")),
+                     qPrintable(said));
+        }
+    }
+
     void dataShapeScanPreservesPaths_data() {
         QTest::addColumn<QString>("path");
         QTest::newRow("spaces") << QStringLiteral("Phone Data");
@@ -3627,6 +3705,184 @@ exit "$CPU_RC"
         QCOMPARE(loadCheckinSnapshot(inst).value(),
                  QStringLiteral("4554079615384372578:2857179371199824165"));
         QFile::remove(checkinSnapshotPath(inst));
+    }
+
+    void certificationRequiresSuccessfulScan_data() {
+        QTest::addColumn<QString>("dump");
+        QTest::addColumn<int>("dumpRc");
+        QTest::addColumn<QString>("grepStub");
+        QTest::addColumn<QString>("mtime");
+        QTest::addColumn<QString>("verdict");
+        QTest::addColumn<bool>("pending");
+
+        const QString channel = QStringLiteral("NotificationChannel{mId='uncertified_device'}\n");
+        const QString posted = QStringLiteral("NotificationRecord(pkg=gms channel=uncertified_device)\n");
+        const QString old = QStringLiteral("1000");
+        const auto unknown = [&](const char *tag, const QString &text, int rc,
+                                 const QString &grep = {}) {
+            QTest::newRow(tag) << text << rc << grep << old << QString() << false;
+        };
+        unknown("failed", {}, 1);
+        unknown("partial", channel, 1);
+        unknown("partial-posted", posted, 1);
+        unknown("empty", {}, 0);
+        unknown("whitespace", QStringLiteral(" \t\n \r\n"), 0);
+        unknown("grep-error", channel, 0, QStringLiteral("return 2"));
+        unknown("grep-error-with-count", channel, 0, QStringLiteral("echo 0; return 2"));
+        // A failed redirection can return the same status as no matches, without a count.
+        unknown("no-count", channel, 0, QStringLiteral("return 1"));
+        unknown("empty-count-success", posted, 0, QStringLiteral("return 0"));
+
+        QTest::newRow("posted") << posted << 0 << QString() << old << QStringLiteral("0") << false;
+        QTest::newRow("channel-only") << channel << 0 << QString() << old << QStringLiteral("1") << false;
+        QTest::newRow("multiple-records") << (QStringLiteral("text\\c\nEOF\n") + posted + posted)
+                                          << 0 << QString() << old << QStringLiteral("0") << false;
+        QTest::newRow("pending") << channel << 0 << QString() << QStringLiteral("99990")
+                                 << QStringLiteral("1") << true;
+        QTest::newRow("xml-only") << channel << 0 << QString() << QString()
+                                  << QStringLiteral("1") << false;
+    }
+
+    void certificationRequiresSuccessfulScan() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, dump);
+        QFETCH(int, dumpRc);
+        QFETCH(QString, grepStub);
+        QFETCH(QString, mtime);
+        QFETCH(QString, verdict);
+        QFETCH(bool, pending);
+
+        // Run the actual device script with just the two device paths redirected to fixtures.
+        FakeSpawner sp;
+        probePlayCertification(sp, Backend::Bare, QStringLiteral("c"));
+        QCOMPARE(sp.checkinScanArgv.mid(0, 5), (QStringList{"docker", "exec", "c", "sh", "-c"}));
+        QString script = sp.checkinScanArgv.last();
+        QVERIFY(!script.contains(QLatin1Char('\'')));  // wrapped in single quotes over ssh
+        script.replace(QStringLiteral("/data/misc_ce/0/checkin/checkin_id_token"),
+                       QStringLiteral("checkin_id_token"));
+        script.replace(QStringLiteral("/data/data/com.google.android.gms/shared_prefs/Checkin.xml"),
+                       QStringLiteral("Checkin.xml"));
+        QTemporaryDir device;
+        QVERIFY(device.isValid());
+        const bool xmlOnly = mtime.isEmpty();
+        QFile identity(device.filePath(xmlOnly ? "Checkin.xml" : "checkin_id_token"));
+        QVERIFY(identity.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        const QByteArray bytes = xmlOnly ? "<long name=\"android_id\">123</long>\n" : "123:456\n";
+        QCOMPARE(identity.write(bytes), bytes.size());
+        identity.close();
+
+        QProcessEnvironment env;
+        env.insert("HOME", device.path());
+        env.insert("PATH", "/bin:/usr/bin");
+        env.insert("DUMP", dump);
+        env.insert("DUMP_RC", QString::number(dumpRc));
+        env.insert("MTIME", mtime);
+        env.insert("verdict", "1");
+        env.insert("count", "0");
+        QString stubs = QStringLiteral(
+            "dumpsys() { [ \"$1\" = notification ] || return 2; "
+            "printf \"%s\" \"$DUMP\"; return \"$DUMP_RC\"; }\n"
+            "stat() { [ -f \"$3\" ] && echo \"$MTIME\"; }\n"
+            "date() { echo 100000; }\n");
+        if (!grepStub.isEmpty()) stubs += QStringLiteral("grep() { %1; }\n").arg(grepStub);
+        QProcess shell;
+        shell.setProcessEnvironment(env);
+        shell.setWorkingDirectory(device.path());
+        shell.start(QStringLiteral("/bin/sh"), {"-c", stubs + script});
+        QVERIFY2(shell.waitForFinished(5000), qPrintable(shell.errorString()));
+        QCOMPARE(shell.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(shell.exitCode() == 0, shell.readAllStandardError().constData());
+        sp.checkinScanOut = QString::fromUtf8(shell.readAllStandardOutput());
+        const QString token = xmlOnly ? QString() : QStringLiteral("456");
+        QCOMPARE(sp.checkinScanOut, QStringLiteral("123\n%1\n%2\n%3\n100000\n")
+                                        .arg(verdict, token, mtime));
+
+        const QString inst = QStringLiteral("Scan fixture");
+        const QString path = checkinSnapshotPath(inst);
+        QFile::remove(path);
+        const auto cleanup = qScopeGuard([&] { QFile::remove(path); });
+        const PlayCertification c =
+            probePlayCertification(sp, Backend::Bare, QStringLiteral("c"), {}, false, inst);
+        QCOMPARE(c.androidId, std::optional(QStringLiteral("123")));
+        QCOMPARE(c.pendingEvaluation, pending);
+        if (pending || verdict.isEmpty()) QVERIFY(!c.certified.has_value());
+        else QCOMPARE(c.certified, std::optional(verdict == "1"));
+        if (xmlOnly) {
+            QVERIFY(!c.securityToken.has_value());
+            QVERIFY(!QFileInfo::exists(path));
+        } else {
+            QCOMPARE(c.identityPair(), QStringLiteral("123:456"));
+            QCOMPARE(loadCheckinSnapshot(inst), std::optional(c.identityPair()));
+        }
+    }
+
+    void certificationRejectsFailedTransport_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("output");
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            for (const int code : {255, 124}) {
+                const QByteArray tag = (b == Backend::Bare ? "bare-" : "ssh-") + QByteArray::number(code);
+                QTest::newRow(tag + "-complete") << b << code << QStringLiteral("123\n1\n456\n1000\n100000\n");
+                QTest::newRow(tag + "-token-prefix") << b << code << QStringLiteral("123\n1\n45");
+                QTest::newRow(tag + "-empty") << b << code << QString();
+            }
+        }
+    }
+
+    void certificationRejectsFailedTransport() {
+        QFETCH(Backend, backend);
+        QFETCH(int, rc);
+        QFETCH(QString, output);
+        const QString inst = QStringLiteral("Interrupted scan");
+        const QString path = checkinSnapshotPath(inst);
+        const auto cleanup = qScopeGuard([&] { QFile::remove(path); });
+        QVERIFY(saveCheckinSnapshot(inst, QStringLiteral("111:222")));
+        FakeSpawner sp;
+        sp.checkinScanRc = rc;
+        sp.checkinScanOut = output;
+        const PlayCertification c = probePlayCertification(
+            sp, backend, QStringLiteral("c"), *withGuest().backend.sshHost, false, inst);
+        QCOMPARE(sp.checkinScanArgv.value(0), backend == Backend::Bare ? "docker" : "ssh");
+        QVERIFY(!c.androidId.has_value());
+        QVERIFY(!c.securityToken.has_value());
+        QVERIFY(!c.certified.has_value());
+        QVERIFY(!c.pendingEvaluation);
+        QVERIFY(!c.identityAgeSec.has_value());
+        QFile snapshot(path);
+        QVERIFY(snapshot.open(QIODevice::ReadOnly));
+        QCOMPARE(snapshot.readAll(), QByteArray("111:222"));
+    }
+
+    void certifyReportsUnreadableVerdict() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        QVERIFY(QDir().mkpath(cache));
+        QTemporaryDir home(QDir(cache).filePath("certify-XXXXXX"));
+        QVERIFY(home.isValid());
+        RemoraConfig cfg;
+        cfg.backend.backend = Backend::Bare;
+        saveInstance(home.filePath("remorarc"), QStringLiteral("probe"), cfg);
+        writeExec(home.filePath("docker"), "#!/bin/sh\nprintf '123\\n\\n456\\n1000\\n100000\\n'\n");
+        QProcessEnvironment env;
+        env.insert("HOME", home.path());
+        env.insert("XDG_CONFIG_HOME", home.path());
+        env.insert("XDG_DATA_HOME", home.path());
+        env.insert("PATH", home.path());
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.start(QCoreApplication::applicationDirPath() + QStringLiteral("/remora"),
+                {"certify", "probe"});
+        QVERIFY2(p.waitForFinished(10000), qPrintable(p.errorString()));
+        QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(p.exitCode(), 1);
+        const QString out = QString::fromUtf8(p.readAllStandardOutput());
+        QVERIFY2(out.contains("android_id: 123"), qPrintable(out));
+        QVERIFY(out.contains("state:      unknown"));
+        QVERIFY(out.contains("try again", Qt::CaseInsensitive));
+        QVERIFY(!out.contains("NOT Play Protect certified"));
+        QVERIFY(!out.contains("register", Qt::CaseInsensitive));
+        QVERIFY(!out.contains(playCertRegistrationUrl()));
     }
 
     // Two profiles must never share a snapshot file, and a hand-mangled one must not reach a device.
@@ -7825,6 +8081,155 @@ exit "$CPU_RC"
         QVERIFY(smartRun(Backend::Remote, appWindowProfile(), sink, sp, std::nullopt, {}, {},
                          /*fullscreenDisplay=*/true));
         QVERIFY(hasCall(sp, "docker run"));
+    }
+
+    // The guest start, the overlay builds and the takeover of another container all come before the
+    // deployer's preflight, so a refused proxy_type has to stop both entries ahead of them. The
+    // profile asks for all of that work, and another container holds what it needs.
+    void aRefusedProxyTypeStopsARunBeforeAnyWork() {
+        for (const Backend b : deployTargets()) {
+            RemoraConfig cfg = withGuest();
+            cfg.image.androidVersion = 17;
+            cfg.image.imageTag = QStringLiteral("remora24:x86_64-public");
+            cfg.image.googlePlay = true;
+            cfg.image.playTerms = playTermsVersion();
+            cfg.image.addons = {QStringLiteral("magisk_root")};
+            for (const QString &value : {QStringLiteral("pac"), QString()}) {
+                cfg.network.proxyType = value;
+                for (const bool smart : {true, false}) {
+                    FakeSpawner sp;
+                    (b == Backend::Bare ? sp.localPs : sp.guestPs) = QStringLiteral("other\n");
+                    sp.exclPorts[QStringLiteral("other")] = QStringLiteral("5555");
+                    RecordingSink sink;
+                    bool asked = false;
+                    const ConflictFn consent = [&](const Conflict &) { return asked = true; };
+                    QVERIFY(!(smart ? smartRun(b, cfg, sink, sp, std::nullopt, {}, consent)
+                                    : connectRun(b, cfg, sink, sp, std::nullopt, {}, consent)));
+                    QCOMPARE(sink.of("preflight"), StepState::Failed);
+                    QCOMPARE(sink.states.size(), 1);  // no other step was even started
+                    QCOMPARE(sink.details, QStringList{QStringLiteral("preflight: ") +
+                                                       proxyTypeRefusal(value)});
+                    QVERIFY(!asked);
+                    QVERIFY2(spawnerUntouched(sp), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+                }
+            }
+        }
+    }
+
+    // …but one more window on a device that is already up is still fine: the proxy was fixed when
+    // its container was created. Only docker's own "true" counts, and nothing else is asked first.
+    void aRefusedProxyTypeStillOpensAWindowOnARunningDevice_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("probe");
+        QTest::addColumn<bool>("extra");
+        QTest::addColumn<bool>("attaches");
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProcResult &probe, bool attaches = false,
+                                 bool extra = true) {
+                QTest::newRow(prefix + name) << b << probe << extra << attaches;
+            };
+            row("running", {0, "true\n", {}}, true);
+            row("stopped", {0, "false\n", {}});
+            row("missing", {1, "\n", "Error: No such object"});
+            row("silent", {0, {}, {}});
+            row("partial", {0, "tru", {}});
+            row("timeout-after-output", {124, "true\n", "Timed out"});
+            row("unreachable", {255, {}, "Connection closed"});
+            // The fullscreen mirror is the device's own window, not one more: no exception.
+            row("fullscreen-mirror", {0, "true\n", {}}, false, false);
+        }
+    }
+
+    void aRefusedProxyTypeStillOpensAWindowOnARunningDevice() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, probe);
+        QFETCH(bool, extra);
+        QFETCH(bool, attaches);
+        struct ProbeSpawner : FakeSpawner {
+            ProcResult reply;
+            QList<QStringList> argvs;
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                argvs << argv;
+                const ProcResult usual = FakeSpawner::run(argv, env, log);
+                return argvs.size() == 1 ? reply : usual;
+            }
+        } sp;
+        sp.reply = probe;
+        RemoraConfig cfg = extra ? appWindowProfile() : withGuest();
+        cfg.network.proxyType = QStringLiteral("pac");
+        cfg.backend.containerName = QStringLiteral("dev'ice");  // quoted for the remote shell
+        RecordingSink sink;
+        QCOMPARE(smartRun(backend, cfg, sink, sp, std::nullopt, {}, {}, /*fullscreenDisplay=*/true),
+                 attaches);
+        QVERIFY(!hasCall(sp, "docker run"));
+        QVERIFY(!hasCall(sp, "docker rm"));
+        QVERIFY(!hasCall(sp, "docker start"));
+        QCOMPARE(hasCall(sp, "mirror -s"), attaches);
+        if (extra) {
+            const QStringList asked =
+                backend == Backend::Bare
+                    ? QStringList{"docker", "inspect", "-f", "{{.State.Running}}", "dev'ice"}
+                    : Spawner::sshArgv(*cfg.backend.sshHost,
+                                       "docker inspect -f '{{.State.Running}}' 'dev'\\''ice'");
+            QCOMPARE(sp.argvs.value(0), asked);
+        }
+        if (attaches) return;
+        QCOMPARE(sink.of("preflight"), StepState::Failed);
+        QVERIFY(sink.details.join(QLatin1Char(' ')).contains(QStringLiteral("proxy_type=pac is not")));
+        QCOMPARE(sp.calls.size(), extra ? 1 : 0);  // the one question, or none
+    }
+
+    // Where this machine's docker is Remora's own guest, a refusal never starts that guest, not even
+    // to find out whether a window could attach.
+    void aRefusedProxyTypeNeverStartsTheGuest() {
+        const auto previous = managedHost(guestAlias());
+        const auto restore = qScopeGuard([&] {
+            if (previous) registerManagedHost(*previous);
+            else forgetManagedHost(guestAlias());
+        });
+        ManagedHost guest;
+        guest.alias = guestAlias();
+        guest.user = QStringLiteral("remora");
+        guest.sshPort = 47022;
+        guest.adbLocalFirst = 47555;
+        guest.adbCount = 20;
+        registerManagedHost(guest);
+        const ScopedLocalDockerIsGuest localGuest(true);
+        RemoraConfig cfg = appWindowProfile();
+        cfg.backend.sshHost.reset();
+        cfg.network.proxyType = QStringLiteral("pac");
+        for (const bool extra : {false, true}) {
+            FakeSpawner sp;
+            sp.containerRunning = false;
+            RecordingSink sink;
+            QVERIFY(!smartRun(Backend::Bare, cfg, sink, sp, std::nullopt, {}, {}, extra));
+            QCOMPARE(sink.states.size(), 1);  // preflight alone: no "guest" step
+            QCOMPARE(sink.of("preflight"), StepState::Failed);
+            QCOMPARE(sp.calls.size(), extra ? 1 : 0);
+            QCOMPARE(countCalls(sp, "{{.State.Running}}"), extra ? 1 : 0);
+        }
+        FakeSpawner sp;
+        RecordingSink sink;
+        QVERIFY(!connectRun(Backend::Bare, cfg, sink, sp));
+        QCOMPARE(sink.states.size(), 1);
+        QCOMPARE(sink.of("preflight"), StepState::Failed);
+        QVERIFY2(spawnerUntouched(sp), qPrintable(sp.calls.join(QLatin1Char('\n'))));
+    }
+
+    // A remote profile with no host has nobody to ask, so it is refused without dialling anything.
+    void aRefusedProxyTypeAsksNobodyWithoutAnSshHost() {
+        const ScopedLocalDockerIsGuest localGuest(false);
+        RemoraConfig cfg = appWindowProfile();
+        cfg.backend.sshHost.reset();
+        cfg.network.proxyType = QStringLiteral("pac");
+        FakeSpawner sp;
+        RecordingSink sink;
+        QVERIFY(!smartRun(Backend::Remote, cfg, sink, sp, std::nullopt, {}, {},
+                          /*fullscreenDisplay=*/true));
+        QCOMPARE(sink.of("preflight"), StepState::Failed);
+        QVERIFY2(spawnerUntouched(sp), qPrintable(sp.calls.join(QLatin1Char('\n'))));
     }
 
     // Networking is baked at docker run like the image and the geometry, and this no-op is the
@@ -12820,6 +13225,59 @@ esac
         QCOMPARE(sp.replies.size(), 0);
         QCOMPARE(got, result);
         QCOMPARE(transfer, end);
+        QCOMPARE(accent, QStringLiteral("527d90"));
+        QCOMPARE(refreshes, 0);
+    }
+
+    // Separate calls read the status before they change anything. If the companion is missing,
+    // switched off or failing, nothing is applied and the message is all the user sees.
+    void appearanceSyncStopsAtAnUnusableStatus_data() {
+        QTest::addColumn<ProcResult>("reply");
+        QTest::addColumn<QString>("result");
+
+        // The accent differs from the wanted one, so taking this reply as usable leads to an apply.
+        const QString ready =
+            QStringLiteral("Result: Bundle[{status=ready, wallpaper=, accent=112233}]");
+        const QString unavailable =
+            QStringLiteral("Remora Appearance is unavailable on the device.");
+
+        QTest::newRow("failed-command") << ProcResult{1, ready, {}} << unavailable;
+        QTest::newRow("empty-output") << ProcResult{0, {}, {}} << unavailable;
+        QTest::newRow("null-result")
+            << ProcResult{0, QStringLiteral("Result: null"), {}} << unavailable;
+        QTest::newRow("exception-on-stderr")
+            << ProcResult{0, ready, QStringLiteral("java.lang.SecurityException")} << unavailable;
+        QTest::newRow("switched-off")
+            << ProcResult{0, QStringLiteral("Result: Bundle[{status=disabled}]"), {}}
+            << QStringLiteral("Turn on Follow desktop wallpaper and accent in Remora Appearance.");
+        QTest::newRow("not-ready")
+            << ProcResult{0, QStringLiteral("Result: Bundle[{status=apply_failed}]"), {}}
+            << QStringLiteral("Android could not read its current appearance.");
+    }
+
+    void appearanceSyncStopsAtAnUnusableStatus() {
+        QFETCH(ProcResult, reply);
+        QFETCH(QString, result);
+
+        ScriptedSpawner sp({reply});
+        QString accent = QStringLiteral("527d90");
+        AppearanceTransfer transfer = AppearanceTransfer::Detect;
+        int refreshes = 0;
+        const QString got = syncAppearance(sp, QStringLiteral("phone.invalid:5555"), {}, accent,
+                                           transfer, [&refreshes] {
+                                               ++refreshes;
+                                               return QStringLiteral("445566");
+                                           });
+
+        const QStringList status{"adb", "-s", "phone.invalid:5555", "shell", "-n", "content", "call",
+                                 "--uri", "content://org.remora.appearance", "--method", "status"};
+        QCOMPARE(sp.calls, QList<QStringList>{status});
+        QCOMPARE(sp.unscripted, 0);
+        QCOMPARE(sp.replies.size(), 0);
+        QCOMPARE(got, result);
+        // With an exception on stderr the ready status has already settled the transfer. That order
+        // is not a promise, so it is not checked.
+        if (reply.stderrTail.isEmpty()) QCOMPARE(transfer, AppearanceTransfer::Detect);
         QCOMPARE(accent, QStringLiteral("527d90"));
         QCOMPARE(refreshes, 0);
     }

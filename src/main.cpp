@@ -412,8 +412,12 @@ static int cmdCertify(const QStringList &a, QTextStream &out) {
         return 1;
     }
     out << "android_id: "
-        << c.androidId.value_or(QStringLiteral("(none yet — GMS has not checked in)")) << "\n"
-        << "state:      "
+        << c.androidId.value_or(QStringLiteral("(none yet — GMS has not checked in)")) << "\n";
+    if (!c.certified.has_value() && !c.pendingEvaluation) {
+        out << "state:      unknown — could not read the Play Protect verdict. Please try again.\n";
+        return 1;
+    }
+    out << "state:      "
         << (c.pendingEvaluation
                 ? pendingEvaluationNote(c.identityAgeSec.value_or(0))
                 : c.certified.value_or(false) ? QStringLiteral("certified")

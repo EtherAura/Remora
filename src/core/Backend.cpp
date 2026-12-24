@@ -78,4 +78,15 @@ QString unrecognisedGpuModeMessage(const QString &value) {
         .arg(value);
 }
 
+QString proxyTypeRefusal(const std::optional<QString> &value) {
+    if (!value || *value == QLatin1String("static") || *value == QLatin1String("none"))
+        return QString();
+    return QStringLiteral(
+               "proxy_type=%1 is not a proxy setting Remora can apply. Use proxy_type=static with "
+               "proxy_host (proxy_port defaults to 3128), or proxy_type=none for no proxy, or "
+               "remove the key for Android's default. The value must match exactly: lower case, "
+               "with no spaces around it.")
+        .arg(value->isEmpty() ? QStringLiteral("\"\"") : *value);
+}
+
 }  // namespace remora

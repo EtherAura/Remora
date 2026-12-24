@@ -130,7 +130,7 @@ static QString hostEncodeScan(const QString &encoderPath) {
 
 // Play Protect certification, in one round trip (bd remora-4ei.83).
 //   line 0: the GSF android_id, or blank when GMS has never checked in
-//   line 1: 1 = certified, 0 = GMS is currently posting its uncertified-device notification
+//   line 1: 1 = certified, 0 = GMS is posting its uncertified-device notification, blank = unknown
 //
 // THE ID IS READ OUT OF Checkin.xml, not the authoritative gservices.db, because BOTH obvious
 // routes are dead ends on this image: the bundled /system/bin/sqlite3 core-dumps under
@@ -158,8 +158,24 @@ static const QString kPlayCertScan = QStringLiteral(
     "id=$(sed -n \"s/.*android_id\\\">\\([0-9]*\\)<.*/\\1/p\" "
     "/data/data/com.google.android.gms/shared_prefs/Checkin.xml 2>/dev/null | head -1); tok=; fi; "
     "echo \"$id\"; "
-    "if dumpsys notification 2>/dev/null | grep -q "
-    "\"NotificationRecord.*channel=uncertified_device\"; then echo 0; else echo 1; fi; "
+    // During boot dumpsys can fail even after writing part of the dump. Check it separately
+    // from grep and keep the dump off argv. A failed here-document can also exit 1, so only
+    // grep's no-match status WITH a zero count establishes that no record was posted.
+    "verdict=\n"
+    "if dump=$(dumpsys notification 2>/dev/null); then\n"
+    // Spell out whitespace so the device shell needs only a plain bracket expression.
+    "  case \"$dump\" in *[!\" \t\r\n\v\f\"]*)\n"
+    "    count=$(grep -c \"NotificationRecord.*channel=uncertified_device\" <<EOF\n"
+    "$dump\n"
+    "EOF\n"
+    "    )\n"
+    "    case \"$?:$count\" in\n"
+    "      1:0) verdict=1 ;;\n"
+    "      0:[1-9]*) verdict=0 ;;\n"
+    "    esac ;;\n"
+    "  esac\n"
+    "fi\n"
+    "echo \"$verdict\"; "
     "echo \"$tok\"; "
     // The identity file's age, for the pending-verdict downgrade (bd remora-4ei.90): absence of
     // the notice proves nothing for an identity GMS has not had a verdict cycle to look at.
@@ -193,7 +209,10 @@ PlayCertification probePlayCertification(Spawner &sp, Backend backend, const QSt
         // PREVIOUS verdict and look like the registration had not worked.
         sp.waitMs(4000);
     }
-    const PlayCertification c = parsePlayCertification(onDevice(kPlayCertScan).out);
+    const ProcResult scan = onDevice(kPlayCertScan);
+    // An interrupted read can end partway through a token that still parses as a number.
+    if (scan.rc != 0) return {};
+    const PlayCertification c = parsePlayCertification(scan.out);
     // Opportunistic and unconditional on the verdict: an UNCERTIFIED identity is worth keeping too.
     // It is still this instance's identity, the user may be about to register it, and losing it
     // between the reading and the registering is precisely the sequence that costs a session.

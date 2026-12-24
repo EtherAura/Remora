@@ -53,4 +53,9 @@ std::optional<GpuMode> gpuModeFromString(const QString &s);
 // The refusal — the valid values and what each means — worded once for preflight.
 QString unrecognisedGpuModeMessage(const QString &value);
 
+// Why a proxy_type= cannot be deployed; empty when it can. Absent, "static" and "none" pass, matched
+// exactly because the device matches them exactly: any other value, a blank one included, boots with
+// no proxy and no word about it. "pac" is refused too: the config carries no PAC URL to go with it.
+QString proxyTypeRefusal(const std::optional<QString> &value);
+
 }  // namespace remora

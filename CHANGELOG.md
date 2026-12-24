@@ -9,6 +9,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- If Remora cannot read Android notifications during startup, it now shows Play Protect
+  certification as unknown. An interrupted check leaves your saved checkin identity intact.
 - On first boot, a stalled Docker, SSH or adb command can no longer leave the
   mirror waiting indefinitely for module setup. Connect now requires three
   successful checks in a row to confirm that adb has recovered.
@@ -39,6 +41,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   is off, instead of listing it as failed.
 - Remora no longer reports that Android could not apply the wallpaper or accent, and no longer
   keeps retrying, when Android already has that accent colour stored in upper case.
+- Remora now stops before deployment if `proxy_type` is blank or unsupported, such as `Static` or
+  `pac`. Before, the device started without the proxy and nothing said so. Use `proxy_type=static`
+  with `proxy_host`, or `proxy_type=none`, or remove the key for Android's default.
 
 ## [2026.12.7] - 2026-12-23
 

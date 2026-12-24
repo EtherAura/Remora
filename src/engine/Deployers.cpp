@@ -943,6 +943,14 @@ static std::optional<StepResult> unrecognisedGpuMode(const RunContext &ctx) {
     return StepResult::fail(unrecognisedGpuModeMessage(*ctx.unrecognisedGpuMode));
 }
 
+// And for proxy_type: the device ignores a value it does not know, so the deploy would succeed
+// with no proxy and nothing said.
+static std::optional<StepResult> refusedProxyType(const RunContext &ctx) {
+    const QString refusal = proxyTypeRefusal(ctx.rc.proxyType);
+    if (refusal.isEmpty()) return std::nullopt;
+    return StepResult::fail(refusal);
+}
+
 // The data dir on disk must already have the shape this deploy is about to mount it with. Neither
 // mismatch is destructive and neither is visible: the deploy succeeds, Android boots, and /data is
 // simply blank while the real one sits on disk one level away from where anything is looking. That
@@ -1044,6 +1052,7 @@ private:
         if (auto retired = retiredVmBackend(ctx)) return *retired;
         if (sp_.localOs() != LocalOs::Unix) return StepResult::fail(bareNeedsLinuxMessage());
         if (auto bad = unrecognisedGpuMode(ctx)) return *bad;
+        if (auto bad = refusedProxyType(ctx)) return *bad;
         // Config shape, refused before any tool runs: init drops a malformed entry without a word.
         if (const QString ro = roOverridesRefusal(ctx.rc.roOverrides); !ro.isEmpty())
             return StepResult::fail(ro);
@@ -1459,6 +1468,7 @@ private:
         auto log = mkLog(sink, "preflight");
         if (auto retired = retiredVmBackend(ctx)) return *retired;
         if (auto bad = unrecognisedGpuMode(ctx)) return *bad;
+        if (auto bad = refusedProxyType(ctx)) return *bad;
         // No baked ssh host (bd remora-4ei.12) — name the missing field instead of dialling an
         // empty target and reporting it as unreachable.
         if (ctx.guest.isEmpty())

@@ -1577,15 +1577,18 @@ void MainWindow::buildUi() {
         form->addRow(QStringLiteral("DNS"), dnsEdit_);
         // Proxy sits beside DNS for the same reason DNS sits here: network.proxy* keys in the
         // same remorarc group, the same boot-arg block in the builder, the same recreate-not-
-        // rebuild cost (bd remora-w02j). Only the vocabulary ipconfigstore actually reads is
-        // offered — static and none; pac is real too but needs a PAC URL the config does not
-        // carry, so it stays a hand edit until someone asks for it.
+        // rebuild cost (bd remora-w02j). static and none are the whole vocabulary: ipconfigstore
+        // reads pac too, but that needs a PAC URL the config does not carry, so preflight refuses
+        // it like any other value (proxyTypeRefusal).
         proxyTypeCombo_ = new QComboBox();
         proxyTypeCombo_->addItem(QStringLiteral("(no proxy configured)"), QString());
         proxyTypeCombo_->addItem(QStringLiteral("static — explicit host + port"),
                                  QStringLiteral("static"));
         proxyTypeCombo_->addItem(QStringLiteral("none — explicitly no proxy"),
                                  QStringLiteral("none"));
+        // Shown while no row is selected, which is how loadConfig presents a refused value.
+        proxyTypeCombo_->setPlaceholderText(
+            QStringLiteral("Invalid proxy type — choose a setting"));
         proxyTypeCombo_->setToolTip(QStringLiteral(
             "Ethernet proxy the device boots with — androidboot.remora_net_proxy_*. "
             "'static' publishes the host and port below to every app that honours the system "
@@ -3315,8 +3318,12 @@ void MainWindow::loadConfig() {
     if (cfg_.advanced.rootHiding)
         rootHidingCombo_->setCurrentIndex(qMax(0, rootHidingCombo_->findData(*cfg_.advanced.rootHiding)));
     dnsEdit_->setText(cfg_.network.dns.join(QStringLiteral(", ")));
+    // A value preflight refuses selects no row, never "(no proxy configured)": that would hide the
+    // problem here and let the next autosave of any other field delete the key.
     proxyTypeCombo_->setCurrentIndex(
-        qMax(0, proxyTypeCombo_->findData(cfg_.network.proxyType.value_or(QString()))));
+        proxyTypeRefusal(cfg_.network.proxyType).isEmpty()
+            ? qMax(0, proxyTypeCombo_->findData(cfg_.network.proxyType.value_or(QString())))
+            : -1);
     proxyHostEdit_->setText(optStr(cfg_.network.proxyHost));
     proxyPortEdit_->setText(optInt(cfg_.network.proxyPort));
     roEdit_->setText(cfg_.advanced.roOverrides.join(QStringLiteral(", ")));
@@ -3679,9 +3686,12 @@ void MainWindow::applyToConfig() {
     // denylist_packages is written by the per-app toggle (setEntryDenylisted), which edits
     // ONE entry at a time — see the note there for why it must not be rebuilt from the table.
     cfg_.network.dns = splitList(dnsEdit_->text());
-    const QString proxyType = proxyTypeCombo_->currentData().toString();
-    cfg_.network.proxyType =
-        proxyType.isEmpty() ? std::nullopt : std::optional<QString>(proxyType);
+    // No row selected = a stored value preflight refuses (loadConfig); it stays until one is chosen.
+    if (proxyTypeCombo_->currentIndex() >= 0) {
+        const QString proxyType = proxyTypeCombo_->currentData().toString();
+        cfg_.network.proxyType =
+            proxyType.isEmpty() ? std::nullopt : std::optional<QString>(proxyType);
+    }
     cfg_.network.proxyHost = readStr(proxyHostEdit_);
     cfg_.network.proxyPort = readInt(proxyPortEdit_);
     cfg_.advanced.roOverrides = splitList(roEdit_->text());
