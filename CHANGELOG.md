@@ -9,10 +9,22 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- For a remote device, `remora status` now reports whether the ADB forwarder and
+  `adbd` are listening.
+- `remora status` no longer reports a working SSH connection when the check fails.
+  If a device check fails, it leaves out that detail and keeps the other results.
+- After you renamed a shared folder or moved a companion app, Remora could keep the old
+  folder or app mounted. It now recreates the container when you reconnect.
+- Remora no longer blocks a profile with its own LAN address (macvlan) or asks you to take over
+  just because another container uses the same adb port on the host.
 - Remora now warns you when another container uses the same data directory, even when
   one path contains extra slashes or `./`.
 - An image built without the mirror agent no longer carries a stale agent left in the shared
   source tree by an earlier build that had it.
+- On Windows, when the Windows Hypervisor Platform is off but the processor's virtualization is
+  known to be on, Remora no longer sends you to the PC's firmware settings. After a start with
+  `guest_accel=tcg`, `remora guest diagnose` says that start did not need whichever of the two
+  is off, instead of listing it as failed.
 
 ## [2026.12.7] - 2026-12-23
 

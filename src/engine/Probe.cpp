@@ -550,6 +550,12 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
     r.backend = backend;
     r.host = probeCapabilities(backend, sshHost, sp);
 
+    // A command can fail after printing a complete reply. Empty input leaves the datum unknown.
+    const auto successfulOutput = [&sp](const QStringList &argv) {
+        const ProcResult result = sp.run(argv);
+        return result.rc == 0 ? result.out : QString();
+    };
+
     // Honour the CONFIGURED container name, like the remote rows below already do. This used to be
     // hardcoded "remora-bm", so every bare profile with its own container_name reported
     // running=false against a container that was up — and bare profiles with custom names stopped
@@ -570,13 +576,13 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
     }
     if (r.bareRunning)
         r.bareBoot = parseBootCompleted(
-            sp.run({"docker", "exec", bareContainer, "getprop", "sys.boot_completed"}).out);
+            successfulOutput({"docker", "exec", bareContainer, "getprop", "sys.boot_completed"}));
     if (r.bareRunning)
         // Same probe the remote rows run: the renderer SurfaceFlinger actually composited with. This
         // is the SwiftShader-fallback detector's raw datum (bd remora-4ei.79) — a host-mode deploy
         // that silently landed on software GL is indistinguishable from success without it.
         r.bareGles = parseSurfaceflingerGles(
-            sp.run({"docker", "exec", bareContainer, "sh", "-c", "dumpsys SurfaceFlinger"}).out);
+            successfulOutput({"docker", "exec", bareContainer, "sh", "-c", "dumpsys SurfaceFlinger"}));
 
     // The remote rows need a configured ssh host. Unset means "not configured", which must read
     // as an absent/false status — NOT as a probe against somebody else's machine, which is what a
@@ -584,7 +590,8 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
     const QString guestContainer =
         containerName.isEmpty() ? QStringLiteral("remora-remote") : containerName;
     r.remoteSshOk = !sshHost.isEmpty() &&
-                sp.run(Spawner::sshArgv(sshHost, "echo ok")).out.trimmed() == QLatin1String("ok");
+                    successfulOutput(Spawner::sshArgv(sshHost, "echo ok")).trimmed() ==
+                        QLatin1String("ok");
     if (r.remoteSshOk) {
         const ProcResult psRemote =
             sp.run(Spawner::sshArgv(sshHost, "docker ps --format '{{.Names}} {{.State}}'"));
@@ -594,24 +601,15 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
         r.remoteRunning = state == PsState::Running;
         r.remoteAsleep = state == PsState::Paused;
         if (r.remoteRunning) {
-            r.remoteGpuNode = parseBakedGpuNode(
-                sp.run(Spawner::sshArgv(
-                           sshHost,
-                           "docker inspect --format '{{range .Args}}{{println .}}{{end}}' " +
-                               guestContainer))
-                    .out);
-            r.remoteBoot = parseBootCompleted(
-                sp.run(Spawner::sshArgv(sshHost, "docker exec " + guestContainer + " getprop "
-                                                "sys.boot_completed"))
-                    .out);
-            r.remoteGralloc = parseGralloc(
-                sp.run(Spawner::sshArgv(sshHost, "docker exec " + guestContainer + " getprop "
-                                                "ro.hardware.gralloc"))
-                    .out);
-            r.remoteGles = parseSurfaceflingerGles(
-                sp.run(Spawner::sshArgv(sshHost, "docker exec " + guestContainer +
-                                                    " sh -c 'dumpsys SurfaceFlinger'"))
-                    .out);
+            r.remoteGpuNode = parseBakedGpuNode(successfulOutput(Spawner::sshArgv(
+                sshHost, "docker inspect --format '{{range .Args}}{{println .}}{{end}}' " +
+                             guestContainer)));
+            r.remoteBoot = parseBootCompleted(successfulOutput(Spawner::sshArgv(
+                sshHost, "docker exec " + guestContainer + " getprop sys.boot_completed")));
+            r.remoteGralloc = parseGralloc(successfulOutput(Spawner::sshArgv(
+                sshHost, "docker exec " + guestContainer + " getprop ro.hardware.gralloc")));
+            r.remoteGles = parseSurfaceflingerGles(successfulOutput(Spawner::sshArgv(
+                sshHost, "docker exec " + guestContainer + " sh -c 'dumpsys SurfaceFlinger'")));
         }
     }
 
@@ -635,12 +633,10 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
         "echo svc=$(getprop init.svc.remora_fwd)");
     if (backend == Backend::Bare && r.bareRunning)
         r.forwarder = parseForwarderProbe(
-            sp.run({"docker", "exec", bareContainer, "sh", "-c", fwdScript}).out);
+            successfulOutput({"docker", "exec", bareContainer, "sh", "-c", fwdScript}));
     else if (backend != Backend::Bare && r.remoteRunning)
-        r.forwarder = parseForwarderProbe(
-            sp.run(Spawner::sshArgv(sshHost, "docker exec " + guestContainer + " sh -c '" +
-                                                 fwdScript + QLatin1Char('\'')))
-                .out);
+        r.forwarder = parseForwarderProbe(successfulOutput(Spawner::sshArgv(
+            sshHost, "docker exec " + guestContainer + " sh -c " + shellQuote(fwdScript))));
     return r;
 }
 
