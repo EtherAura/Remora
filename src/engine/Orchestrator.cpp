@@ -570,37 +570,36 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
         have.removeIf(capDerived);
     }
     const bool argsOk = want == have;
-    // Shared folders are docker-run binds, baked like the rest: check BOTH directions — a share
-    // added to the config must exist in the container, and one removed must be gone (a folder the
-    // user un-shared staying mounted would be a silent privacy leak). Count the /data/media/0
-    // sub-binds, then match each configured one exactly.
-    const bool sharesOk = [&] {
-        // overlay deployments stage their share binds at /remora/share/ (Builders.cpp) — count
-        // and compare whichever spec THIS config would emit
-        const QLatin1String marker = ctx.rc.useOverlayfs ? QLatin1String(":/remora/share/")
-                                                         : QLatin1String(":/data/media/0/");
-        int n = 0;
-        for (int i = 0; (i = int(out.indexOf(marker, i))) >= 0; ++n, ++i) {}
-        if (n != ctx.rc.sharedFolders.size()) return false;
+    // Check both directions. An added bind must be present, and keeping an un-shared folder
+    // mounted is a privacy leak. A removed system app would keep its Settings tile and
+    // WRITE_SECURE_SETTINGS privileges until the container is recreated.
+    const bool bindsOk = [&] {
+        QStringList expected;
         for (const QString &f : ctx.rc.sharedFolders)
-            if (!out.contains(ctx.rc.useOverlayfs ? stagedShareBind(f) : sharedFolderBind(f)))
-                return false;
-        return true;
-    }();
-    // Companion apps are docker-run binds too, and the failure is quieter than a stale share: the
-    // app is a SYSTEM app, so a removed one keeps its Settings tile and its WRITE_SECURE_SETTINGS
-    // reach until someone recreates, and an added one simply never appears while the deploy
-    // reports success. Same both-directions check as the shares above.
-    const bool appsOk = [&] {
-        int n = 0;
-        for (int i = 0;
-             (i = int(out.indexOf(QLatin1String(":/system/system_ext/app/"), i))) >= 0; ++n, ++i) {
-        }
-        if (n != ctx.rc.companionApps.size()) return false;
+            expected << (ctx.rc.useOverlayfs ? stagedShareBind(f) : sharedFolderBind(f));
         for (const QString &a : ctx.rc.companionApps)
-            if (!out.contains(companionAppBind(a, ctx.rc.rezmodsDir.value_or(QString()))))
-                return false;
-        return true;
+            expected << companionAppBind(a, ctx.rc.rezmodsDir.value_or(QString()));
+
+        const QLatin1String shareDir = ctx.rc.useOverlayfs ? QLatin1String("/remora/share/")
+                                                           : QLatin1String("/data/media/0/");
+        const QLatin1String appDir("/system/system_ext/app/");
+        // Labels start a line and share it with the first value. With no binds the probe
+        // prints binds=devs=, while either label inside a path is just part of the path.
+        const QLatin1String header("binds=");
+        bool inBinds = false;
+        for (QStringView line : QStringView(out).mid(argsStart + 3).tokenize(QLatin1Char('\n'))) {
+            if (!inBinds) {
+                if (!line.startsWith(header)) continue;
+                line = line.sliced(header.size());
+                inBinds = true;
+            }
+            if (line.startsWith(QLatin1String("devs="))) return expected.isEmpty();
+            const QString bind = line.toString();
+            const QString dest = bind.section(QLatin1Char(':'), 1, 1);
+            if (!dest.startsWith(shareDir) && !dest.startsWith(appDir)) continue;
+            if (!expected.removeOne(bind)) return false;  // order is immaterial, duplicates count
+        }
+        return false;
     }();
     // DEVICES are docker-run flags baked like everything above, and the camera is the one that
     // DRIFTS: /dev/video* appears and vanishes with a replug, the resolver probes it live, and a
@@ -624,7 +623,7 @@ bool smartRun(Backend backend, const RemoraConfig &profile, LogSink &sink, Spawn
     // The updater channel is a docker-run bind like the shares: a container created without it
     // keeps an in-Android updater that can neither see an update nor ask for one.
     const bool updaterOk = !containerLacksUpdaterBind(out, ctx.rc);
-    if (argsOk && sharesOk && appsOk && devsOk && netOk && updaterOk)
+    if (argsOk && bindsOk && devsOk && netOk && updaterOk)
         return reconnectRun(backend, cfg, sink, sp, caps, windowTitle, fullscreenDisplay);
     return deploy();
 }

@@ -287,15 +287,22 @@ QString firmwareDir() {
     return {};
 }
 
-const QString kWhpxMissing = QStringLiteral(
-    "Remora runs Android in a small Linux virtual machine of its own, and Windows lets it use "
-    "the processor's virtualization only through the Windows Hypervisor Platform, which is not "
-    "available. Turn it on in Settings > System > Optional features > More Windows features > "
-    "Windows Hypervisor Platform (or, as administrator: dism /online /enable-feature "
-    "/featurename:HypervisorPlatform /all), then restart Windows. If it is already on, "
-    "virtualization (Intel VT-x or AMD-V) is turned off in the PC's firmware settings. "
-    "guest_accel=tcg runs the guest without it, for testing only: Android boots and its apps can "
-    "be listed, but the mirror cannot show the screen.");
+// With virtualization known to be on, naming the firmware would only send the user to the wrong
+// place.
+QString whpxMissing(HostFact cpu) {
+    QString why = QStringLiteral(
+        "Remora runs Android in a small Linux virtual machine of its own, and Windows lets it use "
+        "the processor's virtualization only through the Windows Hypervisor Platform, which is not "
+        "available. Turn it on in Settings > System > Optional features > More Windows features > "
+        "Windows Hypervisor Platform (or, as administrator: dism /online /enable-feature "
+        "/featurename:HypervisorPlatform /all), then restart Windows. ");
+    if (cpu != HostFact::On)
+        why += QStringLiteral("If it is already on, virtualization (Intel VT-x or AMD-V) is turned "
+                              "off in the PC's firmware settings. ");
+    return why + QStringLiteral(
+                     "guest_accel=tcg runs the guest without it, for testing only: Android boots "
+                     "and its apps can be listed, but the mirror cannot show the screen.");
+}
 
 const QString kCpuVirtOff = QStringLiteral(
     "Remora runs Android in a small Linux virtual machine of its own, and the processor's "
@@ -495,7 +502,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             // With both off the firmware is the one to name: the Windows feature does nothing
             // until that is changed.
             if (v.platform == HostFact::Off && v.cpu != HostFact::Off)
-                return failedAt(kStepPlatform, kWhpxMissing);
+                return failedAt(kStepPlatform, whpxMissing(v.cpu));
             stepAsked(log, kStepPlatform, v.platform);
             if (v.cpu == HostFact::Off) return failedAt(kStepCpuVirt, kCpuVirtOff);
             stepAsked(log, kStepCpuVirt, v.cpu);
@@ -700,7 +707,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                 retry.qemuIrqchip = true;
                 return ensureRunning(rc, log, retry);
             }
-            if (whpxUnavailable(why)) return failedAt(kStepQemu, kWhpxMissing, why);
+            if (whpxUnavailable(why))
+                return failedAt(kStepQemu, whpxMissing(HostFact::Unknown), why);
             if (why.contains(QLatin1String("failed to initialize kvm")))
                 return failedAt(kStepQemu,
                                 QStringLiteral("QEMU cannot use KVM here (/dev/kvm missing or not "
@@ -918,13 +926,21 @@ StepResult GuestVm::writeDiagnostics() {
         const QString ssh = sp_.findExecutable(QStringLiteral("ssh"));
         check(kStepOpenSsh, ssh.isEmpty() ? QStringLiteral("FAILED: no ssh on PATH")
                                           : QStringLiteral("ok (%1)").arg(native(ssh)));
-        const auto asked = [](HostFact fact, const QString &off) {
+        // A start that stopped at one of these two checks never recorded its accelerator: what is
+        // recorded is then the start before it, and explains nothing.
+        const bool notNeeded = s.accel == QLatin1String("tcg") && st.failedStep != kStepPlatform &&
+                               st.failedStep != kStepCpuVirt;
+        const QString offSays =
+            notNeeded ? QStringLiteral("off, but the last start used guest_accel=tcg, which does "
+                                       "not need it. ")
+                      : QStringLiteral("FAILED: ");
+        const auto asked = [&offSays](HostFact fact, const QString &off) {
             return fact == HostFact::On    ? QStringLiteral("ok")
-                   : fact == HostFact::Off ? QStringLiteral("FAILED: ") + off
+                   : fact == HostFact::Off ? offSays + off
                                            : QStringLiteral("could not be checked");
         };
         const VirtualizationState v = sp_.virtualization();
-        check(kStepPlatform, asked(v.platform, kWhpxMissing));
+        check(kStepPlatform, asked(v.platform, whpxMissing(v.cpu)));
         check(kStepCpuVirt, asked(v.cpu, kCpuVirtOff));
     } else {
         for (const QString &step : {kStepOpenSsh, kStepPlatform, kStepCpuVirt})

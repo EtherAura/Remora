@@ -33,6 +33,10 @@ void Spawner::waitMs(int ms) {
     if (ms > 0) QThread::msleep(static_cast<unsigned long>(ms));
 }
 
+qint64 Spawner::monotonicMs() const {
+    return QDeadlineTimer::current(Qt::PreciseTimer).deadline();
+}
+
 // POSIX single-quoting: wrap in '…' and rewrite every embedded ' as '\'' (close, escaped quote,
 // reopen). Seven of the ssh payloads carry single quotes already — `docker ps --format
 // '{{.Names}}'` and friends — so naive wrapping would corrupt exactly the commands that work

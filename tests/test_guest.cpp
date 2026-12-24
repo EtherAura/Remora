@@ -288,6 +288,29 @@ private:
     }
 };
 
+// The whole reason for a Windows Hypervisor Platform that is off, with or without its sentence
+// about the PC's firmware.
+QString platformOffReason(bool firmware) {
+    return QStringLiteral(
+               "Remora runs Android in a small Linux virtual machine of its own, and Windows lets it "
+               "use the processor's virtualization only through the Windows Hypervisor Platform, "
+               "which is not available. Turn it on in Settings > System > Optional features > More "
+               "Windows features > Windows Hypervisor Platform (or, as administrator: dism /online "
+               "/enable-feature /featurename:HypervisorPlatform /all), then restart Windows. ") +
+           (firmware ? QStringLiteral("If it is already on, virtualization (Intel VT-x or AMD-V) is "
+                                      "turned off in the PC's firmware settings. ")
+                     : QString()) +
+           QStringLiteral(
+               "guest_accel=tcg runs the guest without it, for testing only: Android boots and its "
+               "apps can be listed, but the mirror cannot show the screen.");
+}
+const QString kCpuOffReason = QStringLiteral(
+    "Remora runs Android in a small Linux virtual machine of its own, and the processor's "
+    "virtualization, which that needs, is turned off in this PC's firmware. Turn on Intel VT-x or "
+    "AMD-V (often called SVM) in the PC's firmware (BIOS/UEFI) settings, then start Remora again.");
+const QString kTcgRemark = QStringLiteral(
+    "off, but the last start used guest_accel=tcg, which does not need it. ");
+
 ResolvedConfig guestConfig(const QString &accel = QStringLiteral("kvm")) {
     ResolvedConfig rc;
     rc.guestAccel = accel;
@@ -1166,6 +1189,158 @@ private slots:
         QCOMPARE(GuestVm(sp).status().failedStep, QString());
     }
 
+    // The firmware is named beside a platform that is off only while virtualization might be off
+    // there too. A start and the report on it give the same reason.
+    void platformOffNamesTheFirmwareOnlyInDoubt_data() {
+        QTest::addColumn<QString>("accel");
+        QTest::addColumn<int>("cpu");
+        QTest::addColumn<bool>("firmware");
+        const int on = int(HostFact::On), unknown = int(HostFact::Unknown);
+        QTest::newRow("CPU on") << QStringLiteral("whpx") << on << false;
+        QTest::newRow("CPU on, auto") << QStringLiteral("auto") << on << false;
+        QTest::newRow("CPU on, empty") << QString() << on << false;
+        QTest::newRow("CPU unknown") << QStringLiteral("whpx") << unknown << true;
+        QTest::newRow("CPU unknown, auto") << QStringLiteral("auto") << unknown << true;
+    }
+    void platformOffNamesTheFirmwareOnlyInDoubt() {
+        QFETCH(QString, accel);
+        QFETCH(int, cpu);
+        QFETCH(bool, firmware);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact(cpu)};
+        reserveBlock();
+        const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail,
+                 QStringLiteral("guest start failed at step \"Hypervisor Platform on\": ") +
+                     platformOffReason(firmware));
+        QCOMPARE(GuestVm(sp).status().failureReason, platformOffReason(firmware));
+
+        const StepResult d = GuestVm(sp).writeDiagnostics();
+        QVERIFY2(d.ok, qPrintable(d.detail));
+        QCOMPARE(diagnoseLines(QStringLiteral("Hypervisor Platform on")),
+                 QStringList{QStringLiteral("FAILED: ") + platformOffReason(firmware)});
+        QCOMPARE(diagnoseText().contains(QStringLiteral("firmware")), firmware);
+    }
+
+    // QEMU that finds no accelerator says nothing about the firmware, whatever was asked before.
+    void qemuWithoutTheHypervisorStillNamesTheFirmware() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::On, HostFact::On};
+        reserveBlock();
+        sp.qemuOpensMonitor = false;
+        sp.alive = {false};
+        sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: No accelerator found!\n");
+        const StepResult r =
+            GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"QEMU started\": ") +
+                               platformOffReason(true));
+    }
+
+    // A check that is off is no failure of a start that ran without the hypervisor: the report
+    // says so, and still says what is off and why. Any other accelerator, or none, needs it.
+    void diagnoseKnowsWhatATcgStartDidNotNeed_data() {
+        QTest::addColumn<QString>("accel");
+        QTest::addColumn<int>("platform");
+        QTest::addColumn<int>("cpu");
+        QTest::addColumn<QString>("platformSays");
+        QTest::addColumn<QString>("cpuSays");
+        const int on = int(HostFact::On), off = int(HostFact::Off), unknown = int(HostFact::Unknown);
+        const QString tcg = QStringLiteral("tcg"), whpx = QStringLiteral("whpx");
+        const QString failed = QStringLiteral("FAILED: ");
+        const QString ok = QStringLiteral("ok"), unasked = QStringLiteral("could not be checked");
+        QTest::newRow("tcg, both off") << tcg << off << off << kTcgRemark + platformOffReason(true)
+                                       << kTcgRemark + kCpuOffReason;
+        QTest::newRow("tcg, platform off")
+            << tcg << off << on << kTcgRemark + platformOffReason(false) << ok;
+        QTest::newRow("tcg, platform off, CPU unknown")
+            << tcg << off << unknown << kTcgRemark + platformOffReason(true) << unasked;
+        QTest::newRow("tcg, CPU off") << tcg << unknown << off << unasked
+                                      << kTcgRemark + kCpuOffReason;
+        QTest::newRow("tcg, both on") << tcg << on << on << ok << ok;
+        QTest::newRow("tcg, both unknown") << tcg << unknown << unknown << unasked << unasked;
+        for (const QString &a : {whpx, QString(), QStringLiteral("kvm"), QStringLiteral("tcg-other")})
+            QTest::newRow(qPrintable(a.isEmpty() ? QStringLiteral("nothing recorded") : a))
+                << a << off << off << failed + platformOffReason(true) << failed + kCpuOffReason;
+    }
+    void diagnoseKnowsWhatATcgStartDidNotNeed() {
+        QFETCH(QString, accel);
+        QFETCH(int, platform);
+        QFETCH(int, cpu);
+        QFETCH(QString, platformSays);
+        QFETCH(QString, cpuSays);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact(platform), HostFact(cpu)};
+        reserveBlock(4242, accel);
+        const StepResult r = GuestVm(sp).writeDiagnostics();
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(diagnoseLines(QStringLiteral("Hypervisor Platform on")), QStringList{platformSays});
+        QCOMPARE(diagnoseLines(QStringLiteral("CPU virtualization on")), QStringList{cpuSays});
+        QCOMPARE(sp.virtAsked, 1);
+    }
+
+    // The same through real starts. One that stopped at a hypervisor check never got as far as
+    // recording its accelerator, so the tcg start before it must not explain the failure away.
+    void diagnoseAfterLeavingTcgReportsTheFailure_data() {
+        QTest::addColumn<int>("platform");
+        QTest::addColumn<int>("cpu");
+        QTest::addColumn<QString>("step");
+        QTest::addColumn<QString>("reason");
+        QTest::newRow("platform off") << int(HostFact::Off) << int(HostFact::On)
+                                      << QStringLiteral("Hypervisor Platform on")
+                                      << platformOffReason(false);
+        QTest::newRow("CPU off") << int(HostFact::Off) << int(HostFact::Off)
+                                 << QStringLiteral("CPU virtualization on") << kCpuOffReason;
+    }
+    void diagnoseAfterLeavingTcgReportsTheFailure() {
+        QFETCH(int, platform);
+        QFETCH(int, cpu);
+        QFETCH(QString, step);
+        QFETCH(QString, reason);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact(platform), HostFact(cpu)};
+        reserveBlock();
+        const auto tcgStart = [&sp] {
+            return GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("tcg")), {});
+        };
+        const StepResult first = tcgStart();
+        QVERIFY2(first.ok, qPrintable(first.detail + QLatin1Char('\n') + first.stderrTail));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(diagnoseLines(step), QStringList{kTcgRemark + reason});
+
+        QVERIFY(GuestVm(sp).stop({}).ok);
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
+        QCOMPARE(GuestVm(sp).status().failedStep, step);
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(diagnoseLines(step), QStringList{QStringLiteral("FAILED: ") + reason});
+
+        const StepResult back = tcgStart();
+        QVERIFY2(back.ok, qPrintable(back.detail + QLatin1Char('\n') + back.stderrTail));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(diagnoseLines(step), QStringList{kTcgRemark + reason});
+    }
+
+    // A tcg start that failed at a later step was still a tcg start.
+    void diagnoseAfterAFailedTcgStartStillKnowsIt() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        reserveBlock();
+        sp.probe = [](int) { return kRefused; };
+        QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(QStringLiteral("tcg")), {}).ok);
+        QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("SSH reachable"));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(diagnoseLines(QStringLiteral("Hypervisor Platform on")),
+                 QStringList{kTcgRemark + platformOffReason(true)});
+        QCOMPARE(diagnoseLines(QStringLiteral("CPU virtualization on")),
+                 QStringList{kTcgRemark + kCpuOffReason});
+    }
+
     // An install without the guest's files (or with something else under their names) fails at
     // that step, names the missing file, and starts nothing.
     void missingGuestFilesNameTheStep_data() {
@@ -1682,6 +1857,13 @@ private:
     static QString diagnoseText() {
         QFile f(GuestVm::stateDir() + QStringLiteral("/diagnose.txt"));
         return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    }
+    // What the report says of one check: every line under its name, without the name.
+    static QStringList diagnoseLines(const QString &step) {
+        QStringList said;
+        for (const QString &l : diagnoseText().split(QLatin1Char('\n')))
+            if (l.startsWith(step + QStringLiteral(": "))) said << l.mid(step.size() + 2);
+        return said;
     }
     static void writeFile(const QString &path, const QString &body) {
         QFile f(path);

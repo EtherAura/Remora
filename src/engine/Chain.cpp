@@ -2190,9 +2190,9 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
         // happened), don't stop at the FIRST =1: a fresh /data first boot reaches boot_completed=1,
         // then runs its setup and REBOOTS (factory_reset -> ota) seconds later, and a mirror attached
         // to that doomed first boot dies the moment it reboots ("connected but mirror immediately
-        // closed on first launch"). So require =1 to HOLD for bootStableMs, and if it drops back
-        // (reboot in progress — the prop resets and adb goes away) reset and resume waiting, re-
-        // asserting the adb link. Warm reconnects pass bootStableMs=0 and stop on the first =1.
+        // closed on first launch"). So require =1 to HOLD for bootStableMs. A failed read also
+        // breaks the hold, but only a successful read can show that the property reset.
+        // Warm reconnects pass bootStableMs=0 and stop on the first =1.
         //
         // 15s -> 8s -> 4s, and the shrinking is not impatience: this hold was the whole defence
         // against a late reboot, and it no longer is. play-spoof used to bounce the framework on
@@ -2216,44 +2216,89 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                 QStringLiteral("this /data has booted cleanly before — skipping the boot-stability "
                                "hold"));
         }
-        bool booted = false;
+        // Leave room for retries if adb stalls. A zero wait still asks once, with a deadline
+        // of its own because runTimed treats a zero timeout as unlimited.
+        constexpr int kBootCallMs = 5000;
+        const bool singleProbe = bootWaitMs == 0;
+        qint64 deadline = sp.monotonicMs() + (singleProbe ? kBootPollMs : bootWaitMs);
+        const auto remainingMs = [&] {
+            return int(qMax<qint64>(0, deadline - sp.monotonicMs()));
+        };
+        bool booted = false, sawCompleted = false, sawUnfinished = false, sawFailure = false;
         int stable = 0;
-        for (int waited = 0; waited <= bootWaitMs; waited += kBootPollMs) {
-            const ProcResult bc = sp.run(
-                {"adb", "-s", target, "shell", "getprop", "sys.boot_completed"}, {}, log);
-            const bool up = bc.out.trimmed() == QLatin1String("1");
-            if (up && holdMs <= 0) {
-                booted = true;
-                break;
-            }
+        qint64 nextProgressMs = 0;
+        for (;;) {
+            const int probeMs = qMin(kBootCallMs, remainingMs());
+            if (probeMs <= 0) break;
+            const ProcResult bc = sp.runTimed(
+                {"adb", "-s", target, "shell", "getprop", "sys.boot_completed"}, probeMs, log);
+            // Until Android sets the property, getprop succeeds and prints an empty line.
+            // adb can also fail after printing a value, so neither answer counts on failure.
+            const QString value = bc.out.trimmed();
+            const bool up = bc.rc == 0 && value == QLatin1String("1");
+            const bool unfinished = bc.rc == 0 && (value.isEmpty() || value == QLatin1String("0"));
+            const bool readFailed = !up && !unfinished;
+            const bool rebooted = unfinished && stable > 0;
+            sawCompleted |= up;
+            sawUnfinished |= unfinished;
+            sawFailure |= readFailed;
             if (up) {
                 stable += kBootPollMs;
-                if (stable >= holdMs) {
+                if (stable >= holdMs && sp.monotonicMs() <= deadline) {
                     booted = true;
                     break;
                 }
-            } else if (stable > 0) {
-                log(QStringLiteral("stderr"),
-                    QStringLiteral("device rebooted during first-boot setup — waiting for it to "
-                                   "settle before attaching the mirror"));
+            } else {
                 stable = 0;
-                sp.run({"adb", "connect", target}, {}, log);  // the reboot drops the adb link
+                if (rebooted)
+                    log(QStringLiteral("stderr"),
+                        QStringLiteral("device rebooted during first-boot setup — waiting for it to "
+                                       "settle before attaching the mirror"));
             }
+            if (singleProbe) break;
+            if (readFailed || rebooted) {
+                const int connectMs = qMin(kBootCallMs, remainingMs());
+                if (connectMs <= 0) break;
+                sp.runTimed({"adb", "connect", target}, connectMs, log);
+            }
+            const int waited = bootWaitMs - remainingMs();
             if (waited >= bootWaitMs) break;
-            if (waited % 15000 == 0 && stable == 0)
-                log(QStringLiteral("stdout"),
-                    QStringLiteral("Android still booting (%1s / up to %2s — a first boot optimizes "
-                                   "apps and takes minutes)…")
-                        .arg(waited / 1000)
-                        .arg(bootWaitMs / 1000));
-            sp.waitMs(kBootPollMs);
+            if (waited >= nextProgressMs && !up) {
+                const QString progress = readFailed
+                    ? QStringLiteral("Waiting for adb to read the boot state (%1s / up to %2s)…")
+                    : QStringLiteral("Android still booting (%1s / up to %2s — a first boot "
+                                     "optimizes apps and takes minutes)…");
+                log(QStringLiteral("stdout"), progress.arg(waited / 1000).arg(bootWaitMs / 1000));
+                nextProgressMs = qint64(waited) + 15000;
+            }
+            const int pauseMs = qMin(kBootPollMs, remainingMs());
+            if (pauseMs <= 0) break;
+            const qint64 before = sp.monotonicMs();
+            sp.waitMs(pauseMs);
+            // Charge at least the requested pause even when a fake returns immediately.
+            deadline -= qMax<qint64>(0, before + pauseMs - sp.monotonicMs());
         }
-        if (!booted)
+        if (!booted) {
+            if (!sawCompleted && !sawUnfinished)
+                return StepResult::fail(
+                    QStringLiteral("adb could not read the boot state within %1s. Check the adb "
+                                   "connection.").arg(bootWaitMs / 1000));
+            if (sawCompleted || sawFailure) {
+                QString detail = sawCompleted
+                    ? QStringLiteral("Android reported boot completion, but Connect could not "
+                                     "confirm a stable boot within %1s.")
+                    : QStringLiteral("Android did not finish booting within %1s.");
+                if (sawFailure)
+                    detail += QStringLiteral(" adb could only read the boot state intermittently. "
+                                             "Check the adb connection.");
+                return StepResult::fail(detail.arg(bootWaitMs / 1000));
+            }
             return StepResult::fail(
                 QStringLiteral("Android did not finish booting within %1s — the container is up and "
                                "adb answers, but system_server never came ready. Check the "
                                "container's logcat.")
                     .arg(bootWaitMs / 1000));
+        }
 
             // Device tune (animation scales) — idempotent, and deliberately not checked so a failed
         // settings write can never block the connect.

@@ -6,6 +6,10 @@ namespace remora {
 
 namespace {
 
+constexpr const char *kRemotePs = "docker ps --format '{{.Names}}'";
+constexpr int kRemoteInspectRetries = 1;
+constexpr int kRemoteProbeTimeoutMs = 10000;
+
 // One record per running container: name, host ports, bind sources. Two calls rather than one
 // because `docker ps` alone cannot report bind SOURCES, and those are what a /data collision is.
 // Tab-separated fields, '|'-separated list items — a bind is "src:dst:opts" and a path may
@@ -25,15 +29,28 @@ QVector<ContainerFacts> inspectAll(Spawner &sp, const QSet<QString> &names, cons
         argv += sorted;
         return parseDockerInspectFacts(sp.run(argv).out);
     }
-    const QString cmd = QStringLiteral("docker inspect --format '%1' %2")
-                            .arg(QString::fromUtf8(kInspectFormat), sorted.join(QLatin1Char(' ')));
-    auto r = sp.run(Spawner::sshArgv(guest, cmd));
+    const auto inspectArgv = [&guest](const QStringList &batch) {
+        const QString cmd = QStringLiteral("docker inspect --format '%1' %2")
+                                .arg(QString::fromUtf8(kInspectFormat), batch.join(QLatin1Char(' ')));
+        return Spawner::sshArgv(guest, cmd);
+    };
+    auto r = sp.run(inspectArgv(sorted));
+    // One container disappearing after ps can fail the whole batch. Discard partial output
+    // and inspect only the names still running in a fresh listing.
+    for (int retry = 0; r.rc != 0 && retry < kRemoteInspectRetries; ++retry) {
+        const auto ps = sp.runTimed(Spawner::sshArgv(guest, kRemotePs), kRemoteProbeTimeoutMs);
+        if (ps.rc != 0) return {};
+        sorted = parseDockerPsNames(ps.out).values();
+        if (sorted.isEmpty()) return {};
+        sorted.sort();
+        r = sp.runTimed(inspectArgv(sorted), kRemoteProbeTimeoutMs);
+    }
     return r.rc == 0 ? parseDockerInspectFacts(r.out) : QVector<ContainerFacts>{};
 }
 
 std::optional<QString> probeGuestHome(Spawner &sp, const QString &guest) {
     const QString cmd = QStringLiteral("printf '%s\\n' \"${HOME:?}\"");
-    const auto r = sp.runTimed(Spawner::sshArgv(guest, cmd), 10000);
+    const auto r = sp.runTimed(Spawner::sshArgv(guest, cmd), kRemoteProbeTimeoutMs);
     // Require the complete printf record. Trimming could hide an extra line or change a path.
     if (r.rc != 0 || !r.out.startsWith(QLatin1Char('/')) || !r.out.endsWith(QLatin1Char('\n')))
         return std::nullopt;
@@ -63,7 +80,7 @@ ClusterState ExclusionService::probe(const ResolvedConfig &rc) {
             QString());
         return st;
     }
-    auto r = sp_.run(Spawner::sshArgv(guest_, "docker ps --format '{{.Names}}'"));
+    auto r = sp_.run(Spawner::sshArgv(guest_, kRemotePs));
     if (r.rc != 0) return st;
     st.guest = inspectAll(sp_, parseDockerPsNames(r.out), guest_);
     if (!st.guest->isEmpty() && dataDirUsesHome(rc.dataDir))
@@ -129,7 +146,7 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     const QStringList exclusive = rc.cameraDevices;
 
     for (const ContainerFacts &c : running) {
-        if (c.hostPorts.contains(port))
+        if (rc.networkMode != QLatin1String("macvlan") && c.hostPorts.contains(port))
             return Conflict{c.name, QStringLiteral("the host adb port %1").arg(port), false};
         for (const QString &source : c.bindSources) {
             if (dataDir.isEmpty() || source.isEmpty()) continue;
