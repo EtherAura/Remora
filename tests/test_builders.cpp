@@ -6,6 +6,7 @@
 #include "core/Config.h"
 #include "core/Resolved.h"
 #include "core/Resolver.h"
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -5300,16 +5301,53 @@ private slots:
                     "include $(HARNESS)/mesa.mk\nall:\n"
                     "\t@echo \"P: $(PRODUCT_PACKAGES)\"\n\t@echo \"R: $(PRODUCT_PACKAGES_REMOVE)\"\n");
         }
+        // ONE deadline for every make run of the case, not a wait per run: a run slowed by a busy
+        // machine may take most of it, yet the nine runs together cannot outlast QtTest's
+        // per-function watchdog (QTEST_FUNCTION_TIMEOUT, 300 s by default), which would abort the
+        // whole suite instead of failing this case. A run that does not start, does not finish in
+        // time or crashes reports why in `error`, and every call site fails on it, so a stale exit
+        // code and partial output are never compared as if make had answered.
+        constexpr qint64 makeBudgetMs = 240000;
+        const QDeadlineTimer makeDeadline(makeBudgetMs);
+        struct MakeRun {
+            int first = -1;
+            QString second;
+            QString error;
+        };
         const auto run = [&] {
+            MakeRun r;
             QProcess p;
             p.start(make,
                     {QStringLiteral("-s"), QStringLiteral("-f"), d + QStringLiteral("/harness.mk"),
                      QStringLiteral("HARNESS=") + d, QStringLiteral("MESA_SRC_ROOT=") + d,
                      QStringLiteral("all")});
-            p.waitForFinished(30000);
-            return QPair<int, QString>{p.exitCode(),
-                                       QString::fromUtf8(p.readAllStandardOutput())
-                                           + QString::fromUtf8(p.readAllStandardError())};
+            if (!p.waitForStarted(int(qMax<qint64>(1, makeDeadline.remainingTime())))) {
+                r.error = QStringLiteral("%1 did not start: %2").arg(make, p.errorString());
+                p.kill();
+                p.waitForFinished(5000);
+                return r;
+            }
+            const bool finished = p.waitForFinished(int(makeDeadline.remainingTime()));
+            const QString out = QString::fromUtf8(p.readAllStandardOutput())
+                                + QString::fromUtf8(p.readAllStandardError());
+            if (!finished) {
+                p.kill();
+                p.waitForFinished(5000);
+                r.error = QStringLiteral("timeout: %1 did not finish within the case's %2 s budget "
+                                         "for its make runs; killed it rather than read an exit "
+                                         "code it never returned (output so far: %3)")
+                              .arg(make)
+                              .arg(makeBudgetMs / 1000)
+                              .arg(out);
+                return r;
+            }
+            if (p.exitStatus() != QProcess::NormalExit) {
+                r.error = QStringLiteral("%1 crashed: %2 (output: %3)").arg(make, p.errorString(), out);
+                return r;
+            }
+            r.first = p.exitCode();
+            r.second = out;
+            return r;
         };
         const auto touch = [&](const QString &rel) {
             QFile f(d + QStringLiteral("/lib64/") + rel);
@@ -5346,6 +5384,7 @@ private slots:
         // exactly how an image shipped with no radeon Vulkan ICD at all. The Vulkan-only case below
         // is what covers "only half has been built"; it needs a payload, not an empty directory.
         auto r = run();
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
         QVERIFY2(r.first != 0, "an empty payload was accepted — a path bug in mesa.mk would go silent "
                                "again and the build would subtract a driver");
         QVERIFY(r.second.contains(QLatin1String("yielded NO drivers")));
@@ -5355,6 +5394,7 @@ private slots:
         touch(QStringLiteral("hw/vulkan.intel.so"));
         touch(QStringLiteral("hw/vulkan.radeon.so"));
         r = run();
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
         QCOMPARE(r.first, 0);
         QVERIFY(r.second.contains(QLatin1String("remora_mesa_vulkan_intel")));
         QVERIFY(r.second.contains(QLatin1String("remora_mesa_vulkan_radeon")));
@@ -5365,6 +5405,7 @@ private slots:
         for (int n = 1; n < gl.size(); ++n) {
             touch(gl.at(n - 1));
             r = run();
+            QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
             QVERIFY2(r.first != 0, qPrintable(QStringLiteral("%1 of %2 GL files was accepted")
                                                   .arg(n)
                                                   .arg(gl.size())));
@@ -5375,6 +5416,7 @@ private slots:
         // …and the complete set is taken, together with the prebuilts it displaces.
         touch(gl.last());
         r = run();
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
         QCOMPARE(r.first, 0);
         // remora_mesa_glapi is NOT among these any more, and its absence is the assertion: Mesa
         // 26.x does not build a libglapi, so declaring one would claim an install path with no file
@@ -7183,6 +7225,35 @@ printf '%s\n' abc123
         RemoraConfig guest;
         guest.backend.sshHost = guestAlias();
         QCOMPARE(resolve(guest, Backend::Remote).target, QStringLiteral("remora-guest:5555"));
+    }
+
+    // A wrong answer here deploys to the wrong machine: the host decides only where backend= is
+    // unset, and a host of nothing but whitespace is no host.
+    void backendComesFromTheKeyThenFromTheHost() {
+        RemoraConfig hostOnly;
+        hostOnly.backend.sshHost = QStringLiteral("me@nas");
+        RemoraConfig whitespaceHost;
+        whitespaceHost.backend.sshHost = QStringLiteral(" \t\n ");
+        RemoraConfig bareWithHost;
+        bareWithHost.backend.backend = Backend::Bare;
+        bareWithHost.backend.sshHost = QStringLiteral("me@nas");
+        RemoraConfig bareOnly;
+        bareOnly.backend.backend = Backend::Bare;
+        {
+            const ScopedLocalDockerIsGuest daemon(false);
+            QCOMPARE(inferBackend(hostOnly), Backend::Remote);
+            QCOMPARE(inferBackend(whitespaceHost), Backend::Bare);
+            QCOMPARE(inferBackend(bareWithHost), Backend::Bare);
+            QCOMPARE(inferBackend(bareOnly), Backend::Bare);
+        }
+        {
+            // Bare is the guest over ssh here, explicit or inferred.
+            const ScopedLocalDockerIsGuest guest(true);
+            QCOMPARE(inferBackend(hostOnly), Backend::Remote);
+            QCOMPARE(inferBackend(whitespaceHost), Backend::Remote);
+            QCOMPARE(inferBackend(bareWithHost), Backend::Remote);
+            QCOMPARE(inferBackend(bareOnly), Backend::Remote);
+        }
     }
 
     // A profile may name the guest bare, as user@alias, or with stray whitespace; any other name is
