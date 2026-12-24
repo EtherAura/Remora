@@ -526,7 +526,7 @@ QByteArray deviceNoticeRecord(const QString &text) {
 }
 
 QByteArray deviceClipboardRecord(const QString &text) {
-    // The type byte and the size prefix live inside the limit too.
+    // The type byte counts towards the limit; the four-byte size field does not.
     return record(quint8(DeviceRecord::Clipboard), utf8Truncated(text, int(kControlRecordMax) - 1));
 }
 

@@ -1,10 +1,10 @@
 // Remora's HWC2 composer HAL — the replacement for the closed prebuilt (bd remora-emoe, the
-// R4 half of bd remora-28ix.4). This is the last closed binary in a Remora image, and it is far
-// smaller than "display HAL" suggests.
+// R4 half of bd remora-28ix.4). The prebuilt has left the image, and this is the only composer in
+// it. The binary it replaced was far smaller than "display HAL" suggests.
 //
-// WHAT THE PREBUILT ACTUALLY DOES, measured from the live A17 image rather than assumed: 49 KB,
-// exports exactly one symbol (HMI), and links only libcutils/libsync/liblog/libc++/libdl/libc —
-// ZERO GPU libraries, no EGL, no GL, no DRM, no GBM, no gralloc, no Vulkan. It therefore performs
+// WHAT THE PREBUILT ACTUALLY DID, measured from a live A17 image rather than assumed: 49 KB,
+// exported exactly one symbol (HMI), and linked only libcutils/libsync/liblog/libc++/libdl/libc —
+// ZERO GPU libraries, no EGL, no GL, no DRM, no GBM, no gralloc, no Vulkan. It therefore performed
 // NO COMPOSITION AT ALL. When a composed frame is needed, SurfaceFlinger hands the HAL
 // the client target and its acquire fence. The HAL advertises a display, paces it with vsync,
 // and reports when the composed frame is ready.
@@ -17,11 +17,10 @@
 // lands, so pick_display in remora-frame-encoder.c can stop guessing which publisher is the
 // screen) is phase 2 and is deliberately NOT started here — see the bead.
 //
-// NOT DEFAULT-ON. gpu_config.sh keeps selecting the prebuilt until this is proven, because
-// ro.hardware.hwcomposer is a RUNTIME property: both HALs ship in one image and switching is a
-// property flip plus a container restart, not a rebuild. SurfaceFlinger is unforgiving about the
-// vsync and fence protocol, and a display HAL that gets it wrong shows nothing at all, so the A/B
-// has to be cheap enough to run repeatedly.
+// THE DEFAULT, IN BOTH GPU MODES. gpu_config.sh sets ro.hardware.hwcomposer to "remora" unless
+// ro.boot.remora_hwc names something else, and any other name finds no library. SurfaceFlinger is
+// unforgiving about the vsync and fence protocol, and a display HAL that gets it wrong shows
+// nothing at all, with no second HAL in the image to switch to.
 #define LOG_TAG "remora_hwc"
 
 #include <hardware/hardware.h>
