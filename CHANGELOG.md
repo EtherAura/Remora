@@ -9,6 +9,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- After you renamed a shared folder or moved a companion app, Remora could keep the old
+  folder or app mounted. It now recreates the container when you reconnect.
+- Remora no longer blocks a profile with its own LAN address (macvlan) or asks you to take over
+  just because another container uses the same adb port on the host.
 - Remora now warns you when another container uses the same data directory, even when
   one path contains extra slashes or `./`.
 - An image built without the mirror agent no longer carries a stale agent left in the shared
