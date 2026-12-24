@@ -130,8 +130,8 @@ gpu_setup_host() {
     # crash-loops. Naming it here is what keeps this script the single decision point, and it
     # stays explicit even though ro.hardware is now "remora" and would resolve our own HAL.
     #
-    # R4 (bd remora-emoe) adds hwcomposer.remora.so BESIDE the prebuilt, and this is the switch
-    # between them. THE DEFAULT IS NOW REMORA'S OWN HAL — flipped once phase 1 had the evidence the
+    # R4 (bd remora-emoe) added hwcomposer.remora.so, at first BESIDE the prebuilt; it is now the
+    # only composer. THE DEFAULT IS REMORA'S OWN HAL — flipped once phase 1 had the evidence the
     # bead asked for, not on the strength of it booting: 16h15m of continuous uptime with the same
     # SurfaceFlinger and composer pids it started with, vsync steady at 60.00 Hz, wake/sleep and
     # sustained load both exercised, and the fd question settled twice over (the composer's dmabuf
@@ -175,7 +175,7 @@ gpu_setup_guest() {
     # gralloc.remora is Remora's own software allocator (R2b), verified on a shipped image: a
     # guest container boots unaided on it with zero RenderThread crashes (bd remora-28ix.4.1).
     # The composer follows ro.boot.remora_hwc and now DEFAULTS to Remora's own HAL, same as host
-    # mode — see there for the evidence and for the rollback.
+    # mode — see there for the evidence, and for why no other composer can be selected.
     setprop ro.hardware.gralloc remora
     setprop ro.hardware.hwcomposer "$(getprop ro.boot.remora_hwc remora)"
     setprop ro.hardware.vulkan pastel
