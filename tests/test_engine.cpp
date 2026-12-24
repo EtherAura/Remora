@@ -47,6 +47,9 @@
 #include <propsys.h>
 #include <shlobj.h>
 #endif
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 
 using namespace remora;
 
@@ -89,6 +92,13 @@ static QString smartImageId(bool stale = false) {
 }
 
 static const QString kGuestHomeCommand = QStringLiteral("printf '%s\\n' \"${HOME:?}\"");
+
+// A one-bit grayscale PNG, 320 × 320 so an icon's 256-pixel limit would reject it.
+static const QByteArray kScreenshotPng = QByteArray::fromHex(
+    "89504e470d0a1a0a"
+    "0000000d4948445200000140000001400100000000e5eb9807"
+    "0000002349444154789cedc1010d000000c2a0f74f6d0f0714000000000000000000000000fc1a3340000129fdb1cb"
+    "0000000049454e44ae426082");
 
 class FakeSpawner : public Spawner {
 public:
@@ -222,7 +232,10 @@ public:
     bool shimUnitInstalled = false;  // a boot-time unit is also managing the shim
     QStringList shimRuns;          // every shim-configuring command issued, in order
     bool adbTool = true;                     // preflight's local-tools check
-    bool screencapOk = true;                 // captureScreenshot's exec-out redirect
+    QByteArray screencapBytes = kScreenshotPng;
+    ProcResult screencapResult;
+    QStringList screencapArgv;
+    QString screencapPath;
     bool litProbeTimesOut = false;           // waitLit gate: screencap wedges (rc 124 from timeout)
     // The client this fake pretends to be (bd remora-7oih.2). Unix by default, so every test
     // written before the Windows client describes the Linux one it was written against.
@@ -652,9 +665,13 @@ public:
     ProcResult runToFile(const QStringList &argv, const QString &outPath) override {
         calls << argv.join(QLatin1Char(' ')) + " > " + outPath;
         if (argv.contains(QStringLiteral("screencap"))) {
-            if (!screencapOk) return ProcResult{1, {}, "adb: device offline"};
-            QFile f(outPath);  // a stub PNG, so the size check passes
-            if (f.open(QIODevice::WriteOnly)) f.write("PNG-STUB-BYTES");
+            screencapArgv = argv;
+            screencapPath = outPath;
+            QFile f(outPath);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                || f.write(screencapBytes) != screencapBytes.size() || !f.flush())
+                return {1, {}, f.errorString()};
+            return screencapResult;  // adb can fail after writing some or even all of its output
         }
         return ProcResult{0, {}, {}};
     }
@@ -5802,24 +5819,176 @@ exit "$CPU_RC"
     void captureScreenshotWritesFile() {
         FakeSpawner sp;
         QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
         const QString path = tmp.filePath(QStringLiteral("shot.png"));
         QString err;
         QVERIFY(captureScreenshot(sp, QStringLiteral("192.0.2.77:5555"), path, &err));
-        // adb itself, its stdout into the file: no `sh -c "… > file"`, which a Windows client has
-        // no shell to run (bd remora-7oih.2)
-        QVERIFY(hasCall(sp, "adb -s 192.0.2.77:5555 exec-out screencap -p > " + path));
+        QCOMPARE(sp.screencapArgv, (QStringList{"adb", "-s", "192.0.2.77:5555", "exec-out",
+                                                "screencap", "-p"}));
+        QCOMPARE(sp.calls.size(), 1);
+        QVERIFY(!sp.screencapPath.isEmpty());
+        QVERIFY(sp.screencapPath != path);
+        QVERIFY(!QFileInfo::exists(sp.screencapPath));
         QVERIFY(!spawnsProgram(sp, "sh"));
-        QVERIFY(QFileInfo(path).size() > 0);
+        QFile saved(path);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), kScreenshotPng);
     }
 
     void captureScreenshotFailsHonestly() {
         FakeSpawner sp;
-        sp.screencapOk = false;
+        sp.screencapBytes.clear();
+        sp.screencapResult = {1, {}, QStringLiteral("adb: device offline")};
         QTemporaryDir tmp;
         QString err;
         QVERIFY(!captureScreenshot(sp, QStringLiteral("192.0.2.77:5555"),
                                    tmp.filePath(QStringLiteral("shot.png")), &err));
         QVERIFY(!err.isEmpty());
+        QCOMPARE(err, sp.screencapResult.stderrTail);
+    }
+
+    void screenshotCommitsOnlyCompleteCaptures_data() {
+        QTest::addColumn<QByteArray>("bytes");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("diagnostic");
+        QTest::addColumn<bool>("complete");
+        const auto reject = [](const char *name, const QByteArray &bytes, int rc = 0,
+                               const QString &message = {}) {
+            QTest::newRow(name) << bytes << rc << message << false;
+        };
+        const QByteArray &png = kScreenshotPng;
+        const qsizetype idat = 8 + 12 + 13;
+        const qsizetype iend = png.size() - 12;
+        const QByteArray partial = png.left(iend);
+        reject("empty", {});
+        reject("diagnostic-on-stdout", "error: device disconnected\n");
+        reject("signature-only", png.left(8));
+        reject("wrong-signature", QByteArray(png).replace(0, 1, "X"));
+        reject("wrong-first-chunk", QByteArray(png).replace(12, 4, "tEXt"));
+        reject("short-IHDR", QByteArray(png).remove(28, 1).replace(11, 1, "\x0c"));
+        reject("zero-width", QByteArray(png).replace(16, 4, QByteArray(4, '\0')));
+        reject("zero-height", QByteArray(png).replace(20, 4, QByteArray(4, '\0')));
+        reject("oversized-chunk", QByteArray(png).replace(idat, 4, QByteArray(4, '\xff')));
+        reject("missing-IDAT", png.left(idat) + png.mid(iend));
+        reject("cut-before-IEND", partial);
+        reject("IEND-in-payload", QByteArray(partial).replace(idat + 8, 4, "IEND"));
+        reject("short-IEND-CRC", png.chopped(1));
+        reject("nonempty-IEND", QByteArray(png).insert(iend + 8, 'x').replace(iend + 3, 1, "\x01"));
+        reject("after-IEND", png + '\n');
+        reject("zero-with-stderr", partial, 0, QStringLiteral("adb: stream closed"));
+        reject("failed-after-write", partial, 7, QStringLiteral("adb: offline\nconnection lost"));
+        reject("failed-no-stderr", partial, 23);
+        reject("timeout-after-complete-write", png, 124);
+        QTest::newRow("complete") << png << 0 << QString() << true;
+    }
+
+    void screenshotCommitsOnlyCompleteCaptures() {
+        QFETCH(QByteArray, bytes);
+        QFETCH(int, rc);
+        QFETCH(QString, diagnostic);
+        QFETCH(bool, complete);
+        enum Destination { Missing, Existing, Link, Directory };
+        QList<Destination> destinations{Missing, Existing};
+#ifdef Q_OS_UNIX
+        destinations << Link;  // QFile::link creates a shortcut on Windows
+#endif
+        if (complete) destinations << Directory;
+        for (Destination dest : destinations) {
+            QTemporaryDir tmp;
+            QVERIFY(tmp.isValid());
+            const QString path = tmp.filePath(QStringLiteral("shot.png"));
+            const QByteArray previous("earlier\0image", 13);
+            QFile original(tmp.filePath(QStringLiteral("original.png")));
+            QVERIFY(original.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+            QCOMPARE(original.write(previous), previous.size());
+            original.close();
+            if (dest == Existing) QVERIFY(QFile::copy(original.fileName(), path));
+            if (dest == Link) QVERIFY(QFile::link(original.fileName(), path));
+            if (dest == Directory) QVERIFY(QDir().mkdir(path));
+
+            FakeSpawner sp;
+            sp.screencapBytes = bytes;
+            sp.screencapResult = {rc, {}, diagnostic};
+            QString err;
+            const bool saved = captureScreenshot(sp, QStringLiteral("device"), path, &err);
+            QCOMPARE(saved, complete && dest != Directory);
+            if (!saved) {
+                QVERIFY(!err.trimmed().isEmpty());
+                if (!diagnostic.isEmpty()) QCOMPARE(err, diagnostic);
+                else if (rc != 0) QVERIFY(err.contains(QString::number(rc)));
+                else if (dest == Directory) QVERIFY(err.contains("save"));
+                else QVERIFY(err.contains("PNG"));
+            }
+            QStringList expected{QStringLiteral("original.png")};
+            if (saved || dest != Missing) expected << QStringLiteral("shot.png");
+            QCOMPARE(exportEntries(tmp.path()), expected);  // includes hidden staging files
+            if (dest == Directory) {
+                QVERIFY(QFileInfo(path).isDir());
+            } else if (!saved && dest == Missing) {
+                QVERIFY(!QFileInfo::exists(path));
+            } else {
+                QCOMPARE(QFileInfo(path).isSymLink(), dest == Link && !saved);
+                QFile shot(path);
+                QVERIFY(shot.open(QIODevice::ReadOnly));
+                QCOMPARE(shot.readAll(), saved ? kScreenshotPng : previous);
+                if (saved) QCOMPARE(shot.permissions(), original.permissions());
+            }
+            QVERIFY(original.open(QIODevice::ReadOnly));
+            QCOMPARE(original.readAll(), previous);
+        }
+    }
+
+    void screenshotHandlesRelativePaths() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString cwd = QDir::currentPath();
+        const auto restore = qScopeGuard([&] { QDir::setCurrent(cwd); });
+        QVERIFY(QDir::setCurrent(tmp.path()));
+        QStringList names{QStringLiteral("out.png"), QStringLiteral("another shot.png")};
+#ifdef Q_OS_UNIX
+        names << QStringLiteral("line\nbreak.png");
+#endif
+        FakeSpawner sp;
+        for (const QString &name : names) {
+            QString err;
+            QVERIFY2(captureScreenshot(sp, QStringLiteral("device"), name, &err), qPrintable(err));
+            QFile shot(tmp.filePath(name));
+            QVERIFY(shot.open(QIODevice::ReadOnly));
+            QCOMPARE(shot.readAll(), kScreenshotPng);
+        }
+        names.sort();
+        QCOMPARE(exportEntries(tmp.path()), names);
+    }
+
+    void screenshotRejectsUnsavablePaths() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QFile plain(tmp.filePath(QStringLiteral("plain")));
+        QVERIFY(plain.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(plain.write("keep"), 4);
+        plain.close();
+        QStringList paths{QString(), tmp.filePath("missing/out.png"), tmp.filePath("plain/out.png"),
+                          plain.fileName() + QChar::Null + QStringLiteral(".png")};
+#ifdef Q_OS_UNIX
+        const QString fifo = tmp.filePath(QStringLiteral("pipe"));
+        QVERIFY(::mkfifo(QFile::encodeName(fifo).constData(), 0600) == 0);
+        QVERIFY(QFile::link(plain.fileName(), tmp.filePath("link")));
+        paths << fifo << tmp.filePath("link/out.png");
+#endif
+        const auto before = exportEntries(tmp.path());
+        for (const QString &path : paths) {
+            FakeSpawner sp;
+            QString err;
+            QVERIFY(!captureScreenshot(sp, QStringLiteral("device"), path, &err));
+            QVERIFY(err.contains("save"));
+            QCOMPARE(exportEntries(tmp.path()), before);
+        }
+        QVERIFY(plain.open(QIODevice::ReadOnly));
+        QCOMPARE(plain.readAll(), QByteArray("keep"));
+#ifdef Q_OS_UNIX
+        struct stat st{};
+        QVERIFY(::lstat(QFile::encodeName(fifo).constData(), &st) == 0 && S_ISFIFO(st.st_mode));
+#endif
     }
 
     // remora record: the --record extra flows through reconnect into the spawned mirror argv —

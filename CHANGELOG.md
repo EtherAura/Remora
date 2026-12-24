@@ -9,6 +9,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Remora now reports failed or interrupted screenshots and keeps any earlier image
+  at the same path intact.
 - If Remora cannot read Android notifications during startup, it now shows Play Protect
   certification as unknown. An interrupted check leaves your saved checkin identity intact.
 - On first boot, a stalled Docker, SSH or adb command can no longer leave the
@@ -41,6 +43,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   is off, instead of listing it as failed.
 - Remora no longer reports that Android could not apply the wallpaper or accent, and no longer
   keeps retrying, when Android already has that accent colour stored in upper case.
+- If you moved a monitor or chose another primary one after a phone session with this computer's
+  apps had ended, stopping or restarting `remora-host-agent` could undo it. Once your monitors are
+  back in place after a session, it now leaves them as you arrange them.
 - Remora now stops before deployment if `proxy_type` is blank or unsupported, such as `Static` or
   `pac`. Before, the device started without the proxy and nothing said so. Use `proxy_type=static`
   with `proxy_host`, or `proxy_type=none`, or remove the key for Android's default.

@@ -527,6 +527,11 @@ remora_suite_test(link)
 
 add_executable(test_hostagent tests/test_hostagent.cpp)
 target_link_libraries(test_hostagent PRIVATE remora_core Qt6::Test)
+# The desk layout, against a stand-in kscreen-doctor that is a shell script.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(test_hostagent PRIVATE src/hostagent/DeskLayout.cpp)
+    target_compile_definitions(test_hostagent PRIVATE REMORA_TEST_DESK_LAYOUT)
+endif()
 # The agent's keymap reading is pure given a keymap, and xkeyboard-config supplies real ones.
 pkg_check_modules(REMORA_TEST_XKB QUIET IMPORTED_TARGET xkbcommon)
 if(REMORA_TEST_XKB_FOUND)

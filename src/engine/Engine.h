@@ -420,10 +420,9 @@ void stopMirrorClients(Spawner &sp, const QList<qint64> &pids);
 enum class PipClose { NotRunning, Closed, StillRunning };
 PipClose closePip(Spawner &sp, const QString &title);
 
-// Device screenshot to outPath. exec-out is binary-safe and the LOCAL shell redirects the PNG
-// into the file, so no pixel data crosses ProcResult (its QString decode would mangle it). adb
-// talks TCP to the resolved target, so this runs locally on every backend. The caller asserts
-// the adb link first (adb connect). False + err on a failed or empty capture.
+// The caller connects adb first. On every backend, runToFile redirects local adb exec-out's
+// raw bytes into private staging without a shell or QString decoding. Only a complete PNG from
+// a successful capture atomically replaces outPath. On failure return false and set err.
 bool captureScreenshot(Spawner &sp, const QString &target, const QString &outPath,
                        QString *err = nullptr);
 

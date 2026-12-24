@@ -117,10 +117,15 @@ std::optional<QRect> DeskLayout::geometryOf(const QString &name) const {
 void DeskLayout::restore() {
     poll_->stop();
     QString error;
-    const QByteArray json = query(&error);
-    if (json.isEmpty()) return;
-    const QStringList args = outputs::repairArgs(before_, outputs::parseKScreenJson(json), {});
-    if (!args.isEmpty()) apply(args, &error);
+    const auto now = outputs::parseKScreenJson(query(&error));
+    if (now.isEmpty()) return;  // no answer, or not a readable one: nothing is known to be back
+    const QStringList args = outputs::repairArgs(before_, now, {});
+    if (!args.isEmpty() && !apply(args, &error)) return;
+    // KWin may move the monitors again when an output of ours that is still there goes.
+    for (const auto &v : ours_)
+        for (const auto &s : now)
+            if (s.name == v.name) return;
+    before_.clear();
 }
 
 }  // namespace remora::hostagent

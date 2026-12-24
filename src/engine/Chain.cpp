@@ -10,8 +10,11 @@
 #include <QMutex>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QTimeZone>
+#include <QtEndian>
+#include <filesystem>
 
 #include "core/Builders.h"
 #include "core/Features.h"
@@ -1504,24 +1507,75 @@ PipClose closePip(Spawner &sp, const QString &title) {
                                                                 : PipClose::StillRunning;
 }
 
+// Walk the chunk boundaries without loading the pixel data or imposing an icon's size limit.
+static bool completeScreenshotPng(QFile &file) {
+    static const QByteArray signature("\x89PNG\r\n\x1a\n", 8);
+    if (file.read(signature.size()) != signature) return false;
+
+    constexpr qint64 framing = 12;  // length, type and CRC
+    const qint64 size = file.size();
+    bool sawIdat = false;
+    while (size - file.pos() >= framing) {
+        const qint64 offset = file.pos();
+        const QByteArray header = file.read(8);
+        if (header.size() != 8) return false;
+        const quint32 length = qFromBigEndian<quint32>(header.constData());
+        if (length > size - offset - framing) return false;
+        const QByteArrayView type(header.constData() + 4, 4);
+        if (offset == signature.size()) {
+            if (type != "IHDR" || length != 13) return false;
+            const QByteArray dimensions = file.read(8);
+            if (dimensions.size() != 8 || qFromBigEndian<quint32>(dimensions.constData()) == 0
+                || qFromBigEndian<quint32>(dimensions.constData() + 4) == 0)
+                return false;
+        }
+        if (type == "IDAT") sawIdat = true;
+        if (type == "IEND") return sawIdat && length == 0 && size - offset == framing;
+        if (!file.seek(offset + framing + length)) return false;
+    }
+    return false;
+}
+
 bool captureScreenshot(Spawner &sp, const QString &target, const QString &outPath, QString *err) {
-    // adb's stdout straight into the file — the PNG never passes through a shell redirect, which
-    // a Windows client has no shell for (bd remora-7oih.2).
+    const auto fail = [err](const QString &message) {
+        if (err) *err = message;
+        return false;
+    };
+    const QString saveError = QStringLiteral("Could not save the screenshot.");
+    const QFileInfo destination(outPath);
+    if (destination.fileName().isEmpty() || outPath.contains(QChar::Null)) return fail(saveError);
+
+    // Keep adb's redirect private and on the destination filesystem. A normal file inside
+    // the private directory gets the caller's umask and is cleaned up on every failed capture.
+    QTemporaryDir stage(destination.dir().filePath(QStringLiteral(".remora-shot-XXXXXX")));
+    if (!stage.isValid()) return fail(saveError);
+    QFile file(stage.filePath(QStringLiteral("capture.png")));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail(saveError);
+    file.close();
     const ProcResult r = sp.runToFile(
         {QStringLiteral("adb"), QStringLiteral("-s"), target, QStringLiteral("exec-out"),
          QStringLiteral("screencap"), QStringLiteral("-p")},
-        outPath);
-    if (r.rc != 0) {
-        if (err)
-            *err = r.stderrTail.isEmpty() ? QStringLiteral("screencap failed (adb rc %1)").arg(r.rc)
-                                          : r.stderrTail;
-        return false;
-    }
-    if (QFileInfo(outPath).size() < 8) {  // a real PNG is never this small — a dead capture
-        QFile::remove(outPath);
-        if (err) *err = QStringLiteral("screencap produced no image — is the device booted?");
-        return false;
-    }
+        file.fileName());
+    const QString diagnostic = r.stderrTail.trimmed();
+    if (r.rc != 0)
+        return fail(diagnostic.isEmpty() ? QStringLiteral("screencap failed (adb rc %1)").arg(r.rc)
+                                         : diagnostic);
+    if (!file.open(QIODevice::ReadOnly) || !completeScreenshotPng(file))
+        return fail(diagnostic.isEmpty() ? QStringLiteral("adb did not return a complete PNG screenshot.")
+                                         : diagnostic);
+    file.close();
+
+    // rename replaces the directory entry atomically, including a dangling symlink. QSaveFile
+    // would follow a link, and removing one first would lose it if the replacement failed.
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto path = destination.filesystemFilePath();
+    const auto kind = fs::symlink_status(path, error).type();
+    if (kind != fs::file_type::not_found && kind != fs::file_type::regular
+        && kind != fs::file_type::symlink)
+        return fail(saveError);
+    fs::rename(file.filesystemFileName(), path, error);
+    if (error) return fail(saveError);
     return true;
 }
 

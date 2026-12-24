@@ -19,6 +19,9 @@
 #ifdef REMORA_TEST_XKB
 #include "hostagent/DeskKeymap.h"
 #endif
+#ifdef REMORA_TEST_DESK_LAYOUT
+#include "hostagent/DeskLayout.h"
+#endif
 
 using namespace remora;
 
@@ -49,6 +52,67 @@ QByteArray kscreen(bool withVirtual, int virtX = 1920, int virtPriority = 2, int
     }
     return json + "]}";
 }
+
+#ifdef REMORA_TEST_DESK_LAYOUT
+// The desk without an output of ours, its primary monitor moved to the corner.
+QByteArray movedDesk() {
+    return kscreen(false).replace(R"("pos":{"x":474,"y":1011})", R"("pos":{"x":0,"y":0})");
+}
+const QString kMoveBack = QStringLiteral("output.HDMI-A-1.position.474,1011");
+
+// A stand-in kscreen-doctor: -j prints the layout file, any other call is logged as one line.
+// It is the only program on PATH while a case runs (hence the shell built-ins), so a real
+// kscreen-doctor is never found, not even where a case takes the stand-in away.
+class StandInKScreen {
+public:
+    static constexpr auto kPrintLayout =
+        R"(while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$dir/layout.json")";
+
+    // Shell for what -j does, and for what an apply does once it is logged.
+    bool install(const QByteArray &onQuery = kPrintLayout, const QByteArray &onApply = "exit 0") {
+        const QByteArray script = "#!/bin/sh\ndir=${0%/*}\nif [ \"$1\" = -j ]; then\n" + onQuery +
+                                  "\nexit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$dir/applied\"\n" +
+                                  onApply + "\n";
+        if (!dir_.isValid() || !write(program(), script) ||
+            !QFile::setPermissions(program(), QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                  QFileDevice::ExeOwner))
+            return false;
+        qputenv("PATH", dir_.path().toLocal8Bit());
+        return QStandardPaths::findExecutable(QStringLiteral("kscreen-doctor")) == program();
+    }
+    bool remove() {
+        return QFile::remove(program()) &&
+               QStandardPaths::findExecutable(QStringLiteral("kscreen-doctor")).isEmpty();
+    }
+    bool lists(const QByteArray &json) { return write(dir_.filePath(QStringLiteral("layout.json")), json); }
+    // Every apply so far, oldest first.
+    QStringList applied() const {
+        QFile f(dir_.filePath(QStringLiteral("applied")));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    }
+
+private:
+    QString program() const { return dir_.filePath(QStringLiteral("kscreen-doctor")); }
+    static bool write(const QString &path, const QByteArray &data) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush();
+    }
+    QTemporaryDir dir_;
+};
+
+// The desk's side of a phone session: snapshotted without an output of ours, then repaired with
+// Virtual-remora-1 listed, already where the repair wants it.
+bool openSession(StandInKScreen &kscreenDoctor, hostagent::DeskLayout &desk) {
+    QString error;
+    if (!kscreenDoctor.lists(kscreen(false)) || !desk.snapshot(&error)) return false;
+    if (!kscreenDoctor.lists(kscreen(true, 4314, 3, 2, 2.625))) return false;
+    QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+    desk.repair({{QStringLiteral("Virtual-remora-1"), 2.625}});
+    return (!settled.isEmpty() || settled.wait()) && settled.first().first().toBool() &&
+           desk.hasSnapshot() && kscreenDoctor.applied().isEmpty();
+}
+#endif
 
 }  // namespace
 
@@ -284,6 +348,126 @@ private slots:
         QCOMPARE(outputs::repairArgs(before, outputs::parseKScreenJson(kscreen(false)), {}),
                  QStringList{});
     }
+
+#ifdef REMORA_TEST_DESK_LAYOUT
+    // The session ends with the desk in place, the user moves a monitor, and the agent stops: the
+    // monitor stays where the user put it.
+    void restoreForgetsADeskThatIsBack() {
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        hostagent::DeskLayout desk;
+        QVERIFY(openSession(kscreenDoctor, desk));
+
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList{});
+        const bool kept = desk.hasSnapshot();
+
+        QVERIFY(kscreenDoctor.lists(movedDesk()));
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied().join(QLatin1Char('\n')), QString());  // names the call
+        QVERIFY(!kept);
+    }
+
+    // The agent stops with two sessions open: the first one's restore runs with the second's output
+    // still listed, and the second's still has the snapshot to put the desk back from.
+    void restoreKeepsTheSnapshotWhileOursIsListed() {
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        hostagent::DeskLayout desk;
+        QVERIFY(openSession(kscreenDoctor, desk));
+        // Virtual-remora-2 is gone by the time restore looks; Virtual-remora-1 is not.
+        desk.repair({{QStringLiteral("Virtual-remora-1"), 2.625},
+                     {QStringLiteral("Virtual-remora-2"), 2}});
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList{});
+        QVERIFY(desk.hasSnapshot());
+
+        // Kept as well when there was something to put back, and that worked.
+        QVERIFY(kscreenDoctor.lists(kscreen(true, 4314, 3, 2, 2.625)
+                                        .replace(R"("pos":{"x":474,"y":1011})",
+                                                 R"("pos":{"x":0,"y":0})")));
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList{kMoveBack});
+        QVERIFY(desk.hasSnapshot());
+
+        QVERIFY(kscreenDoctor.lists(movedDesk()));
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), (QStringList{kMoveBack, kMoveBack}));
+        QVERIFY(!desk.hasSnapshot());
+    }
+
+    void restoreKeepsTheSnapshotWhenItFails_data() {
+        QTest::addColumn<QByteArray>("onQuery");
+        QTest::addColumn<QByteArray>("onApply");
+        QTest::addColumn<bool>("installed");
+        QTest::addColumn<int>("tried");  // applies the failing restore gets as far as
+        const QByteArray print = StandInKScreen::kPrintLayout, ok = "exit 0";
+        QTest::newRow("apply-exits-1") << print << QByteArray("exit 1") << true << 1;
+        QTest::newRow("apply-killed") << print << QByteArray("kill -KILL $$") << true << 1;
+        QTest::newRow("query-exits-1") << print + "\nexit 1" << ok << true << 0;
+        QTest::newRow("query-killed") << print + "\nkill -KILL $$" << ok << true << 0;
+        QTest::newRow("query-prints-nothing") << QByteArray("exit 0") << ok << true << 0;
+        QTest::newRow("query-cut-short")
+            << QByteArray(R"(printf '{"outputs":[{"name":"DP-1",')") << ok << true << 0;
+        QTest::newRow("query-lists-no-outputs")
+            << QByteArray(R"(printf '{"outputs":[]}')") << ok << true << 0;
+        QTest::newRow("not-installed") << print << ok << false << 0;
+    }
+
+    // Without an answer, or with the apply refused, the desk is not back: the next call tries again.
+    void restoreKeepsTheSnapshotWhenItFails() {
+        QFETCH(QByteArray, onQuery);
+        QFETCH(QByteArray, onApply);
+        QFETCH(bool, installed);
+        QFETCH(int, tried);
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        hostagent::DeskLayout desk;
+        QVERIFY(openSession(kscreenDoctor, desk));
+
+        QVERIFY(kscreenDoctor.lists(movedDesk()));
+        QVERIFY(installed ? kscreenDoctor.install(onQuery, onApply) : kscreenDoctor.remove());
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList(tried, kMoveBack));
+        QVERIFY(desk.hasSnapshot());
+
+        QVERIFY(kscreenDoctor.install());
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList(tried + 1, kMoveBack));
+        QVERIFY(!desk.hasSnapshot());
+    }
+
+    void restorePutsAMovedMonitorBackOnce_data() {
+        QTest::addColumn<QByteArray>("listed");
+        QTest::newRow("no-virtual-output") << movedDesk();
+        // Not ours, though its name starts with the name of one that is.
+        QTest::newRow("longer-name")
+            << kscreen(true, 4314, 3, 2, 2.625)
+                   .replace(R"("pos":{"x":474,"y":1011})", R"("pos":{"x":0,"y":0})")
+                   .replace("Virtual-remora-1", "Virtual-remora-10");
+    }
+
+    void restorePutsAMovedMonitorBackOnce() {
+        QFETCH(QByteArray, listed);
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        hostagent::DeskLayout desk;
+        QVERIFY(openSession(kscreenDoctor, desk));
+
+        QVERIFY(kscreenDoctor.lists(listed));
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList{kMoveBack});
+        QVERIFY(!desk.hasSnapshot());
+        // The stand-in still lists the monitor as moved, so a snapshot left over would show here.
+        desk.restore();
+        QCOMPARE(kscreenDoctor.applied(), QStringList{kMoveBack});
+    }
+#endif
 
     // --- video memory --------------------------------------------------------------------------
 

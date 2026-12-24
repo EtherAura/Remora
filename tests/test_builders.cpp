@@ -1812,6 +1812,125 @@ private slots:
         QCOMPARE(QString::fromUtf8(baked.readAll()), shim);
     }
 
+    // bd remora-yr31 — the in-container adb forwarder is wired up from four places that nothing
+    // tied together: the host publishes containerAdbPort, buildDockerRunArgv mounts the binary,
+    // remora-fwd.rc and remora-netfix.sh each run it with a listen port, and the probe reads the
+    // init service's state by name. A drift on any side publishes a port nothing listens on, or
+    // starts and probes a service that does not exist. Expected values come from resolve() and
+    // the argv, never from literals, so a change on either side fails here.
+    void fwdRcAndNetfixMatchResolverAndMount() {
+        const auto readSource = [](const QString &rel) {
+            QFile f(sourcePath(rel));
+            if (!f.open(QIODevice::ReadOnly)) return QString();
+            return QString::fromUtf8(f.readAll());
+        };
+        const QString rc = readSource(QStringLiteral("vendor/container-scripts/remora-fwd.rc"));
+        const QString netfix =
+            readSource(QStringLiteral("vendor/container-scripts/remora-netfix.sh"));
+        const QString probe = readSource(QStringLiteral("src/engine/Probe.cpp"));
+        QVERIFY2(!rc.isEmpty(), "remora-fwd.rc is missing or empty");
+        QVERIFY2(!netfix.isEmpty(), "remora-netfix.sh is missing or empty");
+        QVERIFY2(!probe.isEmpty(), "Probe.cpp is missing or empty");
+
+        const auto codeLines = [](const QString &text) {
+            QStringList out;
+            for (const QString &line : text.split(QLatin1Char('\n')))
+                if (!line.trimmed().isEmpty() && !line.trimmed().startsWith(QLatin1Char('#')))
+                    out << line;
+            return out;
+        };
+
+        // The container port the host publishes to must be the one fwd listens on, on both
+        // backends (the container argv does not depend on which one it is).
+        const int port = resolve(RemoraConfig{}, Backend::Bare).containerAdbPort;
+        QCOMPARE(resolve(RemoraConfig{}, Backend::Remote).containerAdbPort, port);
+
+        // Where the binary lands in the container, read off the argv's own -v for it.
+        ResolvedConfig mounted = resolve(RemoraConfig{}, Backend::Bare);
+        const QString hostFwd = QStringLiteral("/opt/remora/vendor/native/fwd");
+        mounted.netfixFwdPath = hostFwd;
+        const QStringList argv = buildDockerRunArgv(mounted);
+        QString fwdDest;
+        for (qsizetype i = 0; i + 1 < argv.size(); ++i) {
+            if (argv[i] != QStringLiteral("-v")) continue;
+            const QStringList parts = argv[i + 1].split(QLatin1Char(':'));
+            if (parts.size() >= 2 && parts[0] == hostFwd) {
+                QVERIFY2(fwdDest.isEmpty(), "fwd is mounted twice");
+                fwdDest = parts[1];
+            }
+        }
+        QVERIFY2(!fwdDest.isEmpty(), qPrintable(argv.join(QLatin1Char(' '))));
+
+        // remora-fwd.rc: every line that runs fwd runs the mounted path, listening on `port`.
+        // A run line is a path ending in /fwd followed by two numeric arguments.
+        static const QRegularExpression rcRun(
+            QStringLiteral("exec\\s+(\\S+/fwd)\\s+(\\d+)\\s+(\\d+)(?:\\s|\"|$)"));
+        static const QRegularExpression svcDecl(QStringLiteral("^service\\s+(\\S+)\\s"));
+        QString svc;
+        int rcRuns = 0;
+        for (const QString &line : codeLines(rc)) {
+            const auto m = rcRun.match(line);
+            if (!m.hasMatch()) continue;
+            ++rcRuns;
+            QCOMPARE(m.captured(1), fwdDest);
+            QCOMPARE(m.captured(2).toInt(), port);
+            const auto s = svcDecl.match(line);
+            QVERIFY2(s.hasMatch(), qPrintable(QStringLiteral("fwd runs outside a service: ") + line));
+            QVERIFY2(svc.isEmpty() || svc == s.captured(1), qPrintable(line));
+            svc = s.captured(1);
+        }
+        QCOMPARE(rcRuns, 1);
+
+        // The service is `disabled` (no start with its class) and started on boot completion.
+        // Sections are the unindented lines; their options and commands are indented beneath.
+        QString section;
+        bool disabled = false, bootStart = false;
+        for (const QString &line : codeLines(rc)) {
+            if (!line.front().isSpace()) {
+                section = line.trimmed();
+                continue;
+            }
+            const QStringList words = line.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            if (section.startsWith(QStringLiteral("service ") + svc + QLatin1Char(' '))
+                && words == QStringList{QStringLiteral("disabled")})
+                disabled = true;
+            if (section.startsWith(QStringLiteral("on "))
+                && section.split(QLatin1Char(' '), Qt::SkipEmptyParts)
+                       .contains(QStringLiteral("property:sys.boot_completed=1"))
+                && words == QStringList{QStringLiteral("start"), svc})
+                bootStart = true;
+        }
+        QVERIFY2(disabled, qPrintable(QStringLiteral("service %1 is not disabled").arg(svc)));
+        QVERIFY2(bootStart,
+                 qPrintable(QStringLiteral("nothing starts %1 on sys.boot_completed").arg(svc)));
+
+        // remora-netfix.sh: its fallback supervisor runs fwd on the same port, and the init path
+        // starts the same service the rc declares.
+        static const QRegularExpression shRun(QStringLiteral("/fwd\\\\?\"?\\s+(\\d+)\\s+(\\d+)\\b"));
+        static const QRegularExpression ctlStart(
+            QStringLiteral("setprop\\s+ctl\\.start\\s+([^\\s;&|]+)"));
+        int shRuns = 0, shStarts = 0;
+        for (const QString &line : codeLines(netfix)) {
+            const auto m = shRun.match(line);
+            if (m.hasMatch()) {
+                ++shRuns;
+                QCOMPARE(m.captured(1).toInt(), port);
+            }
+            for (auto it = ctlStart.globalMatch(line); it.hasNext();) {
+                ++shStarts;
+                QCOMPARE(it.next().captured(1), svc);
+            }
+        }
+        QVERIFY2(shRuns >= 1, "remora-netfix.sh no longer runs fwd with a port");
+        QVERIFY2(shStarts >= 1, "remora-netfix.sh no longer starts the fwd init service");
+
+        // and the probe reads that service's state under the same name (a read, not a mention)
+        const QRegularExpression svcProp(QStringLiteral("getprop\\s+init\\.svc\\.%1\\b")
+                                             .arg(QRegularExpression::escape(svc)));
+        QVERIFY2(svcProp.match(probe).hasMatch(),
+                 qPrintable(QStringLiteral("Probe.cpp does not read init.svc.") + svc));
+    }
+
     // The two halves of the boot-key contract: every ro.boot.<key> the image's own rc and sh files
     // read must be one buildBootArgs can emit as androidboot.<key>=. A key renamed on either side
     // otherwise turns its feature off at boot with nothing failing. Only the top-level rc/sh files

@@ -36,7 +36,10 @@ public:
     // still in progress.
     void repair(const QList<outputs::VirtualPlacement> &ours);
 
-    // Puts the desk back exactly as snapshotted (after the last output of ours is gone).
+    // Puts the desk back exactly as snapshotted (after the last output of ours is gone), then
+    // forgets the snapshot, so that a later call cannot undo what the user has changed since. The
+    // snapshot is kept for another call when kscreen-doctor fails, or while KWin still lists an
+    // output of the last repair's.
     void restore();
 
 signals:
