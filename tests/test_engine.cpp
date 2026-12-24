@@ -5439,6 +5439,64 @@ exit "$CPU_RC"
         QVERIFY(!seen.sameName);
     }
 
+    void macvlanDoesNotClaimHostAdbPort_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("pinned");
+        QTest::addColumn<bool>("claimsPort");
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "pinned") << backend << QStringLiteral("macvlan") << true << false;
+            QTest::newRow(prefix + "automatic") << backend << QStringLiteral("macvlan") << false << false;
+            QTest::newRow(prefix + "bridge") << backend << QStringLiteral("bridge") << false << true;
+            QTest::newRow(prefix + "unset") << backend << QString{} << false << true;
+        }
+    }
+
+    void macvlanDoesNotClaimHostAdbPort() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, mode);
+        QFETCH(bool, pinned);
+        QFETCH(bool, claimsPort);
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("second");
+        cfg.backend.hostAdbPort = 5555;
+        cfg.backend.dataDir = QStringLiteral("/srv/profiles/second");
+        cfg.input.cameraDevices = QStringList{QStringLiteral("/dev/video0")};
+        if (!mode.isEmpty()) cfg.network.networkMode = mode;
+        if (pinned) cfg.network.macvlanIp = QStringLiteral("192.0.2.77");
+        const auto rc = resolve(cfg, backend);
+        QCOMPARE(rc.hostAdbPort, 5555);
+        QCOMPARE(rc.macvlanIp.has_value(), pinned);
+
+        ClusterState state;
+        const bool remote = backend == Backend::Remote;
+        auto &running = remote ? state.guest.emplace() : state.local;
+        ContainerFacts holder{QStringLiteral("first"), {QStringLiteral("5555")}, {}, {}};
+        const auto check = [&](const QString &reason, bool sameName = false) {
+            running = {holder};
+            const auto conflict = conflictFor(state, rc.backend, rc);
+            QCOMPARE(conflict.has_value(), !reason.isEmpty());
+            if (conflict) {
+                QCOMPARE(conflict->reason, reason);
+                QCOMPARE(conflict->holder, holder.name);
+                QCOMPARE(conflict->sameName, sameName);
+            }
+        };
+        if (claimsPort) {
+            check(QStringLiteral("the host adb port 5555"));
+            return;
+        }
+        check(QString{});
+        holder.bindSources = {rc.dataDir};
+        check(QStringLiteral("the data dir /srv/profiles/second"));
+        holder.bindSources.clear();
+        holder.devices = {QStringLiteral("/dev/video0")};
+        check(QStringLiteral("the device /dev/video0"));
+        holder.name = rc.containerName;
+        check(QStringLiteral("the same container name"), true);
+    }
+
     // The collision that corrupts rather than merely fails: two Android instances writing one /data.
     void sameDataDirIsAConflictEvenWithDifferentNames() {
         SKIP_ON_WINDOWS(kBareHost);
