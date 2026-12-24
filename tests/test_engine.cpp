@@ -1469,6 +1469,20 @@ class TestEngine : public QObject {
         int runtimeMs = 0;
         bool reconnect = false;
     };
+    struct HandoffCall {
+        QStringList argv;
+        ProcResult reply;
+        int runtimeMs = 0;
+        int pauseMs = 0;  // expected wait after this call
+    };
+    static QStringList firstBootModuleArgv(const RunContext &ctx) {
+        const QString probe =
+            QStringLiteral("pgrep -f 'service\\.sh' >/dev/null 2>&1 && echo busy || echo idle");
+        if (ctx.backend == Backend::Bare)
+            return {"docker", "exec", ctx.rc.containerName, "sh", "-c", probe};
+        return Spawner::sshArgv(ctx.guest, QStringLiteral("docker exec %1 sh -c \"%2\"")
+                                              .arg(ctx.rc.containerName, probe));
+    }
     enum class WipeOutcome { Unreadable, Running, Wiped, RemovalFailed };
 
 private slots:
@@ -4000,6 +4014,157 @@ exit "$CPU_RC"
         QVERIFY(connectRun(Backend::Remote, withGuest(cfg), sink, sp, std::nullopt,
                            QStringLiteral("Remora:test"), nullptr));
         QVERIFY(hasCall(sp, "service\\.sh"));
+    }
+
+    void firstBootHandoffSurvivesFailedProbes_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QList<HandoffCall>>("script");
+        QTest::addColumn<QString>("note");
+        using Calls = QList<HandoffCall>;
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const auto ctx = makeContext(withGuest(), backend);
+            const QStringList modules = firstBootModuleArgv(ctx);
+            const QStringList state{"adb", "-s", ctx.rc.target, "get-state"};
+            const QStringList prop{"adb", "-s", ctx.rc.target, "shell", "getprop", "sys.boot_completed"};
+            const QStringList reconnect{"adb", "connect", ctx.rc.target};
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const Calls &calls, const QString &detail = {}) {
+                QTest::newRow(prefix + name) << backend << calls << detail;
+            };
+            // Even a slow first reply must not start recovery unless it confirms "busy".
+            row("timeout-busy", {{modules, {124, "busy\n", {}}, 8000}});
+            row("failed-busy", {{modules, {1, "busy", {}}, 1200}});
+            row("diagnostic", {{modules, {0, "resource busy\n", {}}}});
+            row("longer-word", {{modules, {0, "busybox", {}}}});
+            row("extra-line", {{modules, {0, "busy\nidle\n", {}}}});
+            row("empty", {{modules, {0, {}, "busy"}}});
+            row("slow-idle", {{modules, {0, "idle\n", {}}, 2500}});
+
+            const HandoffCall busy{modules, {0, " \tbusy\r\n", {}}, 0, 1000};
+            const HandoffCall idle{modules, {0, "idle\n", {}}};
+            const HandoffCall device{state, {0, " device\r\n", {}}};
+            const HandoffCall booted{prop, {0, "\t1\n", {}}, 0, 1000};
+            const HandoffCall retry{reconnect, {}, 0, 1000};
+            const Calls settled{device, booted, device, booted, device, {prop, booted.reply}};
+            row("three-good-pairs", Calls{busy, idle} + settled, "1s");
+            row("timeout-after-busy", Calls{busy, {modules, {124, "busy", {}}, 8000}} + settled,
+                "9s");
+
+            // Two good samples before the failure must give no credit after the reconnect.
+            const auto interrupted = [&](const char *name, const Calls &failure) {
+                row(name, Calls{busy, idle, device, booted, device, booted} + failure + settled,
+                    "1s");
+            };
+            interrupted("failed-device", {{state, {1, "device\n", {}}}, retry});
+            interrupted("timeout-device", {{state, {124, "device", {}}, 5000}, retry});
+            interrupted("empty-state", {{state, {0, {}, "device"}}, retry});
+            interrupted("longer-state", {{state, {0, "devices", {}}}, retry});
+            interrupted("multiline-state", {{state, {0, "device\noffline", {}}}, retry});
+            interrupted("failed-one", {device, {prop, {1, "1\n", {}}}, retry});
+            interrupted("timeout-one", {device, {prop, {124, "1", {}}, 5000}, retry});
+            interrupted("empty-prop", {device, {prop, {0, " \r\n", "1"}}, retry});
+            interrupted("zero", {device, {prop, {0, "0", {}}}, retry});
+            interrupted("ten", {device, {prop, {0, "10", {}}}, retry});
+            interrupted("multiline-prop", {device, {prop, {0, "1\n0", {}}}, retry});
+
+            row("persistent-busy", Calls(90, busy) + settled, "90s (budget)");
+            // Ten slow probes leave 2s for the last probe and its clipped pause.
+            Calls slow(10, {modules, busy.reply, 7800, 1000});
+            slow.append({modules, busy.reply, 1400, 600});
+            row("slow-busy", slow + settled, "90s (budget)");
+            const QString warning = QStringLiteral("1s, adb never re-settled");
+            Calls offline{busy, idle};
+            for (int i = 0; i < 30; ++i)
+                offline << HandoffCall{state, {0, "offline", {}}} << retry;
+            row("always-offline", offline, warning);
+
+            // Stalls consume 22s, including two pauses. Exercise each possible last call.
+            const HandoffCall lost{state, {124, "device", {}}, 5000};
+            const HandoffCall stalled{reconnect, {124, {}, {}}, 5000, 1000};
+            const Calls stalls{busy, idle, lost, stalled, lost, stalled};
+            row("last-reconnect", stalls + Calls{lost, {reconnect, {124, {}, {}}, 3000}}, warning);
+            row("last-pause", stalls + Calls{lost, {reconnect, {1, {}, {}}, 2400, 600}}, warning);
+            // Two good pairs leave 2500ms. Even a successful third pair must finish in time.
+            const Calls twoGood = stalls + Calls{{state, device.reply, 3500}, booted, device, booted};
+            row("last-state", twoGood + Calls{{state, device.reply, 2500}}, warning);
+            row("last-prop", twoGood + Calls{{state, device.reply, 500}, {prop, {124, "1", {}}, 2000}},
+                warning);
+            row("just-in-time", twoGood + Calls{{state, device.reply, 500}, {prop, booted.reply, 2000}},
+                "1s");
+            row("late-success", twoGood + Calls{{state, device.reply, 500}, {prop, booted.reply, 2001}},
+                warning);
+        }
+    }
+
+    void firstBootHandoffSurvivesFailedProbes() {
+        QFETCH(Backend, backend);
+        QFETCH(QList<HandoffCall>, script);
+        QFETCH(QString, note);
+        struct HandoffSpawner : FakeSpawner {
+            qint64 now = 100000;
+            bool advanceOnWait = false;
+            QList<HandoffCall> replies;
+            QList<QStringList> timed;
+            QList<int> pauses;
+            qint64 monotonicMs() const override { return now; }
+            void waitMs(int ms) override {
+                if (ms > 0) pauses << ms;
+                if (advanceOnWait) now += ms;
+            }
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                timed << argv;
+                // doConnect's boot property read comes before the hand-off script.
+                if (timed.size() == 1) return FakeSpawner::runTimed(argv, timeoutMs, log);
+                calls << argv.join(' ');
+                timedCallsMs << timeoutMs;
+                if (replies.isEmpty()) return {1, {}, "unexpected call"};
+                const HandoffCall call = replies.takeFirst();
+                now += call.runtimeMs;
+                return call.reply;
+            }
+        };
+        const auto ctx = makeContext(withGuest(), backend);
+        const QStringList modules = firstBootModuleArgv(ctx);
+        const QStringList state{"adb", "-s", ctx.rc.target, "get-state"};
+        const QStringList prop{"adb", "-s", ctx.rc.target, "shell", "getprop", "sys.boot_completed"};
+        const QStringList reconnect{"adb", "connect", ctx.rc.target};
+        QList<QStringList> commands{prop};
+        QList<int> deadlines{5000};
+        QList<int> pauses;
+        int moduleMs = 90000, recoveryMs = 30000;
+        for (const auto &call : script) {
+            const bool module = call.argv == modules;
+            int &left = module ? moduleMs : recoveryMs;
+            QVERIFY(left > 0);
+            commands << call.argv;
+            deadlines << qMin(module ? 8000 : 5000, left);
+            if (call.pauseMs) pauses << call.pauseMs;
+            left -= call.runtimeMs + call.pauseMs;
+        }
+        // A fake that returns instantly and one that sleeps must spend the same budget.
+        for (bool advance : {false, true}) {
+            HandoffSpawner sp;
+            sp.advanceOnWait = advance;
+            sp.replies = script;
+            RecordingSink sink;
+            const StepResult r = doConnect(sp, ctx, sink, 1, 0, 0, 1);
+            QVERIFY2(r.ok, qPrintable(r.detail));
+            QCOMPARE(countCalls(sp, " mirror -s "), 1);
+            QCOMPARE(sp.timed, commands);
+            QCOMPARE(sp.timedCallsMs, deadlines);
+            QCOMPARE(sp.pauses, pauses);
+            // Catch extra untimed calls too. Only the initial adb handshake uses run().
+            QCOMPARE(countCalls(sp, "service\\.sh"), commands.count(modules));
+            QCOMPARE(countCalls(sp, "get-state"), 1 + commands.count(state));
+            QCOMPARE(countCalls(sp, "getprop sys.boot_completed"), commands.count(prop));
+            QCOMPARE(countCalls(sp, "adb connect "), 1 + commands.count(reconnect));
+            QCOMPARE(r.detail.contains("held the hand-off"), !note.isEmpty());
+            QCOMPARE(r.detail.contains(" (budget)"), note.contains(" (budget)"));
+            QCOMPARE(r.detail.contains(", adb never re-settled"), note.contains(", adb never re-settled"));
+            if (!note.isEmpty())
+                QVERIFY2(r.detail.contains(QStringLiteral("[first-boot modules held the hand-off %1]")
+                                               .arg(note)), qPrintable(r.detail));
+        }
     }
 
     void deployNeverStopsItsOwnSplash() {
@@ -7236,7 +7401,8 @@ exit "$CPU_RC"
         // is a different program, so there every probe failed at once and the gate spent its whole
         // 60 s on each deploy (bd remora-7oih.2).
         QVERIFY(!spawnsProgram(sp, "timeout"));
-        QCOMPARE(sp.timedCallsMs, QList<int>({5000, 8000}));  // boot probe, then screencap
+        // Boot probe, wedged screencap, then the first-boot module check before hand-off.
+        QCOMPARE(sp.timedCallsMs, QList<int>({5000, 8000, 8000}));
     }
 
     // The real halves of the three seams that replaced local shell plumbing (bd remora-7oih.2).
@@ -8406,6 +8572,8 @@ exit "$CPU_RC"
             qint64 now = 100000;
             bool advanceOnWait = false;
             QList<BootCall> replies;
+            QStringList moduleProbe;
+            QList<int> moduleCallsMs;
             QList<QStringList> timed;
             QList<int> waits;
             qint64 monotonicMs() const override { return now; }
@@ -8413,7 +8581,12 @@ exit "$CPU_RC"
                 if (ms > 0) waits << ms;
                 if (advanceOnWait) now += ms;
             }
-            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &) override {
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                // A successful boot is followed by a separate, timed first-boot module check.
+                if (replies.isEmpty() && argv == moduleProbe) {
+                    moduleCallsMs << timeoutMs;
+                    return FakeSpawner::run(argv, {}, log);
+                }
                 calls << argv.join(' ');
                 timed << argv;
                 timedCallsMs << timeoutMs;
@@ -8443,12 +8616,14 @@ exit "$CPU_RC"
             BootSpawner sp;
             sp.advanceOnWait = advance;
             sp.replies = script;
+            sp.moduleProbe = firstBootModuleArgv(ctx);
             BootSink sink;
             const StepResult r = doConnect(sp, ctx, sink, 1, 0, 0, 1, budgetMs, false, holdMs);
             const bool ready = expected == BootOutcome::Ready;
             QCOMPARE(r.ok, ready);
             QCOMPARE(sp.timed, commands);
             QCOMPARE(sp.timedCallsMs, deadlines);
+            QCOMPARE(sp.moduleCallsMs, ready ? QList<int>{8000} : QList<int>{});
             QCOMPARE(sp.waits, pauses);
             QCOMPARE(countCalls(sp, "getprop sys.boot_completed"), commands.count(probe));
             // The initial get-state handshake always has one untimed adb connect.

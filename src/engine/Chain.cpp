@@ -785,63 +785,82 @@ static QString waitFirstBootSettled(Spawner &sp, const RunContext &ctx, const QS
     constexpr int kBudgetMs = 90000;
     constexpr int kSettleBudgetMs = 30000;
     constexpr int kSettleHoldMs = 3000;
+    // Allow for sshArgv's 5s connect timeout, and leave room for retries in both phases.
+    constexpr int kModuleCallMs = 8000;
+    constexpr int kAdbCallMs = 5000;
     const QString probe =
         QStringLiteral("pgrep -f 'service\\.sh' >/dev/null 2>&1 && echo busy || echo idle");
-    const auto modulesBusy = [&]() {
-        const ProcResult r =
-            ctx.backend == Backend::Bare
-                ? sp.run({"docker", "exec", ctx.rc.containerName, "sh", "-c", probe}, {}, log)
-                : sp.run(Spawner::sshArgv(ctx.guest,
-                                          QStringLiteral("docker exec %1 sh -c \"%2\"")
-                                              .arg(ctx.rc.containerName, probe)),
-                         {}, log);
-        // Anything other than a clear "busy" ends the wait: an unreachable container, a missing
-        // pgrep or a mid-restart adb must not hold the mirror hostage.
-        return r.out.contains(QLatin1String("busy"));
+    const QStringList moduleArgv =
+        ctx.backend == Backend::Bare
+            ? QStringList{"docker", "exec", ctx.rc.containerName, "sh", "-c", probe}
+            : Spawner::sshArgv(ctx.guest, QStringLiteral("docker exec %1 sh -c \"%2\"")
+                                              .arg(ctx.rc.containerName, probe));
+
+    qint64 deadline = sp.monotonicMs() + kBudgetMs;
+    const auto remainingMs = [&] {
+        return int(qMax<qint64>(0, deadline - sp.monotonicMs()));
     };
-    int held = 0;
+    const auto pause = [&] {
+        const int pauseMs = qMin(kPollMs, remainingMs());
+        if (pauseMs <= 0) return;
+        const qint64 before = sp.monotonicMs();
+        sp.waitMs(pauseMs);
+        // Only charge the part of the pause a fake clock did not already count.
+        deadline -= qMax<qint64>(0, before + pauseMs - sp.monotonicMs());
+    };
+
+    bool sawBusy = false;
     bool timedOut = false;
-    while (modulesBusy()) {
-        if (held == 0)
+    for (;;) {
+        const int probeMs = qMin(kModuleCallMs, remainingMs());
+        if (probeMs <= 0) {  // runTimed treats zero as unlimited
+            timedOut = true;
+            break;
+        }
+        const ProcResult r = sp.runTimed(moduleArgv, probeMs, log);
+        // A diagnostic or a failed command can also print "busy". Fail open on either.
+        if (r.rc != 0 || r.out.trimmed() != QLatin1String("busy")) break;
+        if (!sawBusy)
             log(QStringLiteral("stdout"),
                 QStringLiteral("first-boot module setup still running — holding the mirror "
                                "hand-off so the window is not dropped by its restart"));
-        if (held >= kBudgetMs) {
-            timedOut = true;
-            log(QStringLiteral("stdout"),
-                QStringLiteral("first-boot module setup outlasted its budget — attaching anyway"));
-            break;
-        }
-        sp.waitMs(kPollMs);
-        held += kPollMs;
+        sawBusy = true;
+        pause();
     }
-    // Nothing was in flight, so nothing has invalidated the adb link the connect loop and the
-    // boot-stability gate already established. Cost of the healthy path: one probe.
-    if (held == 0) return QString();
+    // Without a confirmed busy reply, trust the adb link the connect loop and boot-stability
+    // gate already established, even if the container took a while to answer.
+    if (!sawBusy) return QString();
+    const int held = kBudgetMs - remainingMs();
+    if (timedOut)
+        log(QStringLiteral("stdout"),
+            QStringLiteral("first-boot module setup outlasted its budget — attaching anyway"));
 
     // Work WAS in flight, so that link is no longer a current fact — the property pass is exactly
-    // what takes adbd (and the framework) down with it. The marker the caller writes next means
-    // "adb is verified and the mirror is about to attach"; that is what the mirror's attach gate
-    // trusts, and handing off into the tail of the outage is the same drop by a later name (the
-    // mirror's whole log then reads "adb: error: device offline"). So re-establish it here, and
-    // insist the device stay answerable for a moment rather than catch the eye of the outage.
-    // Bounded and fail-open, like everything above it.
+    // what takes adbd (and the framework) down with it. Give recovery its own budget even if
+    // the modules used all of theirs. A single good pair can land in a lull in the outage.
+    deadline = sp.monotonicMs() + kSettleBudgetMs;
+    const auto adbSays = [&](const QStringList &argv, QLatin1String expected) {
+        const int probeMs = qMin(kAdbCallMs, remainingMs());
+        if (probeMs <= 0) return false;
+        const ProcResult r = sp.runTimed(argv, probeMs, log);
+        return r.rc == 0 && r.out.trimmed() == expected && sp.monotonicMs() <= deadline;
+    };
     int stable = 0;
-    for (int waited = 0; waited < kSettleBudgetMs; waited += kPollMs) {
+    while (remainingMs() > 0) {
         const bool up =
-            sp.run({"adb", "-s", target, "get-state"}, {}, log).out.trimmed()
-                == QLatin1String("device")
-            && sp.run({"adb", "-s", target, "shell", "getprop", "sys.boot_completed"}, {}, log)
-                       .out.trimmed()
-                   == QLatin1String("1");
+            adbSays({"adb", "-s", target, "get-state"}, QLatin1String("device"))
+            && adbSays({"adb", "-s", target, "shell", "getprop", "sys.boot_completed"},
+                       QLatin1String("1"));
         if (up) {
             stable += kPollMs;
             if (stable >= kSettleHoldMs) break;
         } else {
             stable = 0;
-            sp.run({"adb", "connect", target}, {}, log);  // the outage drops the link
+            const int connectMs = qMin(kAdbCallMs, remainingMs());
+            if (connectMs <= 0) break;
+            sp.runTimed({"adb", "connect", target}, connectMs, log);
         }
-        sp.waitMs(kPollMs);
+        pause();
     }
     return QStringLiteral("first-boot modules held the hand-off %1s%2")
         .arg(held / 1000)

@@ -9,6 +9,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- On first boot, a stalled Docker, SSH or adb command can no longer leave the
+  mirror waiting indefinitely for module setup. Connect now requires three
+  successful checks in a row to confirm that adb has recovered.
 - OpenSSH 10.1 and newer print a warning when a remote host has no post-quantum key exchange.
   Remora no longer takes that warning for an answer. The workspace warns you again when a remote
   build host is short of disk space. If Docker or SSH fails on a remote host, the workspace and
