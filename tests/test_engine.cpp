@@ -169,6 +169,7 @@ public:
     QString playInstallOut;
     int playInstallRc = 0;
     bool containerHasC2 = true;     // smart connect: container was booted with the c2 boot arg
+    bool containerOverlayfs = true;
     // The canned container's fps boot arg. Defaults to 60 because the RESOLVER defaults fps to
     // 60 (a17-30hz fix) — a current container carries it, so the whole-set compare
     // (bd remora-wlun) reads the default canned container as current. nullopt or another value
@@ -454,12 +455,14 @@ public:
                                              "androidboot.remora_width=3760\n"
                                              "androidboot.remora_height=1992\n"
                                              "androidboot.remora_dpi=320\n"
-                                             "androidboot.use_remora_overlayfs=1\n"
-                                             "%3%4%5"
-                                             "binds=%6\n"
-                                             "devs=%7\n"
-                                             "nets=%8\n%9")
+                                             "%3%4%5%6"
+                                             "binds=%7\n"
+                                             "devs=%8\n"
+                                             "nets=%9\n%10")
                                   .arg(smartImageId(), probeGpuMode,
+                                       containerOverlayfs
+                                           ? QStringLiteral("androidboot.use_remora_overlayfs=1\n")
+                                           : QString(),
                                        containerHasC2
                                            ? QStringLiteral("androidboot.use_remora_c2=1\n")
                                            : QString(),
@@ -5439,6 +5442,64 @@ exit "$CPU_RC"
         QVERIFY(!seen.sameName);
     }
 
+    void macvlanDoesNotClaimHostAdbPort_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<bool>("pinned");
+        QTest::addColumn<bool>("claimsPort");
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = backend == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "pinned") << backend << QStringLiteral("macvlan") << true << false;
+            QTest::newRow(prefix + "automatic") << backend << QStringLiteral("macvlan") << false << false;
+            QTest::newRow(prefix + "bridge") << backend << QStringLiteral("bridge") << false << true;
+            QTest::newRow(prefix + "unset") << backend << QString{} << false << true;
+        }
+    }
+
+    void macvlanDoesNotClaimHostAdbPort() {
+        QFETCH(Backend, backend);
+        QFETCH(QString, mode);
+        QFETCH(bool, pinned);
+        QFETCH(bool, claimsPort);
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("second");
+        cfg.backend.hostAdbPort = 5555;
+        cfg.backend.dataDir = QStringLiteral("/srv/profiles/second");
+        cfg.input.cameraDevices = QStringList{QStringLiteral("/dev/video0")};
+        if (!mode.isEmpty()) cfg.network.networkMode = mode;
+        if (pinned) cfg.network.macvlanIp = QStringLiteral("192.0.2.77");
+        const auto rc = resolve(cfg, backend);
+        QCOMPARE(rc.hostAdbPort, 5555);
+        QCOMPARE(rc.macvlanIp.has_value(), pinned);
+
+        ClusterState state;
+        const bool remote = backend == Backend::Remote;
+        auto &running = remote ? state.guest.emplace() : state.local;
+        ContainerFacts holder{QStringLiteral("first"), {QStringLiteral("5555")}, {}, {}};
+        const auto check = [&](const QString &reason, bool sameName = false) {
+            running = {holder};
+            const auto conflict = conflictFor(state, rc.backend, rc);
+            QCOMPARE(conflict.has_value(), !reason.isEmpty());
+            if (conflict) {
+                QCOMPARE(conflict->reason, reason);
+                QCOMPARE(conflict->holder, holder.name);
+                QCOMPARE(conflict->sameName, sameName);
+            }
+        };
+        if (claimsPort) {
+            check(QStringLiteral("the host adb port 5555"));
+            return;
+        }
+        check(QString{});
+        holder.bindSources = {rc.dataDir};
+        check(QStringLiteral("the data dir /srv/profiles/second"));
+        holder.bindSources.clear();
+        holder.devices = {QStringLiteral("/dev/video0")};
+        check(QStringLiteral("the device /dev/video0"));
+        holder.name = rc.containerName;
+        check(QStringLiteral("the same container name"), true);
+    }
+
     // The collision that corrupts rather than merely fails: two Android instances writing one /data.
     void sameDataDirIsAConflictEvenWithDifferentNames() {
         SKIP_ON_WINDOWS(kBareHost);
@@ -7699,6 +7760,95 @@ exit "$CPU_RC"
         RecordingSink sink;
         QVERIFY(smartRun(Backend::Remote, withGuest(cfg), sink, sp));
         QVERIFY(hasCall(sp, "docker run"));
+    }
+
+    void smartConnectMatchesWholeBindRecords_data() {
+        QTest::addColumn<QStringList>("shares");
+        QTest::addColumn<QStringList>("apps");
+        QTest::addColumn<QString>("binds");
+        QTest::addColumn<QStringList>("newBinds");  // empty means reconnect
+        QTest::addColumn<bool>("overlay");
+        QTest::addColumn<QString>("extraArg");
+        const auto row = [](const char *name, const QStringList &shares, const QStringList &apps,
+                            const QString &binds, const QStringList &newBinds = {},
+                            bool overlay = true, const QString &extraArg = {}) {
+            QTest::newRow(name) << shares << apps << binds << newBinds << overlay << extraArg;
+        };
+
+        const QStringList share{QStringLiteral("/srv/in:Photos")};
+        const QStringList app{QStringLiteral("/apps/Tools")};
+        const QString photos = QStringLiteral("/srv/in:/remora/share/Photos");
+        const QString direct = QStringLiteral("/srv/in:/data/media/0/Photos");
+        const QString tools = QStringLiteral("/apps/Tools:/system/system_ext/app/Tools:ro");
+        row("shorter-share-alias", share, {}, photos + "-old", {photos});
+        row("longer-share-source", share, {}, "/mnt" + photos, {photos});
+        row("moved-companion-app", {}, app, "/opt" + tools, {tools});
+        row("shorter-direct-alias", share, {}, direct + "-old", {direct}, false);
+        row("extra-app-option", {}, app, tools + ",z", {tools});
+        row("missing-app-option", {}, app, tools.chopped(3), {tools});
+        row("duplicate-share", share, {}, photos + '\n' + photos, {photos});
+        row("split-record", share, {}, "/srv/in:/remora/share/Pho\ntos", {photos});
+        row("bind-only-in-boot-arg", share, {}, "/other:/data", {photos}, true,
+            "debug.binds=" + photos);
+        row("missing-share", share, {}, {}, {photos});
+
+        row("no-binds", {}, {}, {});
+        row("overlay", share, {}, photos);
+        row("direct", share, {}, direct, {}, false);
+        row("reordered", {"/srv/in:Photos", "/srv/music"}, app,
+            tools + "\n/srv/music:/remora/share/music\n" + photos);
+        row("unrelated-mounts", share, app,
+            "/remora/share/cache:/cache\n" + photos + "\n/srv/data:/data\n" + tools +
+                "\n/other:/system/system_ext/app-backup/Tools:ro");
+        row("explicit-names", share, {"/apps/bin:Tools"},
+            photos + "\n/apps/bin:/system/system_ext/app/Tools:ro");
+        row("devs-in-source", {"/srv/devs=in:Photos"}, app,
+            "/srv/devs=in:/remora/share/Photos\n" + tools);
+        row("binds-in-source", {"/srv/binds=in:Photos"}, app,
+            "/srv/binds=in:/remora/share/Photos\n" + tools);
+        row("labels-in-boot-arg", share, {}, photos, {}, true, "debug.binds=old/devs=none");
+    }
+
+    void smartConnectMatchesWholeBindRecords() {
+        QFETCH(QStringList, shares);
+        QFETCH(QStringList, apps);
+        QFETCH(QString, binds);
+        QFETCH(QStringList, newBinds);
+        QFETCH(bool, overlay);
+        QFETCH(QString, extraArg);
+        auto cfg = withGuest();
+        cfg.integration.sharedFolders = shares;
+        cfg.integration.companionApps = apps;
+        cfg.advanced.useOverlayfs = overlay;
+        const auto rc = resolve(cfg, Backend::Remote);
+        FakeSpawner sp;
+        sp.probeGpuMode = QStringLiteral("guest");
+        sp.guestPs = rc.containerName + '\n';
+        sp.containerOverlayfs = overlay;
+        sp.containerExtraBootArgs = extraArg;
+        sp.containerBinds = binds;
+        if (binds.isEmpty()) {
+            // An empty range prints no separator between the two labels.
+            const QString out = QStringLiteral("true %1 c2=%2\nbinds=devs=\nnets=bridge= \n%1")
+                                    .arg(smartImageId(), buildBootArgs(rc).join(QLatin1Char('\n')));
+            sp.smartInspectResult = ProcResult{0, out, {}};
+        }
+        RecordingSink sink;
+        QVERIFY(smartRun(Backend::Remote, cfg, sink, sp));
+        const auto runs = sp.calls.filter(QStringLiteral("docker run "));
+        if (newBinds.isEmpty()) {
+            QVERIFY(!hasCall(sp, "docker rm"));
+            QVERIFY(runs.isEmpty());
+        } else {
+            QVERIFY(hasCall(sp, "docker rm -f " + rc.containerName));
+            QCOMPARE(runs.size(), 1);
+            const QStringList argv = runs.first().split(QLatin1Char(' '));
+            for (const QString &bind : newBinds) {
+                const auto i = argv.indexOf(bind);
+                QVERIFY2(i > 0 && argv.at(i - 1) == QLatin1String("-v"), qPrintable(bind));
+            }
+        }
+        QVERIFY(hasCall(sp, "mirror -s"));
     }
 
     // androidboot.remora_fps is baked at docker run (first-write-wins ro. prop): a changed
@@ -11484,6 +11634,140 @@ esac
         const StatusReport unknown = probeStatus(Backend::Bare, down);
         QVERIFY(!unknown.forwarder.fwdListening.has_value());
         QVERIFY(!unknown.forwarder.adbdListening.has_value());
+    }
+
+    void statusRejectsFailedCommandOutput_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("sshReply");
+        QTest::addColumn<bool>("sshOk");
+        QTest::addColumn<QString>("missing");
+        QTest::addColumn<int>("queryRc");
+
+        const auto ssh = [](const char *name, const ProcResult &reply, bool ok = false) {
+            QTest::newRow(name) << Backend::Remote << reply << ok << QString() << 0;
+        };
+        ssh("ssh-disconnected", {255, "ok\n", {}});
+        ssh("ssh-timeout", {124, "ok\n", {}});
+        ssh("ssh-empty", {0, {}, {}});
+        ssh("ssh-stderr-only", {0, {}, "ok\n"});
+        ssh("ssh-partial", {0, "o", {}});
+        ssh("ssh-longer", {0, "okay\n", {}});
+        ssh("ssh-extra-line", {0, "ok\nextra\n", {}});
+        ssh("ssh-banner", {0, "banner\nok\n", {}});
+        ssh("ssh-padded", {0, "  ok\r\n", {}}, true);
+        ssh("remote-success", {0, "ok", {}}, true);
+        QTest::newRow("bare-success") << Backend::Bare << ProcResult{} << false << QString() << 0;
+
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const bool remote = b == Backend::Remote;
+            const QByteArray prefix = remote ? "remote-" : "bare-";
+            const auto query = [&](const char *field) {
+                // Exit zero with no output, then failures with the same output as the controls.
+                for (const int rc : {0, 1, 124, 255}) {
+                    const QByteArray suffix = rc == 0 ? "empty" : QByteArray::number(rc);
+                    QTest::newRow(prefix + field + "-" + suffix)
+                        << b << ProcResult{0, "ok\n", {}} << remote << QString::fromLatin1(field) << rc;
+                }
+            };
+            query("boot_completed");
+            query("gles");
+            query("adb_front_door");
+            if (remote) {
+                query("gpu_node");
+                query("gralloc");
+            }
+        }
+    }
+
+    void statusRejectsFailedCommandOutput() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, sshReply);
+        QFETCH(bool, sshOk);
+        QFETCH(QString, missing);
+        QFETCH(int, queryRc);
+
+        struct StatusSpawner : FakeSpawner {
+            QStringList sshCheck;
+            int checks = 0;
+            QString missing;
+            int queryRc = 0;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                const ProcResult result = FakeSpawner::run(argv, env, log);
+                // Let capabilities succeed even when the next SSH check loses the connection.
+                if (argv == sshCheck && ++checks == 1) return {0, "ok\n", {}};
+                const auto device = [&](const QString &key, const QString &out) {
+                    if (key != missing) return ProcResult{0, out, {}};
+                    return ProcResult{queryRc, queryRc == 0 ? QString() : out, {}};
+                };
+                const QString &cmd = calls.last();
+                if (cmd.contains("getprop sys.boot_completed")) return device("boot_completed", "1\n");
+                if (cmd.contains("dumpsys SurfaceFlinger"))
+                    return device("gles", "GLES: Mesa, llvmpipe, OpenGL ES 3.0\n");
+                if (cmd.contains("fwd_l=")) return device("adb_front_door", forwarderProbe);
+                if (cmd.contains("{{range .Args}}"))
+                    return device("gpu_node", "androidboot.remora_gpu_node=/dev/dri/renderD128\n");
+                if (cmd.contains("getprop ro.hardware.gralloc")) return device("gralloc", "gbm\n");
+                return result;
+            }
+        } sp;
+        const bool remote = backend == Backend::Remote;
+        const QString host = remote ? QStringLiteral("tester@guest.invalid") : QString();
+        sp.sshCheck = Spawner::sshArgv(host, "echo ok");
+        sp.sshProbeResult = sshReply;
+        sp.missing = missing;
+        sp.queryRc = queryRc;
+        if (remote) sp.guestPs = QStringLiteral("remora-remote running\n");
+        else sp.localPs = QStringLiteral("remora-bm running\n");
+
+        const StatusReport r = probeStatus(backend, sp, host);
+        const QJsonObject json = QJsonDocument::fromJson(statusToJson(r).toUtf8()).object();
+        const QJsonObject row = json.value(remote ? "remote" : "bare").toObject();
+        if (remote) {
+            QVERIFY(r.host.sshReachable.value_or(false));
+            QCOMPARE(r.remoteSshOk, sshOk);
+            QCOMPARE(row.value("ssh_ok"), QJsonValue(sshOk));
+            const QString calls = sp.calls.filter("ssh ").join('\n');
+            QCOMPARE(calls.contains("docker ps"), sshOk);
+            if (!sshOk) {
+                QVERIFY(!calls.contains("docker inspect"));
+                QVERIFY(!calls.contains("docker exec"));
+                return;
+            }
+        }
+
+        QVERIFY(remote ? r.remoteRunning : r.bareRunning);
+        QVERIFY(row.value("running").toBool());
+        const auto check = [&](const QString &key, const auto &datum, const auto &expected) {
+            if (missing == key) {
+                QVERIFY(!datum.has_value());
+                QVERIFY(!row.contains(key));
+            } else {
+                QCOMPARE(datum, std::optional(expected));
+                QCOMPARE(row.value(key), QJsonValue(expected));
+            }
+        };
+        check("boot_completed", remote ? r.remoteBoot : r.bareBoot, true);
+        check("gles", remote ? r.remoteGles : r.bareGles, QStringLiteral("GLES: Mesa, llvmpipe"));
+        if (remote) {
+            check("gpu_node", r.remoteGpuNode, QStringLiteral("/dev/dri/renderD128"));
+            check("gralloc", r.remoteGralloc, QStringLiteral("gbm"));
+        }
+        if (missing == QLatin1String("adb_front_door")) {
+            QVERIFY(!r.forwarder.fwdListening.has_value());
+            QVERIFY(!r.forwarder.adbdListening.has_value());
+            QVERIFY(!r.forwarder.service.has_value());
+            QVERIFY(!json.contains("adb_front_door"));
+        } else {
+            QVERIFY(r.forwarder.fwdListening.value_or(false));
+            QVERIFY(r.forwarder.adbdListening.value_or(false));
+            QCOMPARE(r.forwarder.service.value_or(QString()), QStringLiteral("running"));
+            const QJsonObject door = json.value("adb_front_door").toObject();
+            QVERIFY(door.value("forwarder_listening").toBool());
+            QVERIFY(door.value("adbd_listening").toBool());
+            QCOMPARE(door.value("service").toString(), QStringLiteral("running"));
+        }
     }
 
     // The same datum as the JSON consumers read it: the object is there, with real booleans, only
