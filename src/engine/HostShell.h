@@ -13,6 +13,7 @@ namespace remora {
 struct ShellResult {
     int rc;
     QString out;
+    QString err = {};  // runShellRc's stderr; the two below keep theirs in `out`, which is a log
 };
 
 // Why a blank host cannot run anything on Windows: every caller's payload is a POSIX sh snippet,
@@ -24,10 +25,24 @@ QString noLocalShellMessage();
 bool waitForProcess(QProcess &p, int timeoutMs);
 
 // `cmd` under sh on `host` (ssh, the command fed over stdin so the login shell never parses it)
-// or here. runShell returns stdout, empty on ANY failure; runShellRc returns the exit code and
-// the merged output, 127 when nothing could be started and 124 on a timeout.
+// or here. runShell returns stdout, empty on ANY failure; runShellRc returns the exit code and the
+// two channels apart: `out` is stdout alone, which is what a caller may parse, and `err` is stderr,
+// for diagnostics. ssh writes its own words there, and not only when it fails: from OpenSSH 10.1 on
+// a connection that works can carry a warning (remora-uguj). The rc is 127 when nothing could be
+// started, with the reason in `out`, 124 on a timeout and 128 on a crash.
 QString runShell(const QString &host, const QString &cmd, int timeoutMs = 120000);
 ShellResult runShellRc(const QString &host, const QString &cmd, int timeoutMs = 120000);
+
+// ssh's stderr without its warning that the key exchange is not post-quantum: lines that start with
+// "** ", advice about a connection that works and never the reason a command failed.
+QString withoutSshWarning(const QString &err);
+
+// The one line to show for a runShellRc that failed: ssh's own words when ssh is what failed (exit
+// 255), else the command's, which its 2>&1 puts on stdout; the other channel when that one is
+// silent, and "<what> exited <rc>" when both are. The lines of that channel are joined rather than
+// one picked, because the reason can be any of them: a login banner comes before "Permission
+// denied", and a jump host's "Could not resolve hostname" before "Connection closed".
+QString failureLine(const ShellResult &r, const QString &what);
 
 // One program run on `host` over ssh, or here when the host is blank — an ARGV, not a shell line,
 // so the local side needs no sh at all. The far side runs it under /bin/sh -c (Spawner::sshArgv),

@@ -256,8 +256,8 @@ DF=$(mktemp)
   # ro.hardware.<class> first and gpu_config.sh names gralloc, egl, hwcomposer and vulkan
   # explicitly in both GPU modes. On the failure path where gpu_config never ran, the fallback now
   # lands on gralloc.remora.so / hwcomposer.remora.so — our own modules — rather than on
-  # gralloc.default.so. The prebuilt composer keeps working when selected, because it is selected
-  # by name via ro.hardware.hwcomposer.
+  # gralloc.default.so. hwcomposer.remora.so is the only composer in the image: the closed prebuilt
+  # has left it, so any other name in ro.hardware.hwcomposer finds no library.
   #
   # Host-side this is already tolerated: Orchestrator's boot-arg staleness check drops
   # "hardware=" from the container side outright, so a pre-flip container does not churn.

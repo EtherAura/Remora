@@ -180,7 +180,8 @@ ProcResult sendWallpaper(const QString &target, const QStringList &command, cons
 bool appearanceMatches(const ProcResult &reply, const QString &digest, const QString &accent) {
     return field(reply, QStringLiteral("status")) == QLatin1String("ready")
            && (digest.isEmpty() || digest == field(reply, QStringLiteral("wallpaper")))
-           && (accent.isEmpty() || accent == field(reply, QStringLiteral("accent")));
+           && (accent.isEmpty()
+               || accent.compare(field(reply, QStringLiteral("accent")), Qt::CaseInsensitive) == 0);
 }
 
 QString appearanceResult(const ProcResult &reply, const QString &digest, const QString &accent) {
