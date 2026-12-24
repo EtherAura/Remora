@@ -353,6 +353,106 @@ private slots:
         QCOMPARE(clipboardAckRecord(7), hex("00000009" "02" "0000000000000007"));
     }
 
+    void sessionRefusedTruncationGolden_data() {
+        // The reason is cut to 0xFFFF = 65535 bytes, the most its u16 length can say. Each reason
+        // is `ascii` one-byte characters and then `tail`, of which `keptTail` survives.
+        QTest::addColumn<int>("ascii");
+        QTest::addColumn<QString>("tail");
+        QTest::addColumn<QByteArray>("keptTail");
+        QTest::addColumn<QByteArray>("lengthField");
+        // 65535 bytes: nothing to cut.
+        QTest::newRow("fits") << 65535 << QString() << QByteArray() << hex("ffff");
+        // 65534 + 2 = 65536 bytes: the cut falls between the two bytes of the last character,
+        // which goes whole and leaves 65534.
+        QTest::newRow("straddles") << 65534 << QStringLiteral("é") << QByteArray() << hex("fffe");
+        // 65533 + 2 + 1 = 65536 bytes: the two-byte character ends exactly at the cut and stays,
+        // 65533 + 2 = 65535; only the last byte goes.
+        QTest::newRow("ends at the cut")
+            << 65533 << QStringLiteral("éa") << hex("c3a9") << hex("ffff");
+    }
+
+    void sessionRefusedTruncationGolden() {
+        QFETCH(int, ascii);
+        QFETCH(QString, tail);
+        QFETCH(QByteArray, keptTail);
+        QFETCH(QByteArray, lengthField);
+
+        // u8 status, u32 0, u16 length: seven bytes, then the reason.
+        const QByteArray kept = QByteArray(ascii, 'a') + keptTail;
+        const QByteArray reply = sessionRefused(QString(ascii, QLatin1Char('a')) + tail);
+        QCOMPARE(reply.left(7), hex("01" "00000000") + lengthField);
+        QCOMPARE(reply.size(), 7 + kept.size());
+        QCOMPARE(reply.mid(7), kept);
+
+        int consumed = -1;
+        const auto r = parseSessionReply(reply, &consumed);
+        QVERIFY(r.has_value());
+        QCOMPARE(r->status, quint8(1));
+        QCOMPARE(r->reason, QString(ascii, QLatin1Char('a')) + QString::fromUtf8(keptTail));
+        QCOMPARE(consumed, reply.size());
+    }
+
+    void deviceTextTruncationGolden_data() {
+        // CLIPBOARD and NOTICE cut their text to 1 MiB - 1 = 1048575 bytes: with the type byte
+        // that is the control limit, and the size field, type byte plus body, says so. Each text
+        // is `ascii` one-byte characters and then `tail`, of which `keptTail` survives.
+        QTest::addColumn<int>("type");
+        QTest::addColumn<int>("ascii");
+        QTest::addColumn<QString>("tail");
+        QTest::addColumn<QByteArray>("keptTail");
+        QTest::addColumn<quint32>("size");
+        const QString smile = QStringLiteral("\U0001F600");  // four bytes
+        for (const auto &[name, kind] : {std::pair{"clipboard", DeviceRecord::Clipboard},
+                                         std::pair{"notice", DeviceRecord::Notice}}) {
+            const int type = int(kind);
+            // 1048575 bytes: nothing to cut, 1 + 1048575 = 1048576.
+            QTest::addRow("%s fits", name)
+                << type << 1048575 << QString() << QByteArray() << kControlRecordMax;
+            // One, two or three bytes of the last character lie before the cut. It goes whole each
+            // time, leaving the ASCII alone: the size is 1 + ascii.
+            QTest::addRow("%s straddles after 1", name)
+                << type << 1048574 << smile << QByteArray() << quint32(1048575);
+            QTest::addRow("%s straddles after 2", name)
+                << type << 1048573 << smile << QByteArray() << quint32(1048574);
+            QTest::addRow("%s straddles after 3", name)
+                << type << 1048572 << smile << QByteArray() << quint32(1048573);
+            // 1048571 + 4 = 1048575: the character ends exactly at the cut and stays; only the
+            // byte after it goes.
+            QTest::addRow("%s ends at the cut", name)
+                << type << 1048571 << smile + QLatin1Char('a') << hex("f09f9880")
+                << kControlRecordMax;
+        }
+    }
+
+    void deviceTextTruncationGolden() {
+        QFETCH(int, type);
+        QFETCH(int, ascii);
+        QFETCH(QString, tail);
+        QFETCH(QByteArray, keptTail);
+        QFETCH(quint32, size);
+
+        const bool notice = type == int(DeviceRecord::Notice);
+        const QString text = QString(ascii, QLatin1Char('a')) + tail;
+        const QByteArray kept = QByteArray(ascii, 'a') + keptTail;
+        const QByteArray sent = notice ? deviceNoticeRecord(text) : deviceClipboardRecord(text);
+        QCOMPARE(sent.size(), 5 + kept.size());
+        QCOMPARE(qFromBigEndian<quint32>(sent.constData()), size);
+        QCOMPARE(int(uchar(sent.at(4))), type);
+        QCOMPARE(sent.mid(5), kept);
+
+        // The client's parser takes it: at the limit, not over it.
+        DeviceMessageParser p;
+        p.feed(sent);
+        const auto m = p.next();
+        QVERIFY(!p.error());
+        QVERIFY(m.has_value());
+        QCOMPARE(int(m->type), type);
+        QCOMPARE(notice ? m->notice : m->clipboardText,
+                 QString(ascii, QLatin1Char('a')) + QString::fromUtf8(keptTail));
+        QVERIFY(!p.next().has_value());
+        QVERIFY(!p.error());
+    }
+
     void framePointMapping() {
         const FramePoint mid = framePoint({960, 540}, {1920, 1080});
         QCOMPARE(mid.x, 0.5f);
@@ -901,6 +1001,92 @@ private slots:
         QCOMPARE(agentSessionParams(o), (QStringList{"max_fps=59.94"}));
         o.maxFps = 30.0;
         QCOMPARE(agentSessionParams(o), (QStringList{"max_fps=30"}));
+    }
+
+    // The agent's reading of a session request, from bytes written by hand: role 0, u8 kind, u16
+    // length, then the option lines. Parsing only our own writer's output would let both drift.
+    void connectionRequestRefusesKindZero() {
+        // Kinds start at 1. The request is whole, so waiting for more would leave it hanging.
+        int consumed = -1;
+        QString error;
+        QVERIFY(!parseConnectionRequest(hex("00" "00" "0000"), &consumed, &error));
+        QCOMPARE(error, QStringLiteral("unknown session kind 0"));
+    }
+
+    void connectionRequestWaitsForItsHeader() {
+        // A header cut anywhere is an incomplete request, not a bad one: an error here would make
+        // the agent drop a client whose first bytes arrived split.
+        const QByteArray req = hex("00" "01" "0004" "613d620a");
+        for (int n = 1; n <= 3; ++n) {
+            int consumed = -1;
+            QString error;
+            const auto r = parseConnectionRequest(req.left(n), &consumed, &error);
+            QVERIFY2(!r, qPrintable(QStringLiteral("%1 bytes were accepted").arg(n)));
+            QVERIFY2(error.isEmpty(), qPrintable(QStringLiteral("%1 bytes: %2").arg(n).arg(error)));
+        }
+        // The same request whole is accepted, so what was missing above is only the rest of it.
+        int consumed = -1;
+        QString error;
+        QVERIFY(parseConnectionRequest(req, &consumed, &error));
+        QCOMPARE(consumed, 8);
+    }
+
+    void connectionRequestSkipsLinesWithoutAKey() {
+        // No '=' at all, then nothing before it: neither names an option, and neither stops the
+        // line after them from being read.
+        int consumed = -1;
+        QString error;
+        const auto r = parseConnectionRequest(
+            hex("00" "01" "0016") + "bare\n=1\nmax_size=1920\n", &consumed, &error);
+        QVERIFY(r);
+        QCOMPARE(r->options, (QHash<QString, QString>{{"max_size", "1920"}}));
+        QCOMPARE(consumed, 26);  // the skipped lines' bytes are still the request's
+    }
+
+    void connectionRequestKeepsARepeatedKeysLastValue() {
+        int consumed = -1;
+        QString error;
+        const auto r = parseConnectionRequest(
+            hex("00" "01" "001c") + "max_size=1920\nmax_size=1280\n", &consumed, &error);
+        QVERIFY(r);
+        QCOMPARE(r->options, (QHash<QString, QString>{{"max_size", "1280"}}));
+        QCOMPARE(consumed, 32);
+    }
+
+    void connectionRequestWithAnEmptyBlock() {
+        // Four bytes are a whole request when the length is zero.
+        int consumed = -1;
+        QString error;
+        const auto r = parseConnectionRequest(hex("00" "01" "0000"), &consumed, &error);
+        QVERIFY(r);
+        QCOMPARE(r->kind, SessionKind::Mirror);
+        QVERIFY(r->options.isEmpty());
+        QCOMPARE(consumed, 4);
+
+        // What follows is the control stream's, even when it reads like an option line.
+        consumed = -1;
+        error.clear();
+        const auto tail =
+            parseConnectionRequest(hex("00" "01" "0000" "613d620a"), &consumed, &error);
+        QVERIFY(tail);
+        QVERIFY(tail->options.isEmpty());
+        QCOMPARE(consumed, 4);
+    }
+
+    void autoNewDisplayReachesTheAgentAsAnEmptyValue() {
+        // "Any size you like" is the key with nothing after the '=': the agent has to see the key,
+        // and must not see the word "auto", which is no size.
+        ServerOptions o;
+        o.newDisplay = QStringLiteral("auto");
+        const QByteArray req = agentSessionRequest(SessionKind::NewDisplay, agentSessionParams(o));
+        int consumed = -1;
+        QString error;
+        const auto r = parseConnectionRequest(req, &consumed, &error);
+        QVERIFY(r);
+        QCOMPARE(r->kind, SessionKind::NewDisplay);
+        QVERIFY(r->options.contains(QStringLiteral("new_display")));
+        QCOMPARE(r->options.value(QStringLiteral("new_display")), QString());
+        QCOMPARE(consumed, req.size());
     }
 
     void agentSessionReplyParsing() {

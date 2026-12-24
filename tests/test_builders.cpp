@@ -2384,6 +2384,71 @@ private slots:
         QCOMPARE(argv.count(QStringLiteral("androidboot.remora_dpi=240")), qsizetype(1));
     }
 
+    // bd remora-iqgx — the mirror block's turn. bareCfg() sets the bit rate by hand, so the golden
+    // mirror vector never reads what resolve() picks for a blank profile, nor whether a pinned
+    // value survives it. Distinct override values catch a field picked from its neighbour.
+    void resolverBakesMirrorDefaultsAndOverrides() {
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const ResolvedConfig r = resolve(RemoraConfig{}, b);
+            QCOMPARE(r.videoBitRate, QStringLiteral("30M"));
+            QCOMPARE(r.maxSize, 0);
+            QVERIFY(!r.windowFullscreen);
+            QVERIFY(!r.fullscreenSeparateDisplay);
+            QVERIFY(!r.desktopNewWindow);
+            QVERIFY(!r.windowWidth.has_value());
+            QVERIFY(!r.windowHeight.has_value());
+            QVERIFY(!r.windowX.has_value());
+            QVERIFY(!r.windowY.has_value());
+            QVERIFY(!r.fullscreenDisplay.has_value());
+            QVERIFY(!r.fullscreenApp.has_value());
+        }
+        const QStringList argv =
+            buildMirrorArgv(resolve(RemoraConfig{}, Backend::Bare), "localhost:5555").second;
+        QVERIFY(argv.contains(QStringLiteral("--max-size=0")));
+        QVERIFY(argv.contains(QStringLiteral("--video-bit-rate=30M")));
+
+        RemoraConfig c;
+        c.mirror.videoBitRate = QStringLiteral("8M");
+        c.mirror.maxSize = 1920;
+        c.mirror.windowWidth = 1001;
+        c.mirror.windowHeight = 1002;
+        c.mirror.windowX = -1920;  // left of the primary monitor
+        c.mirror.windowY = 1003;
+        c.mirror.windowFullscreen = true;
+        c.mirror.fullscreenSeparateDisplay = true;
+        c.mirror.fullscreenDisplay = QStringLiteral("1280x720/160");
+        c.mirror.fullscreenApp = QStringLiteral("com.example.app");
+        c.mirror.desktopNewWindow = true;
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const ResolvedConfig r = resolve(c, b);
+            QCOMPARE(r.videoBitRate, QStringLiteral("8M"));
+            QCOMPARE(r.maxSize, 1920);
+            QCOMPARE(r.windowWidth, std::optional<int>(1001));
+            QCOMPARE(r.windowHeight, std::optional<int>(1002));
+            QCOMPARE(r.windowX, std::optional<int>(-1920));
+            QCOMPARE(r.windowY, std::optional<int>(1003));
+            QVERIFY(r.windowFullscreen);
+            QVERIFY(r.fullscreenSeparateDisplay);
+            QCOMPARE(r.fullscreenDisplay, std::optional<QString>(QStringLiteral("1280x720/160")));
+            QCOMPARE(r.fullscreenApp, std::optional<QString>(QStringLiteral("com.example.app")));
+            QVERIFY(r.desktopNewWindow);
+        }
+
+        // Three switches that are all on cannot show a swap, so each is also pinned alone.
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            for (int on = 0; on < 3; ++on) {
+                RemoraConfig one;
+                if (on == 0) one.mirror.windowFullscreen = true;
+                if (on == 1) one.mirror.fullscreenSeparateDisplay = true;
+                if (on == 2) one.mirror.desktopNewWindow = true;
+                const ResolvedConfig r = resolve(one, b);
+                QCOMPARE(r.windowFullscreen, on == 0);
+                QCOMPARE(r.fullscreenSeparateDisplay, on == 1);
+                QCOMPARE(r.desktopNewWindow, on == 2);
+            }
+        }
+    }
+
     // bd remora-4ei.57 — the bare backend used to hardcode gpuNode = nullopt, so gpu_mode=host
     // half-applied: host mode was emitted with no node and no /dev/dri, which leaves the image's
     // gpu_config.sh unable to find a node (its auto-scan case list has no xe entry) and silently
@@ -4268,6 +4333,142 @@ private slots:
         QVERIFY2(faults.isEmpty(), qPrintable(faults.join(QLatin1Char('\n'))));
     }
 
+    // lineage.mk's LINEAGE_BUILD takes effect only because remora_x86_64.mk inherits remora.mk
+    // (which inherits lineage.mk) BEFORE vendor/lineage/config/common.mk, whose version.mk reads
+    // it; moved, the version suffix silently empties. Its WITH_ADB_INSECURE keeps common.mk from
+    // emitting a second ro.adb.secure, a hard build.prop error hours into a build. Nothing else
+    // reads these makefiles offline, and splitting remora.mk is exactly the edit that breaks them.
+    // Read from the SOURCE tree: these files are staged into the build, never installed.
+    void deviceTreeKeepsTheLineageInheritOrder() {
+        const QString dir = sourcePath(QStringLiteral("vendor/source-build/device-remora"));
+        using MkLines = QList<QPair<int, QString>>;
+        // The logical lines that say something, each with its first physical line (1-based). As
+        // make reads it: backslash continuations join first, then a '#' comments out the rest.
+        // Trailing blanks are kept, because make keeps them in a variable's value.
+        const auto parseMk = [](const QString &text) {
+            static const QRegularExpression lead(QStringLiteral("^\\s+"));
+            MkLines out;
+            QString logical;
+            int first = 0;
+            const QStringList lines = text.split(QLatin1Char('\n'));
+            for (int i = 0; i < lines.size(); ++i) {
+                QString t = lines.at(i);
+                if (t.endsWith(QLatin1Char('\r'))) t.chop(1);
+                if (logical.isEmpty()) first = i + 1;
+                const bool more = t.endsWith(QLatin1Char('\\'));
+                logical += more ? t.chopped(1).trimmed() + QLatin1Char(' ') : t;
+                if (more && i + 1 < lines.size()) continue;
+                logical = logical.section(QLatin1Char('#'), 0, 0).remove(lead);
+                if (!logical.isEmpty()) out.append({first, logical});
+                logical.clear();
+            }
+            return out;
+        };
+        const auto readMk = [&](const QString &name, MkLines &out) {
+            QFile f(dir + QLatin1Char('/') + name);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+            out = parseMk(QString::fromUtf8(f.readAll()));
+            return true;
+        };
+        // First line inheriting exactly `path` (a longer path containing it does not count).
+        const auto inheritLine = [](const MkLines &mk, const QString &path) {
+            const QRegularExpression re(
+                QStringLiteral("^\\$\\(call\\s+inherit-product(-if-exists)?\\s*,\\s*%1\\s*\\)")
+                    .arg(QRegularExpression::escape(path)));
+            for (const auto &l : mk)
+                if (re.match(l.second).hasMatch()) return l.first;
+            return -1;
+        };
+        // Whether `var` ends up as `var := value`, exactly. The LAST assignment decides, so a later
+        // reassignment is caught too.
+        const auto endsAs = [](const MkLines &mk, const QString &var, const QString &value) {
+            const QRegularExpression assign(
+                QStringLiteral("^(export\\s+|override\\s+)?%1\\s*[:?+]*=").arg(var));
+            const QRegularExpression wanted(QStringLiteral("^%1\\s*:=\\s*%2$").arg(var, value));
+            QString last;
+            for (const auto &l : mk)
+                if (assign.match(l.second).hasMatch()) last = l.second;
+            return wanted.match(last).hasMatch();
+        };
+        const QString kRemoraMk = QStringLiteral("$(LOCAL_PATH)/remora.mk");
+        const QString kCommonMk = QStringLiteral("vendor/lineage/config/common.mk");
+        const QString kBuild = QStringLiteral("LINEAGE_BUILD");
+        const QString kProduct = QStringLiteral("remora_x86_64");
+        const QString kAdb = QStringLiteral("WITH_ADB_INSECURE");
+        const QString kTrue = QStringLiteral("true");
+
+        // The matchers themselves, on the forms an edit really leaves behind.
+        QCOMPARE(inheritLine(parseMk(QStringLiteral(
+                                 "  # $(call inherit-product, $(LOCAL_PATH)/remora.mk)\n"
+                                 "# a comment ending in a backslash \\\n"
+                                 "$(call inherit-product, $(LOCAL_PATH)/remora.mk)\n"
+                                 "PRODUCT_PACKAGES += a_pkg \\\n"
+                                 "$(call inherit-product, $(LOCAL_PATH)/remora.mk)\n"
+                                 "$(call inherit-product, $(LOCAL_PATH)/remora.mk.orig)\n"
+                                 "$(call inherit-product, foo/$(LOCAL_PATH)/remora.mk)\n"
+                                 "\n"
+                                 "\t$(call inherit-product-if-exists , \\\r\n"
+                                 "    $(LOCAL_PATH)/remora.mk ) # why\r\n"
+                                 "$(call inherit-product, $(LOCAL_PATH)/remora.mk)\n")),
+                             kRemoraMk),
+                 9);
+        QCOMPARE(inheritLine(parseMk(QString()), kRemoraMk), -1);
+        for (const char *good : {"WITH_ADB_INSECURE := true\n", "WITH_ADB_INSECURE:=true# keep\r\n",
+                                 "WITH_ADB_INSECURE :=\nWITH_ADB_INSECURE := \\\n    true"})
+            QVERIFY2(endsAs(parseMk(QString::fromLatin1(good)), kAdb, kTrue), good);
+        for (const char *bad :
+             {"", "# WITH_ADB_INSECURE := true\n", "WITH_ADB_INSECURE_X := true\n",
+              "WITH_ADB_INSECURE :=\n", "WITH_ADB_INSECURE := true\nWITH_ADB_INSECURE :=\n",
+              "WITH_ADB_INSECURE := true\nWITH_ADB_INSECURE += x\n", "WITH_ADB_INSECURE := truex\n",
+              "WITH_ADB_INSECURE := true # the blank before this comment stays in the value\n",
+              "PRODUCT_PACKAGES += a_pkg \\\nWITH_ADB_INSECURE := true\n"})
+            QVERIFY2(!endsAs(parseMk(QString::fromLatin1(bad)), kAdb, kTrue), bad);
+        QVERIFY(!endsAs(parseMk(QStringLiteral("LINEAGE_BUILD := remora_x86_64_tv\n")), kBuild,
+                        kProduct));
+
+        // The real files.
+        MkLines product, remora, lineage;
+        QVERIFY2(readMk(QStringLiteral("remora_x86_64.mk"), product),
+                 qPrintable(QStringLiteral("cannot read remora_x86_64.mk in ") + dir));
+        QVERIFY2(readMk(QStringLiteral("remora.mk"), remora),
+                 qPrintable(QStringLiteral("cannot read remora.mk in ") + dir));
+        QVERIFY2(readMk(QStringLiteral("lineage.mk"), lineage),
+                 qPrintable(QStringLiteral("cannot read lineage.mk in ") + dir));
+
+        const int remoraAt = inheritLine(product, kRemoraMk);
+        const int commonAt = inheritLine(product, kCommonMk);
+        QVERIFY2(remoraAt > 0,
+                 "remora_x86_64.mk no longer inherits $(LOCAL_PATH)/remora.mk: lineage.mk (and its "
+                 "LINEAGE_BUILD) is never read, so the LineageOS version suffix is empty (see the "
+                 "LINEAGE_BUILD comment in lineage.mk)");
+        QVERIFY2(commonAt > 0,
+                 "remora_x86_64.mk no longer inherits vendor/lineage/config/common.mk, the inherit "
+                 "lineage.mk's LINEAGE_BUILD comment says it must precede");
+        QVERIFY2(remoraAt < commonAt,
+                 qPrintable(QStringLiteral(
+                                "remora_x86_64.mk inherits vendor/lineage/config/common.mk (line %1) "
+                                "before $(LOCAL_PATH)/remora.mk (line %2): version.mk runs before "
+                                "LINEAGE_BUILD is set and the version suffix silently empties "
+                                "(lineage.mk: \"Move either inherit and this silently reverts to an "
+                                "empty suffix\")")
+                                .arg(commonAt)
+                                .arg(remoraAt)));
+        QVERIFY2(inheritLine(remora, QStringLiteral("$(LOCAL_PATH)/lineage.mk")) > 0,
+                 "remora.mk no longer inherits $(LOCAL_PATH)/lineage.mk: LINEAGE_BUILD is never "
+                 "set, so the version suffix silently empties, and WITH_ADB_INSECURE is unset, so "
+                 "build.prop generation fails hours into a build (see the LINEAGE_BUILD and "
+                 "WITH_ADB_INSECURE comments in lineage.mk)");
+        QVERIFY2(endsAs(lineage, kBuild, kProduct),
+                 "lineage.mk no longer ends with exactly LINEAGE_BUILD := remora_x86_64: the lunch "
+                 "target is not lineage_-prefixed, so the version suffix silently empties "
+                 "(lineage.mk: \"it comes out EMPTY ... Set it explicitly\")");
+        QVERIFY2(endsAs(lineage, kAdb, kTrue),
+                 "lineage.mk no longer ends with exactly WITH_ADB_INSECURE := true: common.mk then "
+                 "emits a second ro.adb.secure, a hard build.prop error hours into a build "
+                 "(lineage.mk: \"leaving this unset does not merely make adb awkward — it fails the "
+                 "build\")");
+    }
+
     // Every patch file the registry NAMES must exist. A missing one does not fail loudly: the
     // apply loop reports "can't open patch ... No such file or directory" and then SKIPS THE WHOLE
     // ENTRY, hard-resetting the tree — so one stale filename silently discards every OTHER patch in
@@ -4751,6 +4952,106 @@ private slots:
                      qPrintable(QStringLiteral("the README's tolerant paragraph does not name %1")
                                     .arg(named)));
         }
+    }
+
+    // The patches are hand-edited, and a hunk whose @@ -a,b +c,d @@ counts no longer match its
+    // body is otherwise caught only by git am inside the image build, hours in. Every hunk under
+    // both roots is walked: context (an empty line is context) and minus lines make the old
+    // count, context and plus lines the new one, '\ No newline' lines count for neither, and an
+    // omitted count is 1. A hunk ends when both counts are used up; the line after it must not be
+    // one more body line (the format-patch signature '-- ' is not one). Each root must yield a
+    // hunk, so an empty walk cannot pass; every bad hunk is reported with its file and header.
+    void everyPatchHunkHeaderMatchesItsBody() {
+        const QString vendor = sourcePath(QStringLiteral("vendor")) + QLatin1Char('/');
+        static const QRegularExpression header(
+            QStringLiteral("^@@ -\\d+(?:,(\\d+))? \\+\\d+(?:,(\\d+))? @@"));
+        const auto isBody = [](const QString &l) {
+            return l.isEmpty() || l.startsWith(QLatin1Char(' ')) || l.startsWith(QLatin1Char('+')) ||
+                   (l.startsWith(QLatin1Char('-')) && l != QStringLiteral("-- "));
+        };
+        QStringList bad;
+        for (const QString &root : {QStringLiteral("source-patches"),
+                                    QStringLiteral("source-build/container-patches")}) {
+            QVERIFY2(QFileInfo(vendor + root).isDir(),
+                     qPrintable(QStringLiteral("not a directory: ") + vendor + root));
+            int hunks = 0;
+            QDirIterator it(vendor + root, {QStringLiteral("*.patch")}, QDir::Files,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                QFile f(it.next());
+                const QString rel = QDir(vendor).relativeFilePath(f.fileName());
+                QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(f.fileName()));
+                QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+                // What follows the final newline is not a line: counted as empty context, it would
+                // stand in for one missing from the file's last hunk.
+                if (lines.last().isEmpty()) lines.removeLast();
+                for (qsizetype i = 0; i < lines.size(); ++i) {
+                    if (!lines[i].startsWith(QStringLiteral("@@ "))) continue;
+                    const QString hdr = lines[i];
+                    const QRegularExpressionMatch m = header.match(hdr);
+                    if (!m.hasMatch()) {
+                        bad << rel + QStringLiteral(": malformed hunk header ") + hdr;
+                        continue;
+                    }
+                    ++hunks;
+                    const int wantOld = m.captured(1).isEmpty() ? 1 : m.captured(1).toInt();
+                    const int wantNew = m.captured(2).isEmpty() ? 1 : m.captured(2).toInt();
+                    int oldN = 0, newN = 0;
+                    QString why;
+                    qsizetype j = i + 1;
+                    while (oldN < wantOld || newN < wantNew) {
+                        if (j >= lines.size()) {
+                            why = QStringLiteral("end of file");
+                            break;
+                        }
+                        const QString &l = lines[j];
+                        if (l.startsWith(QLatin1Char('\\'))) {
+                            ++j;
+                            continue;
+                        }
+                        if (l.startsWith(QStringLiteral("diff ")) || l.startsWith(QStringLiteral("@@ ")) ||
+                            !isBody(l)) {
+                            why = QStringLiteral("body ends at '%1'").arg(l.left(60));
+                            break;
+                        }
+                        if (l.startsWith(QLatin1Char('-'))) {
+                            ++oldN;
+                        } else if (l.startsWith(QLatin1Char('+'))) {
+                            ++newN;
+                        } else {
+                            ++oldN;
+                            ++newN;
+                        }
+                        ++j;
+                    }
+                    if (why.isEmpty() && (oldN != wantOld || newN != wantNew))
+                        why = QStringLiteral("body overruns a count");
+                    if (why.isEmpty()) {
+                        while (j < lines.size() && lines[j].startsWith(QLatin1Char('\\'))) ++j;
+                        // Blank lines are allowed after a file's last hunk, before the next diff or
+                        // mail or at end of file; any other body line, or a blank one before the
+                        // next hunk (which git apply refuses), means the header undercounts.
+                        qsizetype k = j;
+                        while (k < lines.size() && lines[k].isEmpty()) ++k;
+                        const bool trailingBlanks =
+                            k > j && (k >= lines.size() ||
+                                      (!isBody(lines[k]) && !lines[k].startsWith(QStringLiteral("@@ "))));
+                        if (j < lines.size() && isBody(lines[j]) && !trailingBlanks &&
+                            !(lines[j].startsWith(QStringLiteral("--- ")) && j + 1 < lines.size() &&
+                              lines[j + 1].startsWith(QStringLiteral("+++ "))))
+                            why = QStringLiteral("one more body line follows: '%1'")
+                                      .arg(lines[j].left(60));
+                    }
+                    if (!why.isEmpty())
+                        bad << QStringLiteral("%1: %2 has -%3 +%4 lines (%5)")
+                                   .arg(rel, hdr).arg(oldN).arg(newN).arg(why);
+                }
+            }
+            QVERIFY2(hunks > 0, qPrintable(QStringLiteral("no hunk in any *.patch under ") + root));
+            qInfo("%s: %d hunks", qPrintable(root), hunks);
+        }
+        QVERIFY2(bad.isEmpty(), qPrintable(QStringLiteral("hunk counts do not match their bodies:\n") +
+                                           bad.join(QLatin1Char('\n'))));
     }
 
     // Every emitted command must be a BALANCED shell compound. The guards here nest several
@@ -6557,6 +6858,53 @@ printf '%s\n' abc123
         const QStringList unset = buildDockerRunArgv(bareCfg());
         for (const QString &tok : unset)
             QVERIFY2(!tok.startsWith(QStringLiteral("androidboot.remora_fps=")), qPrintable(tok));
+    }
+
+    // The proxy boot args ipconfigstore reads (ro.boot.remora_net_proxy_*): host and port are
+    // emitted only under a type, and each only when set. The whole remora_net_proxy_ family is
+    // compared, so a token added, dropped, renamed or reordered fails here (bd remora-toe1).
+    void proxyBootArgs_data() {
+        QTest::addColumn<std::optional<QString>>("type");
+        QTest::addColumn<std::optional<QString>>("host");
+        QTest::addColumn<std::optional<int>>("port");
+        QTest::addColumn<QStringList>("expected");
+        const QString t = QStringLiteral("androidboot.remora_net_proxy_type=");
+        const QString h = QStringLiteral("androidboot.remora_net_proxy_host=");
+        const QString p = QStringLiteral("androidboot.remora_net_proxy_port=");
+        QTest::newRow("static with host and port")
+            << std::optional<QString>(QStringLiteral("static"))
+            << std::optional<QString>(QStringLiteral("proxy.example")) << std::optional<int>(3128)
+            << QStringList{t + "static", h + "proxy.example", p + "3128"};
+        QTest::newRow("static without host")
+            << std::optional<QString>(QStringLiteral("static")) << std::optional<QString>()
+            << std::optional<int>(3128) << QStringList{t + "static", p + "3128"};
+        QTest::newRow("none alone")
+            << std::optional<QString>(QStringLiteral("none")) << std::optional<QString>()
+            << std::optional<int>() << QStringList{t + "none"};
+        QTest::newRow("no type, host and port set")
+            << std::optional<QString>() << std::optional<QString>(QStringLiteral("proxy.example"))
+            << std::optional<int>(3128) << QStringList{};
+    }
+
+    void proxyBootArgs() {
+        QFETCH(std::optional<QString>, type);
+        QFETCH(std::optional<QString>, host);
+        QFETCH(std::optional<int>, port);
+        QFETCH(QStringList, expected);
+        ResolvedConfig c = bareCfg();
+        c.proxyType = type;
+        c.proxyHost = host;
+        c.proxyPort = port;
+        const QStringList boot = buildBootArgs(c);
+        QStringList proxy;
+        for (const QString &arg : boot)
+            if (arg.contains(QStringLiteral("remora_net_proxy_")))
+                proxy << arg;
+        QCOMPARE(proxy, expected);
+        // …and they reach the container exactly as built: the docker argv's tail is buildBootArgs.
+        const QStringList argv = buildDockerRunArgv(c);
+        for (const QString &arg : expected)
+            QVERIFY2(argv.contains(arg), qPrintable(arg));
     }
 
     // ── bd remora-4u4.2: per-profile identity, pinned at creation ──

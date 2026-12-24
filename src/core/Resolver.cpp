@@ -420,7 +420,8 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // Composer HAL: a straight pass-through with NO default (bd remora-emoe). Deliberately not
     // routed through applyHostGpu, which returns nothing in guest mode — gpu_config.sh selects the
     // composer in both modes, so tying it to the host-GPU path would make the option silently
-    // inert on SwiftShader. Unset stays unset so the image keeps choosing the proven prebuilt.
+    // inert on SwiftShader. Unset stays unset so the image picks, and it picks Remora's own HAL,
+    // the only composer installed.
     r.hwcomposer = g.hwcomposer;
     // Encoder frame cap (bd remora-rjh/mzw.1): at ≤60 fps stay unset — no --max-fps emitted, the
     // proven default. Above 60 the cap defaults ON at 60: a render rate over the encoder drain
