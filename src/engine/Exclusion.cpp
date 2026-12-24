@@ -129,7 +129,7 @@ std::optional<Conflict> conflictFor(const ClusterState &s, Backend backend,
     const QStringList exclusive = rc.cameraDevices;
 
     for (const ContainerFacts &c : running) {
-        if (c.hostPorts.contains(port))
+        if (rc.networkMode != QLatin1String("macvlan") && c.hostPorts.contains(port))
             return Conflict{c.name, QStringLiteral("the host adb port %1").arg(port), false};
         for (const QString &source : c.bindSources) {
             if (dataDir.isEmpty() || source.isEmpty()) continue;
