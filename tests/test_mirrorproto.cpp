@@ -1,8 +1,10 @@
 #include <QtTest>
 
 #include <QLockFile>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <climits>
 #include <limits>
 #include <optional>
@@ -901,6 +903,149 @@ private slots:
             other.unlock();
         }
         QVERIFY(canClaimTunnel(port));
+    }
+
+    void sweepHoldsClaimThroughRemove_data() {
+        QTest::addColumn<int>("listExit");
+        QTest::addColumn<int>("removeExit");
+        QTest::addColumn<bool>("locked");
+        QTest::addColumn<bool>("destroySession");
+        QTest::newRow("success") << 0 << 0 << false << false;
+        QTest::newRow("remove-failed") << 0 << 1 << false << false;
+        QTest::newRow("already-locked") << 0 << 0 << true << false;
+        QTest::newRow("list-failed") << 1 << 0 << false << false;
+        QTest::newRow("session-destroyed") << 0 << 0 << false << true;
+    }
+
+    void sweepHoldsClaimThroughRemove() {
+        SKIP_ON_WINDOWS("uses a shell script as a stand-in for adb");
+        QFETCH(int, listExit);
+        QFETCH(int, removeExit);
+        QFETCH(bool, locked);
+        QFETCH(bool, destroySession);
+        TunnelRuntime runtime;
+        QVERIFY(runtime.init());
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror adb-XXXXXX")));
+        QVERIFY(dir.isValid());
+
+        // Outside the range startAgent probes, so its own claim can never mask the sweep's.
+        const quint16 port = kTunnelPortLast + 1, next = port + 1;
+        QLockFile other(remora::mirrorTunnelLockPath(port));
+        other.setStaleLockTime(0);
+        if (locked) QVERIFY(other.tryLock(0));
+        const QString row = QStringLiteral("device tcp:%1 localabstract:remora_agent\n");
+        QString listing = row.arg(port);
+        if (destroySession) listing += row.arg(next);
+        const QByteArray script = QStringLiteral(R"sh(#!/bin/sh
+set -eu
+cd "${0%/adb}"
+case "$*" in
+    'forward --list')
+        echo 'device2 tcp:27184 localabstract:remora_agent'
+        printf '%s' '%1'
+        : > listed
+        exit %2 ;;
+    '-s device forward --no-rebind '*)
+        echo 'device offline' >&2
+        exit 1 ;;
+    *'--remove '*)
+        printf '%s\n' "$*" >> removals
+        : > "$5.started"
+        i=0
+        while [ ! -f "$5.release" ]; do
+            [ "$i" -lt 200 ] || exit 2
+            sleep 0.05
+            i=$((i + 1))
+        done
+        : > "$5.finished"
+        exit %3 ;;
+    *) exit 2 ;;
+esac
+)sh").arg(listing).arg(listExit).arg(removeExit).toUtf8();
+        QFile adb(dir.filePath(QStringLiteral("adb")));
+        QVERIFY(adb.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(adb.write(script), script.size());
+        QVERIFY(adb.flush());
+        adb.close();
+        QVERIFY(adb.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        const auto restore = qScopeGuard([wasSet = qEnvironmentVariableIsSet("PATH"),
+                                          path = qgetenv("PATH")] {
+            if (wasSet) qputenv("PATH", path);
+            else qunsetenv("PATH");
+        });
+        QVERIFY(qputenv("PATH", QFile::encodeName(dir.path()) + ":/bin:/usr/bin"));
+        QCOMPARE(QStandardPaths::findExecutable(QStringLiteral("adb")), adb.fileName());
+
+        const auto marker = [&](quint16 p, const char *name) {
+            return dir.filePath(QStringLiteral("tcp:%1.").arg(p) + QLatin1String(name));
+        };
+        const auto release = [&](quint16 p) {
+            return QFile(marker(p, "release")).open(QIODevice::WriteOnly | QIODevice::NewOnly);
+        };
+        auto *pool = QThreadPool::globalInstance();
+        // Even on an assertion failure, destroy the session, unblock adb and drain its workers
+        // before restoring PATH or removing either directory.
+        const auto drain = qScopeGuard([&, threads = pool->maxThreadCount()] {
+            release(port);
+            release(next);
+            pool->waitForDone();
+            pool->setMaxThreadCount(threads);
+            QCoreApplication::sendPostedEvents();
+        });
+        SessionOptions opts;
+        opts.serial = QStringLiteral("device");
+        auto session = std::make_unique<MirrorSession>(opts);
+        QSignalSpy started(session.get(), &MirrorSession::started);
+        session->startAsync();
+
+        // Finish the listing and any create before delivering their results. With one worker
+        // a second removal must stay queued while the first is blocked.
+        QVERIFY(pool->waitForDone(20000));
+        QVERIFY(QFile::exists(dir.filePath(QStringLiteral("listed"))));
+        pool->setMaxThreadCount(1);
+        QCoreApplication::sendPostedEvents();
+        QCOMPARE(started.size(), 1);  // bring-up didn't wait for the sweep
+        QVERIFY(!started.first().at(0).toBool());  // offline, or no usable local bind
+        QFile removals(dir.filePath(QStringLiteral("removals")));
+        if (locked || listExit != 0) {
+            QVERIFY(release(port));  // don't stall on an unexpected removal
+            QVERIFY(pool->waitForDone(20000));
+            QCoreApplication::sendPostedEvents();
+            QVERIFY(!removals.exists());
+            QCOMPARE(canClaimTunnel(port), !locked);
+            return;
+        }
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(marker(port, "started")), 10000);
+        QVERIFY(!canClaimTunnel(port));
+        if (destroySession) {
+            session.reset();
+            QVERIFY(!canClaimTunnel(port));
+            QVERIFY(!QFile::exists(marker(next, "started")));
+            QVERIFY(!canClaimTunnel(next));  // still queued
+        }
+        QVERIFY(release(port));
+        if (destroySession) {
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(marker(next, "started")), 10000);
+            QVERIFY(canClaimTunnel(port));
+            QVERIFY(!canClaimTunnel(next));
+            QVERIFY(release(next));
+        }
+        // No GUI event delivery between the worker finishing and the new claim.
+        QVERIFY(pool->waitForDone(20000));
+        QVERIFY(canClaimTunnel(port));
+        QVERIFY(QFile::exists(marker(port, "finished")));
+        if (destroySession) {
+            QVERIFY(canClaimTunnel(next));
+            QVERIFY(QFile::exists(marker(next, "finished")));
+        }
+        QVERIFY(removals.open(QIODevice::ReadOnly));
+        const auto command = [](quint16 p) {
+            return "-s device forward --remove tcp:" + QByteArray::number(p) + '\n';
+        };
+        QByteArray expected = command(port);
+        if (destroySession) expected += command(next);
+        QCOMPARE(removals.readAll(), expected);
     }
 
     void listAppsForwardLifetime_data() {
@@ -2275,5 +2420,5 @@ private slots:
     }
 };
 
-QTEST_APPLESS_MAIN(TestMirrorProto)
+QTEST_GUILESS_MAIN(TestMirrorProto)
 #include "test_mirrorproto.moc"

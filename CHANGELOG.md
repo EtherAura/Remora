@@ -20,6 +20,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Opening two windows at once after a crash could prevent one of them from connecting.
+  Remora now cleans up old connections without closing a new one.
 - After Android or adb restarts, a phone opening a profile through the link no longer
   connects to another profile that took over the same port.
 - Opening two app windows at once could send one to the wrong profile. If both choose

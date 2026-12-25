@@ -172,9 +172,8 @@ private:
     // Same, delivering the command's output instead of just success (the sweep reads listings).
     void runAdbCaptureAsync(const QStringList &argv, std::function<void(bool, QString)> done);
     // Housekeeping at every session start: remove forward tunnels dead sessions left behind
-    // (bd remora-28ix.2.4, remora-6f92). Gates nothing, never touches this session's own
-    // tunnels, and dies with the session — an abandoned sweep is just housekeeping the next
-    // session redoes.
+    // (bd remora-28ix.2.4, remora-6f92). Gates nothing. The listing callback needs a live
+    // session, but each queued removal keeps its port claimed until adb finishes.
     void sweepStaleTunnels();
     // The bring-up chain, each step resuming on this thread after its adb hop. Split by where
     // the blocking is, not by phase: everything outside runAdbAsync is local and fast.

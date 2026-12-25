@@ -541,20 +541,26 @@ void MirrorSession::connectExternalVideoAsync(std::function<void(bool, QString)>
 // Teardown removes a session's forward tunnel, so what leaks is every exit that never runs it:
 // a killed client, a crash — and the engine kills mirrors with TERM/KILL routinely. Sweeping at
 // start is the only shape that cleans up after those (bd remora-28ix.2.4, remora-6f92). Liveness
-// is the owner's lock file, not a device-side snapshot, and our own forward does not exist yet
-// at session start; a live pre-lock-scheme session loses only its LISTENER — established streams
-// survive a forward removal, and mirrors never redial mid-session.
+// is the owner's lock file, not a device-side snapshot. Bring-up runs alongside the sweep, so
+// the listing may already include our own claimed forward. A live pre-lock-scheme session loses
+// only its LISTENER — established streams survive removal, and mirrors never redial mid-session.
 void MirrorSession::sweepStaleTunnels() {
     const QString adb = QStringLiteral("adb");
     runAdbCaptureAsync(adbForwardListArgv(adb), [this, adb](bool ok, QString list) {
         if (!ok) return;
         for (quint16 port : mirrorForwardPorts(list, opts_.serial)) {
-            QLockFile probe(tunnelLockPath(port));
-            probe.setStaleLockTime(0);
-            if (!probe.tryLock(0)) continue;  // a live session owns this forward
-            probe.unlock();
+            auto probe = std::make_shared<QLockFile>(tunnelLockPath(port));
+            probe->setStaleLockTime(0);
+            if (!probe->tryLock(0)) continue;  // a live session or another sweep
             qInfo("mirror: removing stale forward tunnel tcp:%u", port);
-            runAdbAsync(adbAgentTunnelArgv(adb, opts_.serial, port, true), [](bool, QString) {});
+            // A second sweep could queue a late --remove that hits a reused port. Give the
+            // claim to this job alone (copyable for Qt 6.4), not a session callback. Release
+            // it as soon as adb returns: a new client may already be trying to claim the port.
+            const auto argv = adbAgentTunnelArgv(adb, opts_.serial, port, true);
+            QThreadPool::globalInstance()->start([argv, probe = std::move(probe)] {
+                runAdbBlocking(argv, nullptr);
+                probe->unlock();
+            });
         }
     });
 }
