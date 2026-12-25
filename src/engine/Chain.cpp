@@ -940,6 +940,10 @@ static void killMirrorPids(Spawner &sp, const QStringList &pids, const LineSink 
     stopMirrorClients(sp, ps);
 }
 
+// A mirror that has only just been spawned may not have a tunnel yet. Give it the same
+// time to start before either reaping it or discounting it for auto-sleep.
+static constexpr qint64 kMinHuskAgeSec = 30;
+
 // A mirror that has OUTLIVED ITS SERVER is not a mirror any more, and nothing used to reap it.
 //
 // The guest server can be killed out from under a LIVE client: killStaleServer falls back to a
@@ -967,14 +971,10 @@ static void killMirrorPids(Spawner &sp, const QStringList &pids, const LineSink 
 // candidate on either path: it has outlived no server.
 static QStringList findMirrorHusks(Spawner &sp, const QString &target, const QString &windowTitle,
                                    const LineSink &log) {
-    // A mirror that has only just been spawned has no tunnel YET, and would answer this test
-    // exactly like a husk. The age floor is what makes the difference; it is generous because
-    // the cost of waiting is nothing and the cost of being wrong is killing a starting mirror.
-    constexpr int kMinAgeSec = 30;
     const QVector<MirrorEntry> mine = instanceMirrors(sp.mirrors(), target, windowTitle);
     if (!sp.posixUserland())
         return pidStrings(mirrorPids(selfReportedHusks(mine, QDateTime::currentMSecsSinceEpoch(),
-                                                       qint64(kMinAgeSec) * 1000)));
+                                                       kMinHuskAgeSec * 1000)));
     QList<qint64> candidates;
     for (const MirrorEntry &e : mine)
         if (e.session != MirrorSessionState::Pending && !candidates.contains(e.pid))
@@ -993,7 +993,7 @@ static QStringList findMirrorHusks(Spawner &sp, const QString &target, const QSt
                        "[ \"$n\" = 0 ] && echo $p; "
                        "done; true")
             .arg(pidStrings(candidates).join(QLatin1Char(' ')))
-            .arg(kMinAgeSec);
+            .arg(kMinHuskAgeSec);
     // No `ss` exits 0 with no output, and that is the point: absent evidence must never read as
     // "it is dead". Killing a healthy mirror because a diagnostic tool is missing would be a far
     // worse bug than the leak this closes.
@@ -1504,6 +1504,17 @@ static QStringList directAdbInspectArgv(const RunContext &ctx) {
             ctx.rc.containerName};
 }
 
+// In compose mode the video socket can keep a mirror alive after its session ends.
+// Filter the snapshot before both the exact count and the decision to inspect a direct serial.
+static QVector<MirrorEntry> mirrorsForIdleCount(Spawner &sp) {
+    auto mirrors = sp.mirrors();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    mirrors.removeIf([nowMs](const MirrorEntry &m) {
+        return !selfReportedHusks({m}, nowMs, kMinHuskAgeSec * 1000).isEmpty();
+    });
+    return mirrors;
+}
+
 static bool hasDirectAdbCandidate(const QVector<MirrorEntry> &mirrors) {
     for (const MirrorEntry &m : mirrors)
         if (m.serial.endsWith(kAdbdPortSuffix) &&
@@ -1523,7 +1534,7 @@ int countMirrorClients(Spawner &sp, const QString &target) {
     // took 0 for "nobody is looking" and froze a device in use. An empty target counts nothing —
     // an unconstrained query would count every client on the machine.
     if (target.isEmpty()) return 0;
-    return countOnSerial(sp.mirrors(), target);
+    return countOnSerial(mirrorsForIdleCount(sp), target);
 }
 
 int countMirrorClients(Spawner &sp, const RunContext &ctx, const QString &target, int timeoutMs) {
@@ -1532,7 +1543,7 @@ int countMirrorClients(Spawner &sp, const RunContext &ctx, const QString &target
         !target.startsWith(QLatin1String("localhost:")))
         return countMirrorClients(sp, target);
 
-    const auto mirrors = sp.mirrors();
+    const auto mirrors = mirrorsForIdleCount(sp);
     const int exact = countOnSerial(mirrors, target);
     if (exact > 0 || !hasDirectAdbCandidate(mirrors)) return exact;
 

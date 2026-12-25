@@ -1137,6 +1137,18 @@ static StepResult startOrCreateContainer(Spawner &sp, const RunContext &ctx, con
                                    : QStringLiteral("created %1").arg(name));
 }
 
+// A missing destination can also give docker cp "no such file or directory". Only
+// Docker's final diagnostic naming this exact source and container implicates the image.
+static bool dockerReportsMissingFile(const ProcResult &copy, const QString &id, const QString &path) {
+    if (copy.rc != 1 || id.isEmpty()) return false;
+    static const QRegularExpression prefix(
+        QStringLiteral(R"(^(?:docker: )?(?:Error(?: response from daemon)?: )?)"));
+    QString message = copy.stderrTail.trimmed().section(QLatin1Char('\n'), -1).trimmed();
+    message.remove(prefix);
+    return message == QStringLiteral("Could not find the file %1 in container %2").arg(path, id) ||
+           message == QStringLiteral("No such container:path: %1:%2").arg(id, path);
+}
+
 // ─────────────────────────────── BARE (local docker) ───────────────────────────────
 class BareDeployer : public Deployer {
 public:
@@ -1392,23 +1404,33 @@ private:
         // would then name a HAL that does not exist. Verified rather than inferred from the tag,
         // which promises nothing about how the image was built. Checked inside this step because it
         // already has a container to copy out of.
+        const QString library = QStringLiteral("/vendor/lib64/hw/gralloc.minigbm_gbm_mesa.so");
         const QString probe = dst + QStringLiteral(".gralloc-probe");
-        const bool hasGralloc =
-            sp_.run({"docker", "cp",
-                     id + QStringLiteral(":/vendor/lib64/hw/gralloc.minigbm_gbm_mesa.so"), probe},
-                    {}, log)
-                .rc == 0;
+        const ProcResult gralloc =
+            sp_.run({"docker", "cp", id + QLatin1Char(':') + library, probe}, {}, log);
         QFile::remove(probe);
-        sp_.run({"docker", "rm", id}, {}, log);
+        const ProcResult cleanup = sp_.run({"docker", "rm", id}, {}, log);
+        if (cleanup.rc != 0) {
+            QString reason = cleanup.stderrTail.trimmed();
+            if (reason.isEmpty()) reason = QStringLiteral("exit status %1").arg(cleanup.rc);
+            log(QStringLiteral("stderr"),
+                QStringLiteral("venus: could not remove temporary container %1 — %2").arg(id, reason));
+        }
         if (cp.rc != 0)
             return StepResult::fail("venus: could not read /vendor/build.prop from the image",
                                     cp.stderrTail);
-        if (!hasGralloc)
+        if (dockerReportsMissingFile(gralloc, id, library))
             return StepResult::fail(
                 QStringLiteral("venus: %1 has no gralloc.minigbm_gbm_mesa.so — rebuild the image "
                                "with the minigbm_gbm_mesa_vtest source patch enabled, or set "
                                "venus=false to keep the SwiftShader/xe path")
-                    .arg(ctx.rc.imageTag));
+                    .arg(ctx.rc.imageTag),
+                gralloc.stderrTail);
+        if (gralloc.rc != 0)
+            return StepResult::fail(
+                QStringLiteral("venus: could not copy the gralloc library %1 from image %2 to %3")
+                    .arg(library, ctx.rc.imageTag, probe),
+                gralloc.stderrTail);
         QFile in(tmp);
         if (!in.open(QIODevice::ReadOnly))
             return StepResult::fail(QStringLiteral("venus: cannot read %1").arg(tmp));

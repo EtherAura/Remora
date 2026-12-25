@@ -110,14 +110,23 @@ void MirrorSession::warmDecoder() { decoder_.warmHardware(opts_.hwDecode); }
 // C:\Users\<name>; they sit beside the mirror registry's entries instead (engine/MirrorRegistry).
 static QString tunnelLockPath(quint16 port) { return mirrorTunnelLockPath(port); }
 
-void MirrorSession::takeTunnelLock(quint16 port) {
-    tunnelLock_.reset(new QLockFile(tunnelLockPath(port)));
-    tunnelLock_->setStaleLockTime(0);  // stale = owner PID gone, never mere age
+void detail::submitForward(const QString &serial, quint16 port, std::unique_ptr<QLockFile> &lock,
+                           const ForwardSubmit &submit, ForwardDone done) {
+    lock = std::make_unique<QLockFile>(tunnelLockPath(port));
+    lock->setStaleLockTime(0);  // stale = owner PID gone, never mere age
     // Best-effort: a lock that cannot be taken must not fail the bring-up — the cost is only
     // that a sweep may later treat this session's forward as unowned.
-    if (!tunnelLock_->tryLock(0))
+    if (!lock->tryLock(0))
         qWarning("mirror: could not lock %s — a stale-tunnel sweep may not spare this session",
                  qUtf8Printable(tunnelLockPath(port)));
+
+    // A sweep can see the listener even before adb returns. Keep ownership with the caller
+    // through removal, or drop it before the caller retries or reports a failed create.
+    submit(adbAgentTunnelArgv(QStringLiteral("adb"), serial, port, false),
+           [&lock, done = std::move(done)](bool ok, QString err) {
+               if (!ok) lock.reset();
+               done(ok, std::move(err));
+           });
 }
 
 // The agent's transport: TCP through the adb tunnel for a device, or a unix socket for an agent on
@@ -176,28 +185,22 @@ void MirrorSession::tryAgentPort(quint16 from) {
         return;
     }
     const quint16 port = p;
-    runAdbAsync(adbAgentTunnelArgv(QStringLiteral("adb"), opts_.serial, port, false),
-                [this, port](bool ok, QString err) {
-                    if (!ok) {
-                        // A forward can fail for two reasons that used to look the same: the
-                        // port is already forwarded for someone else, or adb has no such device.
-                        // Walking every port on the second and then blaming the IMAGE sent the
-                        // operator to a multi-hour rebuild for a device that was simply down or
-                        // mis-addressed (`mirror -s 127.0.0.1:1`).
-                        if (adbLostDevice(err)) {
-                            finishStart(false, QStringLiteral("device %1 is not reachable over "
-                                                              "adb — %2")
-                                                   .arg(opts_.serial, err));
-                            return;
-                        }
-                        tryAgentPort(port + 1);  // that port forwards for someone else; next
-                        return;
-                    }
-                    port_ = port;
-                    tunnelOpen_ = true;
-                    takeTunnelLock(port);
-                    agentHandshake();
-                });
+    const auto submit = [this](const QStringList &argv, detail::ForwardDone done) {
+        runAdbAsync(argv, std::move(done));
+    };
+    detail::submitForward(opts_.serial, port, tunnelLock_, submit, [this, port](bool ok, QString err) {
+        if (ok) {
+            port_ = port;
+            tunnelOpen_ = true;
+            agentHandshake();
+        } else if (adbLostDevice(err)) {
+            // Walking every port for an unreachable device would blame the image for an adb error.
+            finishStart(false, QStringLiteral("device %1 is not reachable over adb — %2")
+                                   .arg(opts_.serial, err));
+        } else {
+            tryAgentPort(port + 1);  // that port forwards for someone else; next
+        }
+    });
 }
 
 // One tunnel connection taken as far as a completed RMRA hello, without blocking.
@@ -899,7 +902,7 @@ void MirrorSession::stop() {
 // The list-apps exchange on a connected agent socket — through the adb tunnel or a local one:
 // hello, request, the ok reply, then one u32-prefixed listing.
 static bool listAppsExchange(QIODevice &sock, QByteArray *out,
-                             const std::function<bool(const QString &, bool)> &failed) {
+                             const detail::ListAppsFailure &failed) {
     sock.write(agentHello());
     QByteArray hello;
     while (hello.size() < kAgentHelloSize && sock.waitForReadyRead(3000))
@@ -946,10 +949,13 @@ bool agentListApps(const QString &serial, QByteArray *out, QString *error, bool 
     // (docs/MIRROR_AGENT.md). A free function rather than a MirrorSession mode on purpose —
     // there is no session here: no window, no stream, nothing to supervise, and the bring-up
     // dance is small enough that entangling it with startAgent's lifetime buys nothing.
-    if (absent) *absent = false;
-    const QString adb = QStringLiteral("adb");
-    QString adbErr;
-    const auto adbRun = [&](const QStringList &argv) {
+    const auto canBind = [](quint16 port) {
+        QTcpServer probe;  // bind-test first: adb forward happily stacks onto a taken port
+        if (!probe.listen(QHostAddress::LocalHost, port)) return false;
+        probe.close();
+        return true;
+    };
+    const auto adbRun = [](const QStringList &argv, QString &adbErr) {
         QProcess p;
         p.setProcessChannelMode(QProcess::MergedChannels);
         p.start(argv.first(), argv.mid(1));
@@ -957,42 +963,53 @@ bool agentListApps(const QString &serial, QByteArray *out, QString *error, bool 
         adbErr = ok ? QString() : QString::fromUtf8(p.readAll()).trimmed();
         return ok;
     };
+    const auto exchange = [out](quint16 port, const detail::ListAppsFailure &fail) {
+        QTcpSocket sock;
+        sock.connectToHost(QHostAddress::LocalHost, port);
+        if (!sock.waitForConnected(2000))
+            return fail(QStringLiteral("nothing is listening on localabstract:%1")
+                            .arg(QString::fromLatin1(kAgentSocketName)), true);
+        return listAppsExchange(sock, out, fail);
+    };
+    return detail::listAppsWithForward(serial, error, absent, canBind, adbRun, exchange);
+}
 
-    quint16 port = 0;
-    for (quint16 p = kTunnelPortFirst; p <= kTunnelPortLast && !port; ++p) {
-        QTcpServer probe;  // bind-test first: adb forward happily stacks onto a taken port
-        if (!probe.listen(QHostAddress::LocalHost, p)) continue;
-        probe.close();
-        if (adbRun(adbAgentTunnelArgv(adb, serial, p, false))) port = p;
-        else if (adbLostDevice(adbErr)) {
-            // Not a port in use — adb has no such device. Say that; the image is not in question.
-            if (error) *error = QStringLiteral("device %1 is not reachable over adb — %2")
-                                    .arg(serial, adbErr);
-            return false;
-        }
-    }
-    if (!port) {
-        // Not evidence of absence: an agent that is missing shows up as the device end refusing
-        // the connect (below), never as the host running out of forwards.
-        if (error) *error = QStringLiteral("no usable tunnel port in %1..%2 for the agent")
-                                .arg(kTunnelPortFirst).arg(kTunnelPortLast);
-        return false;
-    }
+bool detail::listAppsWithForward(
+    const QString &serial, QString *error, bool *absent,
+    const std::function<bool(quint16)> &canBind,
+    const std::function<bool(const QStringList &, QString &)> &adbRun,
+    const std::function<bool(quint16, const ListAppsFailure &)> &exchange) {
+    if (absent) *absent = false;
     const auto fail = [&](const QString &why, bool notAnAgent) {
-        adbRun(adbAgentTunnelArgv(adb, serial, port, true));
         if (absent) *absent = notAnAgent;
         if (error) *error = why;
         return false;
     };
 
-    QTcpSocket sock;
-    sock.connectToHost(QHostAddress::LocalHost, port);
-    if (!sock.waitForConnected(2000))
-        return fail(QStringLiteral("nothing is listening on localabstract:%1")
-                        .arg(QString::fromLatin1(kAgentSocketName)), true);
-    if (!listAppsExchange(sock, out, fail)) return false;
-    adbRun(adbAgentTunnelArgv(adb, serial, port, true));
-    return true;
+    for (quint16 port = kTunnelPortFirst; port <= kTunnelPortLast; ++port) {
+        if (!canBind(port)) continue;
+        QString adbErr;
+        const auto submit = [&](const QStringList &argv, ForwardDone done) {
+            const bool ok = adbRun(argv, adbErr);
+            done(ok, adbErr);
+        };
+        std::unique_ptr<QLockFile> lock;
+        bool created = false;
+        submitForward(serial, port, lock, submit, [&](bool ok, QString) { created = ok; });
+        if (!created) {
+            if (adbLostDevice(adbErr))
+                return fail(QStringLiteral("device %1 is not reachable over adb — %2")
+                                .arg(serial, adbErr), false);
+            continue;
+        }
+
+        const bool ok = exchange(port, fail);
+        adbRun(adbAgentTunnelArgv(QStringLiteral("adb"), serial, port, true), adbErr);
+        return ok;  // lock outlives the removal on every exchange outcome
+    }
+    // Exhausting host ports says nothing about whether the device has an agent.
+    return fail(QStringLiteral("no usable tunnel port in %1..%2 for the agent")
+                    .arg(kTunnelPortFirst).arg(kTunnelPortLast), false);
 }
 
 bool localAgentListApps(const QString &socketPath, QByteArray *out, QString *error) {

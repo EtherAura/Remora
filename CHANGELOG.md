@@ -20,6 +20,11 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- If the disk fills up while Remora checks the graphics library for Venus, it now
+  shows the copy error instead of telling you to rebuild the image. Remora also
+  warns you if Docker cannot remove the temporary container used for the check.
+- Opening a second mirror window or refreshing the app list no longer interrupts a mirror
+  connection while Remora is setting it up.
 - Sleep now closes the device's window when its network address was assigned automatically,
   instead of leaving it open on a frozen picture.
 - While waiting for Android to boot, Remora now limits how long each Docker or SSH
@@ -91,6 +96,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - When `parec` is not installed on this computer, or cannot be run, a phone session with its apps no
   longer goes without sound on both the phone and the computer. The sound now stays on the
   computer, and the phone is told that `parec` could not be started.
+- Auto-sleep now works even if a mirror window stays open after losing its connection
+  to the device.
 
 ## [2026.12.7] - 2026-12-23
 

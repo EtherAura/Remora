@@ -70,6 +70,23 @@ bool agentListApps(const QString &serial, QByteArray *out, QString *error, bool 
 // The same over an agent's unix socket on this machine (SessionOptions::agentSocket).
 bool localAgentListApps(const QString &socketPath, QByteArray *out, QString *error);
 
+namespace detail {
+using ForwardDone = std::function<void(bool, QString)>;
+using ForwardSubmit = std::function<void(const QStringList &, ForwardDone)>;
+
+// After the bind probe, claim the port before adb can publish it. The caller owns the lock.
+// Complete on its thread while it is alive (runAdbAsync guards the session).
+void submitForward(const QString &serial, quint16 port, std::unique_ptr<QLockFile> &lock,
+                   const ForwardSubmit &submit, ForwardDone done);
+
+// The blocking list-apps path, with the bind probe, adb and socket exchange injectable.
+using ListAppsFailure = std::function<bool(const QString &, bool)>;
+bool listAppsWithForward(const QString &serial, QString *error, bool *absent,
+                         const std::function<bool(quint16)> &canBind,
+                         const std::function<bool(const QStringList &, QString &)> &adbRun,
+                         const std::function<bool(quint16, const ListAppsFailure &)> &exchange);
+}  // namespace detail
+
 // One mirror session: push the server, open the tunnel, spawn app_process, then demux/decode the
 // video socket and speak the control socket. Single-threaded over the Qt event loop; teardown
 // order on failure follows the contract: stop the server, close the sockets, remove the tunnel.
@@ -159,8 +176,6 @@ private:
     // tunnels, and dies with the session — an abandoned sweep is just housekeeping the next
     // session redoes.
     void sweepStaleTunnels();
-    // Record ownership of a forwarded port for the sweep's liveness check (bd remora-6f92).
-    void takeTunnelLock(quint16 port);
     // The bring-up chain, each step resuming on this thread after its adb hop. Split by where
     // the blocking is, not by phase: everything outside runAdbAsync is local and fast.
     // Bring-up: forward tunnel, hello, session request. Event-driven end to end — no

@@ -1,5 +1,8 @@
 #include <QtTest>
 
+#include <QLockFile>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <climits>
 #include <limits>
 #include <optional>
@@ -9,8 +12,10 @@
 #include "core/MirrorInput.h"
 #include "core/MirrorProto.h"
 #include "core/SplashFormats.h"
+#include "engine/MirrorRegistry.h"
 #include "mirror/AudioPlayer.h"
 #include "mirror/Decoder.h"
+#include "mirror/MirrorSession.h"
 #include "TestPlatform.h"
 
 extern "C" {
@@ -23,6 +28,45 @@ extern "C" {
 using namespace remora::mirror;
 
 static QByteArray hex(const char *s) { return QByteArray::fromHex(s); }
+
+// Keep even the sweep's competing probes away from real mirrors. Restore an unset variable
+// as unset, including when a test assertion returns early.
+class TunnelRuntime {
+public:
+    bool init() {
+        if (!dir_.isValid() || !qputenv("XDG_RUNTIME_DIR", QFile::encodeName(dir_.path())))
+            return false;
+#ifdef Q_OS_WIN
+        // Windows uses GenericDataLocation instead of XDG_RUNTIME_DIR.
+        QStandardPaths::setTestModeEnabled(true);
+        return true;
+#else
+        const QFileInfo lock(remora::mirrorTunnelLockPath(kTunnelPortFirst));
+        return lock.absolutePath() == dir_.path();
+#endif
+    }
+    ~TunnelRuntime() {
+#ifdef Q_OS_WIN
+        QStandardPaths::setTestModeEnabled(testMode_);
+#endif
+        if (wasSet_) qputenv("XDG_RUNTIME_DIR", previous_);
+        else qunsetenv("XDG_RUNTIME_DIR");
+    }
+
+private:
+    QTemporaryDir dir_{QDir::current().filePath(QStringLiteral("mirror-locks-XXXXXX"))};
+    const bool wasSet_ = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+    const QByteArray previous_ = qgetenv("XDG_RUNTIME_DIR");
+#ifdef Q_OS_WIN
+    const bool testMode_ = QStandardPaths::isTestModeEnabled();
+#endif
+};
+
+static bool canClaimTunnel(quint16 port) {
+    QLockFile competitor(remora::mirrorTunnelLockPath(port));
+    competitor.setStaleLockTime(0);
+    return competitor.tryLock(0);
+}
 
 using E = StreamDemuxer::Event;
 
@@ -735,6 +779,149 @@ private slots:
         QCOMPARE(mirrorForwardPorts(list, QStringLiteral("emulator-5554")),
                  (QList<quint16>{27186}));
         QCOMPARE(mirrorForwardPorts(QString(), QStringLiteral("x")), (QList<quint16>{}));
+    }
+
+    void forwardClaimBeforePublish_data() {
+        QTest::addColumn<quint16>("port");
+        QTest::addColumn<bool>("created");
+        QTest::addColumn<QString>("message");
+        QTest::addColumn<bool>("contended");
+        QTest::newRow("success") << kTunnelPortFirst << true << QString() << false;
+        QTest::newRow("retry") << kTunnelPortFirst << false << QStringLiteral("busy") << false;
+        QTest::newRow("offline") << quint16(kTunnelPortFirst + 1) << false
+                                 << QStringLiteral("device offline") << false;
+        QTest::newRow("last-port-no-output") << kTunnelPortLast << false << QString() << false;
+        QTest::newRow("already-locked") << kTunnelPortLast << true << QString() << true;
+    }
+
+    void forwardClaimBeforePublish() {
+        QFETCH(quint16, port);
+        QFETCH(bool, created);
+        QFETCH(QString, message);
+        QFETCH(bool, contended);
+        TunnelRuntime runtime;
+        QVERIFY(runtime.init());
+        QLockFile other(remora::mirrorTunnelLockPath(port));
+        other.setStaleLockTime(0);
+        if (contended) {
+            QVERIFY(other.tryLock(0));
+            QTest::ignoreMessage(QtWarningMsg,
+                                 QRegularExpression(QStringLiteral("^mirror: could not lock ")));
+        }
+
+        const QString serial = QStringLiteral("device");
+        std::unique_ptr<QLockFile> claim;
+        detail::ForwardDone pending;
+        const auto submit = [&](const QStringList &argv, detail::ForwardDone done) {
+            QCOMPARE(argv, adbAgentTunnelArgv(QStringLiteral("adb"), serial, port, false));
+            QVERIFY(!canClaimTunnel(port));  // adb can publish as soon as submission begins
+            QVERIFY(!pending);
+            pending = std::move(done);
+        };
+        int completions = 0;
+        detail::submitForward(serial, port, claim, submit, [&](bool ok, QString err) {
+            ++completions;
+            QCOMPARE(ok, created);
+            QCOMPARE(err, message);
+            // A retry or refusal can happen immediately in this callback.
+            QCOMPARE(canClaimTunnel(port), !created);
+        });
+        QVERIFY(pending);
+        QCOMPARE(completions, 0);
+        QVERIFY(!canClaimTunnel(port));  // worker still running, or its reply queued
+        pending(created, message);
+        pending = {};
+        QCOMPARE(completions, 1);
+        QCOMPARE(canClaimTunnel(port), !created);
+        claim.reset();
+        if (contended) {
+            QVERIFY(!canClaimTunnel(port));  // never released the other owner's lock
+            other.unlock();
+        }
+        QVERIFY(canClaimTunnel(port));
+    }
+
+    void listAppsForwardLifetime_data() {
+        QTest::addColumn<QString>("createError");
+        QTest::addColumn<QString>("exchangeError");
+        QTest::addColumn<bool>("missing");
+        QTest::newRow("success") << QString() << QString() << false;
+        QTest::newRow("refusal") << QString() << QStringLiteral("declined") << false;
+        QTest::newRow("connect-failure") << QString() << QStringLiteral("no listener") << true;
+        QTest::newRow("offline") << QStringLiteral("adb: error:\ndevice offline")
+                                 << QString() << false;
+        QTest::newRow("exhausted") << QStringLiteral("busy") << QString() << false;
+    }
+
+    void listAppsForwardLifetime() {
+        QFETCH(QString, createError);
+        QFETCH(QString, exchangeError);
+        QFETCH(bool, missing);
+        TunnelRuntime runtime;
+        QVERIFY(runtime.init());
+        const QString serial = QStringLiteral("s");
+        const quint16 first = kTunnelPortFirst + 1, next = first + 1;
+        // Skip a busy bind, fail the first create, then try the next port. Only these two bind.
+        QList<quint16> probes;
+        const auto checkProbe = [](quint16 port) {
+            QVERIFY(canClaimTunnel(port));
+            if (port > kTunnelPortFirst) QVERIFY(canClaimTunnel(port - 1));
+        };
+        const auto canBind = [&](quint16 port) {
+            probes << port;
+            checkProbe(port);
+            return port == first || port == next;
+        };
+        const auto checkCommand = [&](const QStringList &argv, quint16 port, bool remove) {
+            QCOMPARE(argv, adbAgentTunnelArgv(QStringLiteral("adb"), serial, port, remove));
+            QVERIFY(!canClaimTunnel(port));
+        };
+        int creates = 0, exchanges = 0, removals = 0;
+        const auto adbRun = [&](const QStringList &argv, QString &err) {
+            if (argv.contains(QStringLiteral("--remove"))) {
+                ++removals;
+                checkCommand(argv, next, true);
+                return true;
+            }
+            ++creates;
+            checkCommand(argv, creates == 1 ? first : next, false);
+            err = creates == 1 ? QStringLiteral("busy") : createError;
+            return err.isEmpty();
+        };
+        const auto checkExchange = [&](quint16 port) {
+            QCOMPARE(port, next);
+            QCOMPARE(removals, 0);
+            QVERIFY(!canClaimTunnel(port));
+        };
+        const auto exchange = [&](quint16 port, const detail::ListAppsFailure &fail) {
+            ++exchanges;
+            checkExchange(port);
+            return exchangeError.isEmpty() || fail(exchangeError, missing);
+        };
+
+        bool absent = true;
+        QString error;
+        const bool ok = detail::listAppsWithForward(serial, &error, &absent, canBind, adbRun,
+                                                   exchange);
+        QCOMPARE(ok, createError.isEmpty() && exchangeError.isEmpty());
+        QCOMPARE(absent, missing);
+        QCOMPARE(creates, 2);
+        QCOMPARE(exchanges, createError.isEmpty() ? 1 : 0);
+        QCOMPARE(removals, exchanges);
+        QVERIFY(canClaimTunnel(first));
+        QVERIFY(canClaimTunnel(next));
+        const bool exhausted = createError == QStringLiteral("busy");
+        const quint16 last = exhausted ? kTunnelPortLast : next;
+        QCOMPARE(probes.size(), last - kTunnelPortFirst + 1);
+        for (int i = 0; i < probes.size(); ++i) QCOMPARE(probes[i], kTunnelPortFirst + i);
+        if (exhausted)
+            QCOMPARE(error, QStringLiteral("no usable tunnel port in %1..%2 for the agent")
+                                .arg(kTunnelPortFirst).arg(kTunnelPortLast));
+        else if (!createError.isEmpty())
+            QCOMPARE(error, QStringLiteral("device s is not reachable over adb — %1")
+                                .arg(createError));
+        else
+            QCOMPARE(error, exchangeError);
     }
 
     // The agent's socket name lives in two languages: the Java agent listens on SOCKET_NAME, the

@@ -1535,6 +1535,7 @@ class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
     enum class HandshakePath { Initial, Reconnect, Direct };
+    enum class VenusOutcome { Overlay, MissingHal, GrallocFailed, BuildPropFailed };
     enum class ProvisionPath { Start, ReplaceOwn, Stale };
     enum class ProvisionOutcome { Start, StartAndMark, Recreate, Create };
     // By default every probe agrees with the profile in provisionInspectEvidence.
@@ -2278,6 +2279,183 @@ esac
             else
                 QCOMPARE(base, -1);
             QVERIFY(hasCall(sp, "docker run -d"));
+        }
+    }
+
+    void venusProbeDiagnostics_data() {
+        QTest::addColumn<QString>("id");
+        QTest::addColumn<QString>("library");
+        QTest::addColumn<ProcResult>("prop");
+        QTest::addColumn<ProcResult>("gralloc");
+        QTest::addColumn<ProcResult>("cleanup");
+        QTest::addColumn<VenusOutcome>("expected");
+
+        const QString id = QStringLiteral("8e7241dcabf0") + QString(52, QLatin1Char('a'));
+        const QString library = QStringLiteral("/vendor/lib64/hw/gralloc.minigbm_gbm_mesa.so");
+        const auto row = [&](const char *tag, VenusOutcome expected, const ProcResult &prop,
+                             const ProcResult &gralloc, const ProcResult &cleanup = {}) {
+            QTest::newRow(tag) << id << library << prop << gralloc << cleanup << expected;
+        };
+        const QString missing = "Could not find the file " + library + " in container " + id;
+        const QString legacy = "No such container:path: " + id + ":" + library;
+        const ProcResult full{1, {}, "write overlay.gralloc-probe: no space left on device"};
+        const ProcResult unreadable{1, {}, "cannot read /vendor/build.prop"};
+        const ProcResult stuck{1, {}, "Error response from daemon: removal in progress\n"};
+        using enum VenusOutcome;
+        row("success", Overlay, {}, {});
+        row("success-with-stderr", Overlay, {}, {0, {}, missing});
+        row("missing-hal", MissingHal, {}, {1, {}, "Error response from daemon: " + missing});
+        row("missing-hal-legacy", MissingHal, {}, {1, {}, legacy});
+        row("legacy-daemon", MissingHal, {}, {1, {}, "docker: Error response from daemon: " + legacy});
+        row("missing-after-warning", MissingHal, {}, {1, {}, "warning\r\nError: " + missing + "\r\n"});
+        row("destination-full", GrallocFailed, {}, full);
+        row("destination-missing", GrallocFailed, {},
+            {1, {}, "open overlay.gralloc-probe: no such file or directory"});
+        row("destination-parent-file", GrallocFailed, {}, {1, {}, "open probe: not a directory"});
+        row("destination-symlink-loop", GrallocFailed, {},
+            {1, {}, "open probe: too many levels of symbolic links"});
+        row("bare-enoent", GrallocFailed, {}, {1, {}, "no such file or directory"});
+        row("permission-denied", GrallocFailed, {}, {1, {}, "permission denied"});
+        row("daemon-unreachable", GrallocFailed, {}, {1, {}, "Cannot connect to the Docker daemon"});
+        row("silent-copy", GrallocFailed, {}, {1, {}, {}});
+        row("no-container", GrallocFailed, {}, {1, {}, "No such container: " + id});
+        row("longer-id", GrallocFailed, {}, {1, {}, missing + "b"});
+        row("other-library", GrallocFailed, {},
+            {1, {}, "Could not find the file " + library + ".1 in container " + id});
+        row("legacy-longer-path", GrallocFailed, {}, {1, {}, legacy + ".1"});
+        row("legacy-other-id", GrallocFailed, {}, {1, {}, QString(legacy).replace(id, id.left(12))});
+        row("partial-error", GrallocFailed, {}, {1, {}, missing.chopped(id.size())});
+        row("quoted-miss", GrallocFailed, {}, {1, {}, "write failed: " + missing});
+        row("earlier-miss", GrallocFailed, {}, {1, {}, missing + "\nconnection reset\n"});
+        row("timeout", GrallocFailed, {}, {124, {}, "copy timed out"});
+        row("timeout-with-miss", GrallocFailed, {}, {124, {}, missing});
+        row("build-prop", BuildPropFailed, unreadable, {});
+        row("both-fail", BuildPropFailed, unreadable, full);
+        row("both-fail-missing-hal", BuildPropFailed, unreadable, {1, {}, missing});
+        row("cleanup-after-success", Overlay, {}, {}, stuck);
+        row("cleanup-silent", Overlay, {}, {}, {125, {}, {}});
+        row("cleanup-after-gralloc", GrallocFailed, {}, full, stuck);
+        row("cleanup-after-build-prop", BuildPropFailed, unreadable, {}, {124, {}, " \r\n"});
+        row("cleanup-after-both", BuildPropFailed, unreadable, full, stuck);
+        row("cleanup-after-missing-hal", MissingHal, {}, {1, {}, missing}, stuck);
+    }
+
+    void venusProbeDiagnostics() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        QFETCH(QString, id);
+        QFETCH(QString, library);
+        QFETCH(ProcResult, prop);
+        QFETCH(ProcResult, gralloc);
+        QFETCH(ProcResult, cleanup);
+        QFETCH(VenusOutcome, expected);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString overlay = dir.filePath("venus build.prop");
+        const QString probe = overlay + ".gralloc-probe";
+        auto cfg = withDataDir(dir.filePath("data"));
+        cfg.gpu.mode = GpuMode::Host;
+        cfg.gpu.venus = true;
+        cfg.gpu.venusServerPath = dir.filePath("bin/virgl_test_server");
+        cfg.gpu.venusLibDir = dir.filePath("lib");
+        cfg.gpu.venusSocketDir = dir.filePath("socket");
+        auto ctx = makeContext(cfg, Backend::Bare);
+        QVERIFY(ctx.rc.venus);
+        ctx.statusPath = dir.filePath("status");
+        ctx.rc.buildPropOverlay = overlay;
+        ctx.dockerRunArgv = buildDockerRunArgv(ctx.rc);
+
+        struct ProbeSpawner : FakeSpawner {
+            QList<QStringList> commands;
+            QHash<QStringList, QByteArray> copies;
+            void writeCopy(const QString &path, const QByteArray &bytes) {
+                QFile file(path);
+                QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+                QCOMPARE(file.write(bytes), bytes.size());
+                QVERIFY(file.flush());
+            }
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                           const LineSink &log) override {
+                if (argv.value(0) == "docker" &&
+                    (argv.value(1) == "create" || argv.value(1) == "cp" || argv.value(1) == "rm"))
+                    commands.append(argv);
+                if (copies.contains(argv)) writeCopy(argv.last(), copies.value(argv));
+                return FakeSpawner::run(argv, env, log);
+            }
+        } sp;
+        const QStringList create{"docker", "create", ctx.rc.imageTag};
+        const QStringList copyProp{"docker", "cp", id + ":/vendor/build.prop", overlay + ".tmp"};
+        const QStringList copyHal{"docker", "cp", id + ":" + library, probe};
+        const QStringList remove{"docker", "rm", id};
+        sp.provisionReplies[create] = {0, id + "\n", {}};
+        sp.provisionReplies[copyProp] = prop;
+        sp.provisionReplies[copyHal] = gralloc;
+        sp.provisionReplies[remove] = cleanup;
+        if (prop.rc == 0) sp.copies[copyProp] = "ro.product.name=probe\n";
+        // A failed copy can leave a partial file. Make its removal observable on every path.
+        sp.copies[copyHal] = "probe";
+
+        struct ProbeSink : RecordingSink {
+            QStringList warnings;
+            QString detail, stderrTail;
+            void line(const QString &step, const QString &stream, const QString &text) override {
+                if (step == "venus" && stream == "stderr") warnings << text;
+            }
+            void state(const QString &step, StepState st, const QString &d,
+                       const QString &err) override {
+                RecordingSink::state(step, st, d, err);
+                if (step == "host-prereqs") {
+                    detail = d;
+                    stderrTail = err;
+                }
+            }
+        } sink;
+        auto deployer = makeDeployer(Backend::Bare, sp, 24, 0);
+        QVector<Step> steps;
+        for (const Step &step : deployer->steps(ctx))
+            if (step.name == "host-prereqs" || step.name == "provision") steps.append(step);
+        using enum VenusOutcome;
+        const bool ok = expected == Overlay;
+        QCOMPARE(runChain(steps, sink), ok);
+        QCOMPARE(sink.of("host-prereqs"), ok ? StepState::Ok : StepState::Failed);
+        QCOMPARE(sink.of("provision"), ok ? StepState::Ok : StepState::Skipped);
+        QCOMPARE(sp.commands, (QList<QStringList>{create, copyProp, copyHal, remove}));
+        QVERIFY(!QFileInfo::exists(probe));
+        QCOMPARE(QFileInfo::exists(overlay), ok);
+        if (ok) {
+            QVERIFY(sink.detail.contains("venus server already on " + *cfg.gpu.venusSocketDir +
+                                         "/venus.sock"));
+            QVERIFY(sink.stderrTail.isEmpty());
+            QFile file(overlay);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QByteArray contents = file.readAll();
+            QVERIFY(contents.contains("ro.product.name=probe\n"));
+            QVERIFY(contents.contains("ro.hardware.vulkan=virtio\n"));
+        } else if (expected == BuildPropFailed) {
+            QCOMPARE(sink.detail, "venus: could not read /vendor/build.prop from the image");
+            QCOMPARE(sink.stderrTail, prop.stderrTail);
+        } else {
+            if (expected == MissingHal) {
+                QCOMPARE(sink.detail,
+                         QStringLiteral("venus: %1 has no gralloc.minigbm_gbm_mesa.so — rebuild the "
+                                        "image with the minigbm_gbm_mesa_vtest source patch enabled, "
+                                        "or set venus=false to keep the SwiftShader/xe path")
+                             .arg(ctx.rc.imageTag));
+            } else {
+                QCOMPARE(sink.detail, QStringLiteral("venus: could not copy the gralloc library %1 "
+                                                     "from image %2 to %3")
+                                          .arg(library, ctx.rc.imageTag, probe));
+            }
+            QCOMPARE(sink.stderrTail, gralloc.stderrTail);
+        }
+        QCOMPARE(sink.warnings.size(), cleanup.rc == 0 ? 0 : 1);
+        if (cleanup.rc != 0) {
+            const QString warning = sink.warnings.first();
+            QVERIFY(warning.contains("could not remove"));
+            QVERIFY(warning.contains(id));
+            QVERIFY(warning.contains(cleanup.stderrTail.trimmed().isEmpty()
+                                         ? QStringLiteral("exit status %1").arg(cleanup.rc)
+                                         : cleanup.stderrTail.trimmed()));
         }
     }
 
@@ -6916,6 +7094,65 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QVERIFY(sp.calls.isEmpty());  // no pgrep, no shell — nothing spawned at all
         sp.mirrorSnapshots.clear();
         QCOMPARE(countMirrorClients(sp, t), 0);
+    }
+
+    void countMirrorClientsIgnoresConfirmedHusks() {
+        const auto restore = qScopeGuard([guest = localDockerIsGuest()] {
+            setLocalDockerIsGuest(guest);
+        });
+        setLocalDockerIsGuest(false);
+        const auto ctx = makeContext(RemoraConfig{}, Backend::Bare);
+        const QString published = ctx.rc.target;
+        const QString direct = QStringLiteral("192.0.2.7:5555");
+        const QString title = QStringLiteral("Phone");
+        constexpr int timeoutMs = 10000;
+        const auto noInspect = [&](const QVector<MirrorEntry> &entries, int expected) {
+            FakeSpawner sp;
+            sp.mirrorSnapshots = {entries};
+            QCOMPARE(countMirrorClients(sp, published), expected);
+            QCOMPARE(sp.mirrorQueries, 1);
+            QCOMPARE(countMirrorClients(sp, ctx, published, timeoutMs), expected);
+            QCOMPARE(sp.mirrorQueries, 2);
+            QVERIFY(sp.calls.isEmpty());
+            QVERIFY(sp.stops.isEmpty());
+        };
+
+        const auto husk = mirrorAt(101, published, title, MirrorKind::Main,
+                                   MirrorSessionState::Lost, 60000);
+        noInspect({husk}, 0);
+        noInspect({husk, mirrorAt(102, published, title)}, 1);
+        noInspect({mirrorAt(103, published, title, MirrorKind::Main,
+                            MirrorSessionState::Lost, 5000)}, 1);
+        auto undated = husk;
+        undated.startedMs = 0;
+        noInspect({undated}, 1);
+        noInspect({mirrorAt(104, published, title, MirrorKind::Splash,
+                            MirrorSessionState::Pending)}, 1);
+        noInspect({mirrorAt(105, published, title, MirrorKind::Main,
+                            MirrorSessionState::Unknown)}, 1);
+        auto legacy = husk;
+        legacy.registered = false;  // even a Lost flag is not evidence without a registration
+        noInspect({legacy}, 1);
+        legacy.session = MirrorSessionState::Unknown;
+        legacy.startedMs = 0;
+        noInspect({legacy}, 1);  // the command-line fallback has neither field
+
+        // A husk must neither trigger the direct lookup nor hide a window that needs it.
+        const auto directHusk = mirrorAt(106, direct, title, MirrorKind::App,
+                                         MirrorSessionState::Lost, 30000);
+        noInspect({directHusk}, 0);
+        const auto live = mirrorAt(107, direct, title);
+        for (const auto &lost : {husk, directHusk}) {
+            FakeSpawner sp;
+            sp.mirrorSnapshots = {{lost, live}};
+            sp.addressInspectResult = ProcResult{0, QStringLiteral("192.0.2.7\n"), {}};
+            QCOMPARE(countMirrorClients(sp, ctx, published, timeoutMs), 1);
+            QCOMPARE(sp.mirrorQueries, 1);
+            QCOMPARE(sp.calls.size(), 1);
+            QVERIFY(sp.calls.first().startsWith(QStringLiteral("docker inspect ")));
+            QCOMPARE(sp.timedCallsMs, QList<int>{timeoutMs});
+            QVERIFY(sp.stops.isEmpty());
+        }
     }
 
     void captureScreenshotWritesFile() {

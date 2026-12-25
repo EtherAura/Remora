@@ -398,7 +398,9 @@ QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err = null
                          const LineSink &log = {}, int timeoutMs = 0);
 
 // Local mirror clients on this exact adb serial — mirror, splash, PIP, app windows and
-// desktop sessions alike, by the registry (Spawner::mirrors). An empty target counts nothing.
+// desktop sessions alike, by the registry (Spawner::mirrors). Only registered clients that
+// report a lost session and meet the husk reaper's age floor are excluded. An empty target
+// counts nothing.
 int countMirrorClients(Spawner &sp, const QString &target);
 
 // Auto-sleep also recognises doConnect's direct adbd fallback for a bare bridge profile.
