@@ -111,6 +111,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   key that was already there is never removed.
 - The phone now shows this computer's apps with the icons of the desktop's own icon theme when that
   theme came with a Plasma global theme. Before, it could show Breeze icons instead.
+- The phone's list of this computer's apps no longer shows leftover menu entries of programs that
+  are not installed. Before, such an app could stay in the list, for example because a folder in
+  your home directory had the same name as the program.
 
 ## [2026.12.7] - 2026-12-23
 

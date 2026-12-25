@@ -35,9 +35,9 @@ QList<desktop::DesktopEntry> installedApps() {
         qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(QLatin1Char(':'), Qt::SkipEmptyParts);
     QList<desktop::DesktopEntry> apps =
         desktop::collectApps(files, desktops, QLocale::system().name());
+    // findExecutable takes an absolute path too, and only ever finds an executable file.
     apps.removeIf([](const desktop::DesktopEntry &e) {
-        return !e.tryExec.isEmpty() && QStandardPaths::findExecutable(e.tryExec).isEmpty() &&
-               !QFile::exists(e.tryExec);
+        return !e.tryExec.isEmpty() && QStandardPaths::findExecutable(e.tryExec).isEmpty();
     });
     return apps;
 }

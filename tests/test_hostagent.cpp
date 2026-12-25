@@ -248,6 +248,17 @@ class CollectingClient : public QLocalSocket {
 public:
     CollectingClient() { setOpenMode(QIODevice::WriteOnly | QIODevice::Unbuffered); }
     QByteArray sent() const { return sent_; }
+    // What the next calls of bytesToWrite() return, one value each. After them, and without any,
+    // it is the socket's own answer.
+    void reportsUnsent(const QList<qint64> &values) {
+        unsent_ = values;
+        asked_ = 0;
+    }
+    // How often bytesToWrite() was called since.
+    qsizetype timesAsked() const { return asked_; }
+    qint64 bytesToWrite() const override {
+        return unsent_.value(asked_++, QLocalSocket::bytesToWrite());
+    }
 
 protected:
     qint64 writeData(const char *data, qint64 size) override {
@@ -257,6 +268,8 @@ protected:
 
 private:
     QByteArray sent_;
+    QList<qint64> unsent_;
+    mutable qsizetype asked_ = 0;
 };
 
 // The call that loads the sink of this process's session 7.
@@ -304,6 +317,89 @@ private:
     QTemporaryDir dir_;
     QProcess process_;
 };
+
+// 20 ms of 48 kHz stereo s16.
+constexpr qsizetype kPcmFrame = 3840;
+
+// A parec that prints what it is fed.
+constexpr auto kEchoingParec = "#!/bin/sh\nexec /bin/cat\n";
+
+// Noise, the same on every call: no two frames of it are alike.
+QByteArray noise(qsizetype size) {
+    QByteArray pcm(size, '\0');
+    quint32 state = 7;
+    for (char &byte : pcm) {
+        state = state * 1103515245u + 12345u;
+        byte = char(state >> 16);
+    }
+    return pcm;
+}
+
+// Sends `client` the sound of a session whose parec, the one above, is fed `pcm` in pieces of
+// `sizes` and then the rest. Returns once parec has ended and the session has read all it printed.
+bool playsTo(CollectingClient *client, const QByteArray &pcm, const QList<qsizetype> &sizes,
+             QString *error) {
+    qint64 fed = 0, delivered = 0;  // before the session, whose processes may count to its end
+    hostagent::SessionAudio audio(7, 128000);
+    if (!audio.openSink(error) || !audio.attach(client, error)) return false;
+    QProcess *parec = nullptr;
+    const auto processes = audio.findChildren<QProcess *>();
+    for (QProcess *process : processes)
+        if (process->program() == QStringLiteral("parec")) parec = process;
+    if (!parec) {
+        *error = QStringLiteral("the session has no parec");
+        return false;
+    }
+    // This signal comes just before the one the session reads on, so what is there to read now is
+    // what the session is about to take.
+    QObject::connect(parec, &QProcess::channelReadyRead, parec,
+                     [&delivered, parec] { delivered += parec->bytesAvailable(); });
+
+    QList<QByteArray> pieces;
+    qsizetype cut = 0;
+    for (const qsizetype size : sizes) {
+        pieces << pcm.mid(cut, size);
+        cut += size;
+    }
+    pieces << pcm.mid(cut);
+    for (const QByteArray &piece : std::as_const(pieces)) {
+        fed += parec->write(piece);
+        // The next piece waits until this one is through, so the pipe never joins the two.
+        while (delivered < fed) {
+            if (parec->waitForReadyRead()) continue;
+            *error = QStringLiteral("parec printed %1 of %2 bytes").arg(delivered).arg(fed);
+            return false;
+        }
+    }
+    parec->closeWriteChannel();
+    const bool ended = parec->waitForFinished() && parec->exitStatus() == QProcess::NormalExit &&
+                       parec->exitCode() == 0;
+    *error = QStringLiteral("parec printed %1 of %2 bytes and %3")
+                 .arg(delivered)
+                 .arg(pcm.size())
+                 .arg(ended ? QStringLiteral("ended") : QStringLiteral("did not end well"));
+    return ended && delivered == pcm.size();
+}
+
+// The time of each frame in an audio stream. Nothing unless the stream is START, CONFIG and then
+// only frames, each with a time and with sound.
+std::optional<QList<quint64>> frameTimes(const QByteArray &stream) {
+    using Event = mirror::StreamDemuxer::Event;
+    mirror::StreamDemuxer demux(mirror::StreamDemuxer::Kind::Audio);
+    demux.feed(stream);
+    if (demux.next() != Event::Started || demux.next() != Event::Packet ||
+        !demux.takePacket().config)
+        return std::nullopt;
+    QList<quint64> times;
+    Event event = demux.next();
+    for (; event == Event::Packet; event = demux.next()) {
+        const mirror::MediaPacket frame = demux.takePacket();
+        if (frame.config || !frame.ptsUs || frame.payload.isEmpty()) return std::nullopt;
+        times << *frame.ptsUs;
+    }
+    if (event != Event::NeedMoreData) return std::nullopt;
+    return times;
+}
 #endif
 
 }  // namespace
@@ -933,6 +1029,71 @@ private slots:
         hostagent::useDeskIconTheme();
         QCOMPARE(QIcon::themeName(), theme);
     }
+
+    void listsAnAppOnlyWhenItsTryExecIsAProgram_data() {
+        // A null TryExec is left out of the entry; a path starts in the case's own directory.
+        QTest::addColumn<QString>("tryExec");
+        QTest::addColumn<bool>("listed");
+        QTest::newRow("no-try-exec") << QString() << true;
+        QTest::newRow("empty-try-exec") << QStringLiteral("") << true;
+        QTest::newRow("program-on-path") << QStringLiteral("program") << true;
+        QTest::newRow("path-to-a-program") << QStringLiteral("/bin/program") << true;
+        QTest::newRow("path-to-a-link-to-a-program") << QStringLiteral("/program-link") << true;
+        QTest::newRow("name-found-nowhere") << QStringLiteral("program-2") << false;
+        QTest::newRow("plain-file-on-path") << QStringLiteral("plain") << false;
+        QTest::newRow("path-to-a-link-to-a-folder") << QStringLiteral("/folder-link") << false;
+        QTest::newRow("program-only-in-working-directory") << QStringLiteral("script") << false;
+        QTest::newRow("path-to-a-plain-file") << QStringLiteral("/bin/plain") << false;
+        QTest::newRow("path-to-a-folder") << QStringLiteral("/work/folder") << false;
+        QTest::newRow("folder-in-working-directory") << QStringLiteral("folder") << false;
+        QTest::newRow("plain-file-in-working-directory") << QStringLiteral("notes") << false;
+    }
+
+    // The agent runs in the home directory, where anything may have the name of a missing program.
+    void listsAnAppOnlyWhenItsTryExecIsAProgram() {
+        QFETCH(QString, tryExec);
+        QFETCH(bool, listed);
+        const auto restoreHome = restoresVariable("XDG_DATA_HOME");
+        const auto restoreDirs = restoresVariable("XDG_DATA_DIRS");
+        const auto restorePath = restoresVariable("PATH");
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        // After the directory, so that it is left before it is removed.
+        const auto restoreWorkingDirectory =
+            qScopeGuard([dir = QDir::currentPath()] { QDir::setCurrent(dir); });
+
+        const auto write = [&root](const QString &name, const QByteArray &content,
+                                   QFileDevice::Permissions more = {}) {
+            QFile f(root.filePath(name));
+            return f.open(QIODevice::WriteOnly) && f.write(content) == content.size() &&
+                   f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | more);
+        };
+        for (const char *dir : {"bin", "work/folder", "data/applications"})
+            QVERIFY(QDir(root.path()).mkpath(QLatin1String(dir)));
+        QVERIFY(write(QStringLiteral("bin/program"), "#!/bin/sh\n", QFileDevice::ExeOwner));
+        QVERIFY(write(QStringLiteral("bin/plain"), "#!/bin/sh\n"));
+        QVERIFY(write(QStringLiteral("work/script"), "#!/bin/sh\n", QFileDevice::ExeOwner));
+        QVERIFY(write(QStringLiteral("work/notes"), "#!/bin/sh\n"));
+        QVERIFY(QFile::link(root.filePath(QStringLiteral("bin/program")),
+                            root.filePath(QStringLiteral("program-link"))));
+        QVERIFY(QFile::link(root.filePath(QStringLiteral("work/folder")),
+                            root.filePath(QStringLiteral("folder-link"))));
+
+        QByteArray entry = "[Desktop Entry]\nType=Application\nName=An App\nExec=program\n";
+        if (tryExec.startsWith(QLatin1Char('/'))) tryExec.prepend(root.path());
+        if (!tryExec.isNull()) entry += "TryExec=" + tryExec.toUtf8() + "\n";
+        QVERIFY(write(QStringLiteral("data/applications/an-app.desktop"), entry));
+
+        qputenv("XDG_DATA_HOME", root.filePath(QStringLiteral("data")).toLocal8Bit());
+        // Not empty: that would stand for the system's own directories.
+        qputenv("XDG_DATA_DIRS", root.filePath(QStringLiteral("no-data")).toLocal8Bit());
+        qputenv("PATH", root.filePath(QStringLiteral("bin")).toLocal8Bit());
+        QVERIFY(QDir::setCurrent(root.filePath(QStringLiteral("work"))));
+
+        QStringList ids;
+        for (const auto &app : hostagent::installedApps()) ids << app.id;
+        QCOMPARE(ids, listed ? QStringList{QStringLiteral("an-app")} : QStringList{});
+    }
 #endif
 
 #ifdef REMORA_TEST_SESSION_AUDIO
@@ -1151,6 +1312,48 @@ private slots:
         QVERIFY(!sound.payload.isEmpty());
         QCOMPARE(sound.ptsUs, std::optional<quint64>(0));
         QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::NeedMoreData);
+    }
+
+    // parec's output comes in pieces of any size, and what is left of one belongs to the frame the
+    // next completes: the client is sent the same bytes however the sound was cut. What is left
+    // at the end is no frame.
+    void framesTheSameSoundHoweverItIsCut() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        QVERIFY(pactl.addParec(kEchoingParec));
+        const QByteArray pcm = noise(4 * kPcmFrame + 1001);
+
+        QString error;
+        CollectingClient whole;
+        QVERIFY2(playsTo(&whole, pcm, QList<qsizetype>(4, kPcmFrame), &error), qPrintable(error));
+        CollectingClient cut;
+        QVERIFY2(playsTo(&cut, pcm, {1, 1001, 3839, 4096}, &error), qPrintable(error));
+
+        const auto times = frameTimes(whole.sent());
+        QVERIFY(times);
+        QCOMPARE(*times, (QList<quint64>{0, 20000, 40000, 60000}));
+        QCOMPARE(cut.sent(), whole.sent());
+    }
+
+    // A client with more than 32 KiB unsent gets no new frames. Their time passes all the same, or
+    // everything after a stall would play early.
+    void dropsFramesButNotTheirTimeWhenTheClientStalls() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        QVERIFY(pactl.addParec(kEchoingParec));
+
+        CollectingClient client;
+        client.reportsUnsent({0, 32768, 32769, 32769, 0});
+        QString error;
+        QVERIFY2(playsTo(&client, noise(5 * kPcmFrame), {}, &error), qPrintable(error));
+
+        // Once for each frame, so each value above was that frame's.
+        QCOMPARE(client.timesAsked(), qsizetype(5));
+        const auto times = frameTimes(client.sent());
+        QVERIFY(times);
+        QCOMPARE(*times, (QList<quint64>{0, 20000, 80000}));
     }
 #endif
 
