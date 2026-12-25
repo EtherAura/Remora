@@ -200,6 +200,8 @@ QString MirrorRegistration::error() const { return d_->error; }
 
 void MirrorRegistration::setSession(MirrorSessionState s) {
     if (!ok() || d_->entry.session == s) return;
+    // Lost is final: started(true) can arrive after control disconnects during audio setup.
+    if (d_->entry.session == MirrorSessionState::Lost) return;
     d_->entry.session = s;
     d_->writeEntry();
 }
