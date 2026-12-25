@@ -397,10 +397,14 @@ bool containerDevicesStale(const QStringList &devices, const ResolvedConfig &rc)
 QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err = nullptr,
                          const LineSink &log = {}, int timeoutMs = 0);
 
-// Local mirror clients currently attached to a target — mirror, splash, PIP, app windows and
-// desktop sessions alike, by the registry (Spawner::mirrors). The auto-sleep idle signal:
-// 0 = nobody is looking at the device.
+// Local mirror clients on this exact adb serial — mirror, splash, PIP, app windows and
+// desktop sessions alike, by the registry (Spawner::mirrors). An empty target counts nothing.
 int countMirrorClients(Spawner &sp, const QString &target);
+
+// Auto-sleep also recognises doConnect's direct adbd fallback for a bare bridge profile.
+// With no exact match and a possible direct serial in the same snapshot, a positive
+// timeoutMs allows one bounded inspect to verify the container address.
+int countMirrorClients(Spawner &sp, const RunContext &ctx, const QString &target, int timeoutMs);
 
 // THIS instance's mirror windows on an adb target — the main mirror and the boot splash that
 // becomes it, never a PIP, an app or a desktop window (core instanceMirrors). What the reaps

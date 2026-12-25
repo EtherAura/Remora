@@ -1461,13 +1461,16 @@ bool containerDevicesStale(const QStringList &devices, const ResolvedConfig &rc)
     return false;
 }
 
+static bool isDeviceIpv4(const QString &addr) {
+    // A zero offset formats the address in dotted decimal. Require an exact match because
+    // ipv4Offset also accepts a subnet suffix and inspect can join several network addresses.
+    return !addr.isEmpty() && addr != QLatin1String("0.0.0.0") && ipv4Offset(addr, 0) == addr;
+}
+
 static QString inspectedIpv4(const ProcResult &reply) {
     if (reply.rc != 0) return {};
     const QString addr = reply.out.trimmed();
-    // A zero offset formats the address in dotted decimal. Require an exact match because
-    // ipv4Offset also accepts a subnet suffix and inspect can join several network addresses.
-    if (addr == QLatin1String("0.0.0.0") || ipv4Offset(addr, 0) != addr) return {};
-    return addr;
+    return isDeviceIpv4(addr) ? addr : QString();
 }
 
 QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const LineSink &log,
@@ -1492,14 +1495,55 @@ QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const
     return QStringLiteral("%1:%2").arg(addr).arg(ctx.rc.containerAdbPort);
 }
 
+// The direct fallback uses adbd's own port, independent of hostAdbPort and containerAdbPort.
+static constexpr QLatin1String kAdbdPortSuffix{":5555"};
+
+static QStringList directAdbInspectArgv(const RunContext &ctx) {
+    return {QStringLiteral("docker"), QStringLiteral("inspect"), QStringLiteral("-f"),
+            QStringLiteral("{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"),
+            ctx.rc.containerName};
+}
+
+static bool hasDirectAdbCandidate(const QVector<MirrorEntry> &mirrors) {
+    for (const MirrorEntry &m : mirrors)
+        if (m.serial.endsWith(kAdbdPortSuffix) &&
+            isDeviceIpv4(m.serial.chopped(kAdbdPortSuffix.size())))
+            return true;
+    return false;
+}
+
+static int countOnSerial(const QVector<MirrorEntry> &mirrors, const QString &target) {
+    MirrorQuery q;
+    q.target = target;
+    return int(selectMirrors(mirrors, q).size());
+}
+
 int countMirrorClients(Spawner &sp, const QString &target) {
     // The registry, not `pgrep -fc`: on Windows that answered 0 whatever was open, and auto-sleep
     // took 0 for "nobody is looking" and froze a device in use. An empty target counts nothing —
     // an unconstrained query would count every client on the machine.
     if (target.isEmpty()) return 0;
-    MirrorQuery q;
-    q.target = target;
-    return int(selectMirrors(sp.mirrors(), q).size());
+    return countOnSerial(sp.mirrors(), target);
+}
+
+int countMirrorClients(Spawner &sp, const RunContext &ctx, const QString &target, int timeoutMs) {
+    if (timeoutMs <= 0 || ctx.backend != Backend::Bare ||
+        ctx.rc.networkMode != QLatin1String("bridge") || target != ctx.rc.target ||
+        !target.startsWith(QLatin1String("localhost:")))
+        return countMirrorClients(sp, target);
+
+    const auto mirrors = sp.mirrors();
+    const int exact = countOnSerial(mirrors, target);
+    if (exact > 0 || !hasDirectAdbCandidate(mirrors)) return exact;
+
+    // doConnect switches just that session, not the profile. Verify its current container
+    // address once against the same snapshot, even if several devices are on port 5555.
+    const ProcResult ip = sp.runTimed(directAdbInspectArgv(ctx), timeoutMs);
+    // inspectedIpv4 trims whitespace; even a blank extra line is a second record here.
+    static const QRegularExpression oneLine(QStringLiteral(R"(\A[^\r\n]*(?:\r?\n)?\z)"));
+    if (!oneLine.match(ip.out).hasMatch()) return 0;
+    const QString addr = inspectedIpv4(ip);
+    return addr.isEmpty() ? 0 : countOnSerial(mirrors, addr + kAdbdPortSuffix);
 }
 
 PipClose closePip(Spawner &sp, const QString &title) {
@@ -2142,15 +2186,10 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
         // answered instantly on the container IP over plain IPv4 (bd remora-e5x.16). The shim
         // exists for images whose adbd binds IPv6-only; when adbd takes the direct connection,
         // this image is not one of them, so switch the session to the container IP and move on.
-        // Port 5555 here is adbd's OWN port — containerAdbPort is the shim's.
         if (ctx.backend == Backend::Bare && i == 2 && target.startsWith(QLatin1String("localhost"))) {
-            const QString cip = inspectedIpv4(
-                sp.run({"docker", "inspect", "-f",
-                        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-                        ctx.rc.containerName},
-                       {}, log));
+            const QString cip = inspectedIpv4(sp.run(directAdbInspectArgv(ctx), {}, log));
             if (!cip.isEmpty()) {
-                const QString direct = cip + QStringLiteral(":5555");
+                const QString direct = cip + kAdbdPortSuffix;
                 sp.run({"adb", "connect", direct}, {}, log);
                 if (adbDeviceReady(sp.run({"adb", "-s", direct, "get-state"}, {}, log))) {
                     log(QStringLiteral("stdout"),

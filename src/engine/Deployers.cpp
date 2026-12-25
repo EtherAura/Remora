@@ -987,6 +987,38 @@ static StepResult archVariantPreflight(Spawner &sp, const RunContext &ctx,
     return StepResult::good(passedChecks + QStringLiteral(", ") + diagnostic.preflightDetail);
 }
 
+static ProcResult provisionInspect(Spawner &sp, const RunContext &ctx, const LineSink &log,
+                                   const QString &format) {
+    const QString &name = ctx.rc.containerName;
+    const QStringList argv =
+        ctx.backend == Backend::Bare
+            ? QStringList{"docker", "inspect", "-f", format, name}
+            : Spawner::sshArgv(ctx.guest,
+                               QStringLiteral("docker inspect -f '%1' %2").arg(format, name));
+    return sp.run(argv, {}, log);
+}
+
+// `docker start` also succeeds on an already running container. Only a confirmed stop
+// before the start tells us to show the splash animation for a fresh boot.
+static bool containerConfirmedStopped(Spawner &sp, const RunContext &ctx, const LineSink &log) {
+    const ProcResult state = provisionInspect(sp, ctx, log, QStringLiteral("{{.State.Running}}"));
+    return state.rc == 0 && state.out.trimmed() == QLatin1String("false");
+}
+
+// A failed inspect can leave a partial address on stdout. It says nothing about drift.
+static bool provisionNetworkStale(Spawner &sp, const RunContext &ctx, const LineSink &log) {
+    const ProcResult net = provisionInspect(sp, ctx, log, QString::fromUtf8(kNetworkInspectFormat));
+    return net.rc == 0 && containerNetworkStale(net.out, ctx.rc);
+}
+
+// The updater channel is fixed at create time. An empty bind list is evidence that the
+// channel is missing only if Docker actually returned the list.
+static bool provisionUpdaterStale(Spawner &sp, const RunContext &ctx, const LineSink &log) {
+    const ProcResult binds = provisionInspect(
+        sp, ctx, log, QStringLiteral("{{range .HostConfig.Binds}}{{println .}}{{end}}"));
+    return binds.rc == 0 && containerLacksUpdaterBind(binds.out, ctx.rc);
+}
+
 // A failed start need not mean the name is free, and a lost SSH reply says nothing about
 // whether a removal took effect. Ask Docker separately: even for a missing container, start's
 // last diagnostic is just "failed to start containers".
@@ -1006,7 +1038,7 @@ static bool containerConfirmedAbsent(Spawner &sp, const RunContext &ctx, const L
 }
 
 static StepResult startOrCreateContainer(Spawner &sp, const RunContext &ctx, const LineSink &log,
-                                         bool wasRunning, bool recreate) {
+                                         bool wasStopped, bool recreate) {
     const QString &name = ctx.rc.containerName;
     const bool remote = ctx.backend == Backend::Remote;
     const auto run = [&](const QStringList &argv) {
@@ -1017,7 +1049,7 @@ static StepResult startOrCreateContainer(Spawner &sp, const RunContext &ctx, con
                                     : QStringList{"docker", "start", name};
     const ProcResult attempt = run(op);
     if (!recreate && attempt.rc == 0) {
-        if (!wasRunning) appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
+        if (wasStopped) appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
         return StepResult::good(QStringLiteral("started existing %1").arg(name));
     }
     if (attempt.rc != 0 && !containerConfirmedAbsent(sp, ctx, log)) {
@@ -1329,62 +1361,41 @@ private:
     }
     StepResult provision(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "provision");
-        // `docker start` on an ALREADY-running container is a silent no-op — judge whether a
-        // fresh Android boot starts by the pre-start state, and tell the splash (REMORA_BOOTING)
-        // only then, so no animation plays over a container that never rebooted.
-        const bool wasRunning =
-            sp_.run({"docker", "inspect", "-f", "{{.State.Running}}", ctx.rc.containerName}, {},
-                    log)
-                .out.trimmed() == QLatin1String("true");
+        const bool wasStopped = containerConfirmedStopped(sp_, ctx, log);
         // Starting an existing container is only correct while its IMAGE is still the one we
         // resolve to. Rebuilding a tag leaves the container pinned to the OLD image id, and a bare
         // `docker start` then silently runs it — after a multi-hour source build that reads as "the
         // rebuild did nothing", with every check reporting the previous behaviour (bd
         // remora-4ei.67). The smart-run gate upstream only inspects a RUNNING container, so a
         // merely stopped one reached here unchecked.
-        const QString curImg =
-            sp_.run({"docker", "inspect", "-f", "{{.Image}}", ctx.rc.containerName}, {}, log)
-                .out.trimmed();
-        const QString wantImg =
-            sp_.run({"docker", "image", "inspect", "-f", "{{.Id}}", ctx.rc.imageTag}, {}, log)
-                .out.trimmed();
+        const ProcResult current = provisionInspect(sp_, ctx, log, QStringLiteral("{{.Image}}"));
+        const ProcResult wanted =
+            sp_.run({"docker", "image", "inspect", "-f", "{{.Id}}", ctx.rc.imageTag}, {}, log);
+        const QString curImg = current.out.trimmed();
+        const QString wantImg = wanted.out.trimmed();
         // Both must be known before calling it stale: a missing container or an unbuilt tag give
         // empty strings, and treating those as a mismatch would recreate on every deploy.
-        const bool staleImage = !curImg.isEmpty() && !wantImg.isEmpty() && curImg != wantImg;
+        const bool staleImage = current.rc == 0 && wanted.rc == 0 && !curImg.isEmpty() &&
+                                !wantImg.isEmpty() && curImg != wantImg;
         // Networking is fixed at CREATE time, so the same rule applies to it: a container made on
         // the bridge keeps the bridge however the profile is now configured (bd remora-400).
-        const bool staleNet = containerNetworkStale(
-            sp_.run({"docker", "inspect", "-f", QString::fromUtf8(kNetworkInspectFormat),
-                     ctx.rc.containerName},
-                    {}, log)
-                .out,
-            ctx.rc);
+        const bool staleNet = provisionNetworkStale(sp_, ctx, log);
         // Devices are fixed at CREATE time too, and the camera is the one that DRIFTS: a
         // container created while the camera was absent carries only its GPU nodes, so a plain
         // `docker start` runs it with the resolver's /dev/video* never passed through and every
-        // check green (bd remora-usn0). Gated on curImg like the image rule: a missing container
-        // inspects to an empty device list, and that must not read as stale — it is about to be
-        // created with the right devices anyway.
-        const bool staleDevs =
-            !curImg.isEmpty() &&
-            containerDevicesStale(
-                sp_.run({"docker", "inspect", "-f",
-                         "{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}",
-                         ctx.rc.containerName},
-                        {}, log)
-                    .out.simplified()
-                    .split(QLatin1Char(' '), Qt::SkipEmptyParts),
-                ctx.rc);
-        // The updater channel is a bind, fixed at create time like the rest: a container made
-        // before it existed keeps showing an updater that can neither see nor ask for an update.
-        const bool staleUpdater =
-            !curImg.isEmpty() &&
-            containerLacksUpdaterBind(
-                sp_.run({"docker", "inspect", "-f",
-                         "{{range .HostConfig.Binds}}{{println .}}{{end}}", ctx.rc.containerName},
-                        {}, log)
-                    .out,
-                ctx.rc);
+        // check green (bd remora-usn0). Keep skipping the list probes on an empty .Image,
+        // but judge each list by its own exit status, even when the list is empty.
+        bool staleDevs = false, staleUpdater = false;
+        if (!curImg.isEmpty()) {
+            const ProcResult devices = provisionInspect(
+                sp_, ctx, log,
+                QStringLiteral("{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}"));
+            staleDevs = devices.rc == 0 &&
+                        containerDevicesStale(
+                            devices.out.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts),
+                            ctx.rc);
+            staleUpdater = provisionUpdaterStale(sp_, ctx, log);
+        }
         const bool recreate = ctx.replaceOwn || staleImage || staleNet || staleDevs || staleUpdater;
         if (recreate) {
             log(QStringLiteral("stdout"),
@@ -1406,7 +1417,7 @@ private:
                     : QStringLiteral("%1 no longer matches the profile — recreating")
                           .arg(ctx.rc.containerName));
         }
-        return startOrCreateContainer(sp_, ctx, log, wasRunning, recreate);
+        return startOrCreateContainer(sp_, ctx, log, wasStopped, recreate);
     }
     StepResult bootWait(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "boot-wait");
@@ -1660,29 +1671,9 @@ private:
     StepResult provision(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "provision");
         const QString c = ctx.rc.containerName;
-        // Same fresh-boot judgement as bare: only a not-running container boots on `docker start`.
-        const bool wasRunning =
-            sp_.run(Spawner::sshArgv(ctx.guest,
-                                     "docker inspect -f '{{.State.Running}}' " + c),
-                    {}, log)
-                .out.trimmed() == QLatin1String("true");
-        // Networking is fixed at create time here too — see the bare provision (bd remora-400).
-        const bool staleNet = containerNetworkStale(
-            sp_.run(Spawner::sshArgv(ctx.guest,
-                                     QStringLiteral("docker inspect -f '%1' %2")
-                                         .arg(QString::fromUtf8(kNetworkInspectFormat), c)),
-                    {}, log)
-                .out,
-            ctx.rc);
-        // …and so is the updater channel's bind. An inspect that fails (no container yet) prints
-        // nothing to its stdout, which must not read as a missing bind: there is nothing to
-        // recreate, and the run below creates it with the bind.
-        const ProcResult binds = sp_.run(
-            Spawner::sshArgv(ctx.guest, QStringLiteral("docker inspect -f "
-                                                       "'{{range .HostConfig.Binds}}{{println .}}"
-                                                       "{{end}}' %1").arg(c)),
-            {}, log);
-        const bool staleUpdater = binds.rc == 0 && containerLacksUpdaterBind(binds.out, ctx.rc);
+        const bool wasStopped = containerConfirmedStopped(sp_, ctx, log);
+        const bool staleNet = provisionNetworkStale(sp_, ctx, log);
+        const bool staleUpdater = provisionUpdaterStale(sp_, ctx, log);
         const bool recreate = ctx.replaceOwn || staleNet || staleUpdater;
         if (recreate) {
             log(QStringLiteral("stdout"),
@@ -1694,7 +1685,7 @@ private:
                                : QStringLiteral("%1 no longer matches the profile — recreating")
                                      .arg(c));
         }
-        return startOrCreateContainer(sp_, ctx, log, wasRunning, recreate);
+        return startOrCreateContainer(sp_, ctx, log, wasStopped, recreate);
     }
     StepResult bootWait(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "boot-wait");

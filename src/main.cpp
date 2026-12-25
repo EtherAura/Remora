@@ -915,11 +915,14 @@ static int cmdAutoSleep(const QStringList &a) {
         cfg = profile.reload();
         return cfg.advanced.autoSleepMinutes;
     };
+    RunContext ctx;  // resolve and count against the same profile on each enabled tick
     ops.resolveTarget = [&] {
-        return resolveAdbTarget(sp, makeContext(cfg, inferBackend(cfg)), nullptr, {},
-                                kTargetTimeoutMs);
+        ctx = makeContext(cfg, inferBackend(cfg));
+        return resolveAdbTarget(sp, ctx, nullptr, {}, kTargetTimeoutMs);
     };
-    ops.mirrorClients = [&](const QString &target) { return countMirrorClients(sp, target); };
+    ops.mirrorClients = [&](const QString &target) {
+        return countMirrorClients(sp, ctx, target, kTargetTimeoutMs);
+    };
     ops.freeze = [&] {
         return sleepRun(inferBackend(cfg), cfg, sink, sp, std::nullopt, inst);
     };

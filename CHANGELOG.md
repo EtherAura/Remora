@@ -20,10 +20,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- A brief Docker or SSH error during startup no longer makes Remora remove and
+  recreate a good container or show the boot animation for one already running.
 - Auto-sleep no longer pauses a device on the default timer after you rename or delete its profile.
 - If a container cannot be started or removed, Remora now shows the original error
   instead of saying the container name is already in use.
 - Auto-sleep no longer pauses a device in use after its IP address or port changes.
+- Auto-sleep no longer pauses a device while its window is open over the direct
+  connection Remora uses when the port forwarder is unreachable.
 - After a failed or interrupted start, `remora status` no longer says the device is down
   when a Docker or SSH error prevents it from checking.
 - Connect no longer hangs if Docker or SSH stalls while Remora checks for a previous

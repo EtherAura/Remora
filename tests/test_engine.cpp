@@ -518,10 +518,8 @@ public:
             cmd.contains("HostConfig.Devices"))
             return containerRunning ? R(0, containerDevices) : R(1, {}, "No such container");
         // TWO different probes wear this field. connect/sleep ask for "{{.State.Running}}
-        // {{.State.Paused}}" and read both; provision asks for "{{.State.Running}}" alone and
-        // compares the whole trimmed output against "true". Answering the two-field string to both
-        // made provision read every running container as NOT running, so it appended REMORA_BOOTING
-        // for a boot that never happened — a real deploy gets "true" and does not.
+        // {{.State.Paused}}" and read both; provision asks for "{{.State.Running}}" alone
+        // and needs a single word to know whether a successful start means a fresh boot.
         if (argv.mid(0, 2) == QStringList{"docker", "inspect"} && cmd.contains("State.Running")) {
             if (!containerRunning) return R(1, {}, "No such container");
             if (!cmd.contains("State.Paused")) return R(0, "true");
@@ -1537,6 +1535,16 @@ class TestEngine : public QObject {
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
     enum class HandshakePath { Initial, Reconnect, Direct };
     enum class ProvisionPath { Start, ReplaceOwn, Stale };
+    enum class ProvisionOutcome { Start, StartAndMark, Recreate, Create };
+    // By default every probe agrees with the profile in provisionInspectEvidence.
+    struct ProvisionInspects {
+        ProcResult running{0, "true\n", {}};
+        ProcResult image{0, smartImageId() + '\n', {}};
+        ProcResult tag{0, smartImageId() + '\n', {}};
+        ProcResult network{0, "lan=192.0.2.77 \n", {}};
+        ProcResult devices{0, "/dev/video0\n", {}};
+        ProcResult binds{0, "/srv/updater:/rezmods/updater\n", {}};
+    };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
     enum class BootOutcome { Ready, Unfinished, Unreadable, Intermittent, Unstable, Lost };
     struct BootCall {
@@ -2555,6 +2563,123 @@ esac
         } else if (!create) {
             QCOMPARE(sink.details, QStringList{"provision: started existing " + name});
         }
+    }
+
+    void provisionInspectEvidence_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProvisionInspects>("replies");
+        QTest::addColumn<ProvisionOutcome>("outcome");
+
+        using enum ProvisionOutcome;
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, const ProvisionInspects &replies,
+                                 ProvisionOutcome outcome = Start) {
+                QTest::newRow(prefix + name) << b << replies << outcome;
+            };
+            const ProcResult failed{1, {}, "Cannot connect to Docker"};
+            if (b == Backend::Bare) {
+                const ProcResult other{0, smartImageId(true) + '\n', {}};
+                const ProcResult failedId{1, other.out, "read failed"};
+                row("container-image-failed", {.image = failedId});
+                row("tag-id-failed", {.tag = failedId});
+                row("container-image-empty", {.image = {}});
+                row("tag-id-empty", {.tag = {}});
+                row("different-image", {.image = other}, Recreate);
+                row("devices-failed", {.devices = failed});
+                row("devices-empty", {.devices = {}}, Recreate);
+                row("failed-image-missing-camera", {.image = failedId, .devices = {}}, Recreate);
+            }
+            const ProcResult cut{b == Backend::Bare ? 1 : 255, "lan=192.0.2.7", "Connection lost"};
+            row("network-failed-partial", {.network = cut});
+            row("network-empty", {.network = {}});
+            row("wrong-network", {.network = {0, "lan-old=192.0.2.77 \n", {}}}, Recreate);
+            row("wrong-pin", {.network = {0, "lan=192.0.2.7 \n", {}}}, Recreate);
+            row("binds-failed", {.binds = failed});
+            row("binds-empty", {.binds = {}}, Recreate);
+            row("failed-network-missing-bind", {.network = cut, .binds = {}}, Recreate);
+
+            row("running-false", {.running = {0, "false", {}}}, StartAndMark);
+            row("running-padded-false", {.running = {0, " \tfalse \r\n", {}}}, StartAndMark);
+            row("running-failed-false", {.running = {1, "false\n", "read failed"}});
+            row("running-timeout-false", {.running = {124, "false", {}}});
+            row("running-failed-empty", {.running = failed});
+            row("running-empty", {.running = {}});
+            row("running-truncated", {.running = {0, "fal", {}}});
+            row("running-longer", {.running = {0, "falsehood", {}}});
+            row("running-multiline", {.running = {0, "false\ntrue\n", {}}});
+            row("running-true", {});
+
+            const ProcResult gone{1, {}, "No such container"};
+            row("missing-container", {.running = gone, .image = gone, .network = gone,
+                                      .devices = gone, .binds = gone}, Create);
+        }
+    }
+
+    void provisionInspectEvidence() {
+        QFETCH(Backend, backend);
+        QFETCH(ProvisionInspects, replies);
+        QFETCH(ProvisionOutcome, outcome);
+
+        const ScopedLocalDockerIsGuest daemon(false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto cfg = withGuest(updaterProfile());
+        cfg.backend.rezmodsDir = QStringLiteral("/srv");
+        cfg.input.cameraDevices = QStringList{QStringLiteral("/dev/video0")};
+        auto ctx = makeContext(cfg, backend);
+        QVERIFY(!ctx.replaceOwn);
+        QCOMPARE(ctx.rc.cameraDevices, QStringList{QStringLiteral("/dev/video0")});
+        QVERIFY(!ctx.rc.updaterDir.isEmpty());
+        QCOMPARE(ctx.rc.macvlanIp.value_or(QString()), QStringLiteral("192.0.2.77"));
+        ctx.statusPath = dir.filePath(QStringLiteral("status"));
+        appendStatusLine(ctx.statusPath, QStringLiteral("starting..."));
+
+        FakeSpawner sp;
+        const bool remote = backend == Backend::Remote;
+        const bool remove = outcome == ProvisionOutcome::Recreate;
+        const bool missing = outcome == ProvisionOutcome::Create;
+        sp.startOk = !missing;
+        QStringList probes;
+        const auto probe = [&](const QStringList &argv, const ProcResult &reply) {
+            sp.provisionReplies[argv] = reply;
+            probes << argv.join(' ');
+        };
+        const auto inspect = [&](const QString &format, const ProcResult &reply) {
+            const QString &name = ctx.rc.containerName;
+            const QStringList argv = remote
+                ? Spawner::sshArgv(ctx.guest, QStringLiteral("docker inspect -f '%1' %2")
+                                                  .arg(format, name))
+                : QStringList{"docker", "inspect", "-f", format, name};
+            probe(argv, reply);
+        };
+        inspect("{{.State.Running}}", replies.running);
+        if (!remote) {
+            inspect("{{.Image}}", replies.image);
+            probe({"docker", "image", "inspect", "-f", "{{.Id}}", ctx.rc.imageTag}, replies.tag);
+        }
+        inspect(QString::fromUtf8(kNetworkInspectFormat), replies.network);
+        if (!remote && !replies.image.out.isEmpty())
+            inspect("{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}", replies.devices);
+        if (remote || !replies.image.out.isEmpty())
+            inspect("{{range .HostConfig.Binds}}{{println .}}{{end}}", replies.binds);
+
+        auto deployer = makeDeployer(backend, sp);
+        const auto steps = deployer->steps(ctx);
+        const auto provision = std::find_if(steps.begin(), steps.end(), [](const Step &step) {
+            return step.name == QLatin1String("provision");
+        });
+        QVERIFY(provision != steps.end());
+        RecordingSink sink;
+        QVERIFY(runChain({*provision}, sink));
+        QCOMPARE(sp.calls.mid(0, probes.size()), probes);
+        QCOMPARE(countCalls(sp, "docker rm -f "), remove ? 1 : 0);
+        QCOMPARE(countCalls(sp, "docker start "), remove ? 0 : 1);
+        QCOMPARE(countCalls(sp, "{{.Name}}"), missing ? 1 : 0);
+        QCOMPARE(countCalls(sp, "docker run "), remove || missing ? 1 : 0);
+        const bool boot = outcome != ProvisionOutcome::Start;
+        QCOMPARE(statusFileText(ctx.statusPath), boot ? QStringLiteral("starting...\nREMORA_BOOTING\n")
+                                                      : QStringLiteral("starting...\n"));
     }
 
     void provisionDoesNotSignalBootWhenRunFails() {
@@ -16057,6 +16182,133 @@ esac
         QVERIFY(ep.idle(30, 5));
         ep.markAttempted();
         QVERIFY(!ep.idle(30, 5));
+    }
+
+    void autoSleepCountsDirectAdbFallback() {
+        // Exercise a local Docker host even on a client that normally uses a guest.
+        const auto restore = qScopeGuard([guest = localDockerIsGuest()] {
+            setLocalDockerIsGuest(guest);
+        });
+        setLocalDockerIsGuest(false);
+        RemoraConfig cfg;
+        cfg.backend.containerName = QStringLiteral("remora-direct");
+        cfg.backend.hostAdbPort = 5577;
+        const auto ctx = makeContext(cfg, Backend::Bare);
+        const QString published = ctx.rc.target;
+        QCOMPARE(published, QStringLiteral("localhost:5577"));
+
+        // The fourth handshake succeeds on adbd itself, not either forwarder port.
+        FakeSpawner launch;
+        launch.addressInspectResult = ProcResult{0, "192.0.2.7\n", {}};
+        launch.adbStates = QStringList{"", "", "", "device"};
+        RecordingSink sink;
+        const StepResult r = doConnect(launch, ctx, sink, 4, 0, 0, 1);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(launch.calls.count("adb connect " + published), 3);
+        const auto mirrors = launch.calls.filter(" mirror -s ");
+        QCOMPARE(mirrors.size(), 1);
+        QVERIFY(mirrors.first().startsWith("DETACH "));
+        const QString serial = mirrors.first().section(" mirror -s ", 1).section(' ', 0, 0);
+        QCOMPARE(serial, QStringLiteral("192.0.2.7:5555"));
+        const QString inspect = QStringLiteral("docker inspect -f {{range .NetworkSettings.Networks}}"
+                                               "{{.IPAddress}}{{end}} %1").arg(ctx.rc.containerName);
+        QCOMPARE(launch.calls.count(inspect), 1);
+
+        FakeSpawner sp;
+        sp.addressInspectResult = launch.addressInspectResult;
+        const auto window = mirrorAt(4242, serial, QStringLiteral("Phone"));
+        sp.mirrorSnapshots = {{window}};
+        constexpr int timeoutMs = 10000;
+        SelfImageWatch self;
+        AutoSleepState st;
+        AutoSleepOps ops;
+        int freezes = 0;
+        ops.autoSleepMinutes = [] { return 1; };
+        ops.resolveTarget = [&] { return resolveAdbTarget(sp, ctx, nullptr, {}, timeoutMs); };
+        ops.mirrorClients = [&](const QString &target) {
+            return countMirrorClients(sp, ctx, target, timeoutMs);
+        };
+        ops.freeze = [&] {
+            ++freezes;
+            return true;
+        };
+        ops.say = [](const QString &) {};
+        const auto tick = [&] { return runAutoSleepTick(self, st, ops, 30); };
+
+        // Three minutes on a one-minute threshold. Fresh resolution still gives localhost.
+        constexpr int polls = 6;
+        for (int i = 0; i < polls; ++i) {
+            QCOMPARE(tick(), AutoSleepTick::ClientAttached);
+            QCOMPARE(st.target, published);
+            QCOMPARE(st.episode.idleSec, 0);
+        }
+        QCOMPARE(freezes, 0);
+        QCOMPARE(sp.mirrorQueries, polls);
+        QCOMPARE(sp.calls, QStringList(polls, inspect));
+        QCOMPARE(sp.timedCallsMs, QList<int>(polls, timeoutMs));
+        sp.calls.clear();
+        sp.timedCallsMs.clear();
+        sp.mirrorSnapshots.clear();
+        QCOMPARE(tick(), AutoSleepTick::Waiting);
+        QCOMPARE(st.episode.idleSec, 30);
+        QCOMPARE(freezes, 0);
+        QCOMPARE(tick(), AutoSleepTick::Froze);
+        QCOMPARE(st.episode.idleSec, 60);
+        QCOMPARE(freezes, 1);
+        QCOMPARE(tick(), AutoSleepTick::Waiting);
+        QCOMPARE(freezes, 1);
+        QVERIFY(sp.calls.isEmpty());
+
+        // An exact lookup stays exact. A profile alone, even with this candidate, is
+        // insufficient if the target isn't its published local port.
+        sp.mirrorSnapshots = {{window}};
+        QCOMPARE(countMirrorClients(sp, published), 0);
+        QCOMPARE(ops.mirrorClients({}), 0);
+        QCOMPARE(ops.mirrorClients(published + '0'), 0);
+        QCOMPARE(countMirrorClients(sp, ctx, published, 0), 0);
+        const auto remote = makeContext(cfg, Backend::Remote);
+        QCOMPARE(countMirrorClients(sp, remote, remote.rc.target, timeoutMs), 0);
+        auto lan = withMacvlan(cfg);
+        const auto autoIp = makeContext(lan, Backend::Bare);
+        QCOMPARE(countMirrorClients(sp, autoIp, QStringLiteral("192.0.2.7:5556"), timeoutMs), 0);
+        lan.network.macvlanIp = QStringLiteral("192.0.2.7");
+        const auto macvlan = makeContext(lan, Backend::Bare);
+        QCOMPARE(countMirrorClients(sp, macvlan, macvlan.rc.target, timeoutMs), 0);
+        sp.mirrorSnapshots = {{window, mirrorAt(111, published, QStringLiteral("Phone"))}};
+        QCOMPARE(ops.mirrorClients(published), 1);
+        QVERIFY(sp.calls.isEmpty());
+        for (const char *other : {"", ":5555", "localhost:5555", "192.0.2.7", "192.0.2.7:55550",
+                                  "192.0.2.7:5556", "192.0.2.7:05555", "192.0.2.7/24:5555",
+                                  "192.0.256.7:5555", "192.0.02.7:5555", "0.0.0.0:5555",
+                                  "192.0.2.7\n:5555", "192.0.2.7:5555\n"}) {
+            sp.mirrorSnapshots = {{mirrorAt(111, other, QStringLiteral("Other"))}};
+            QCOMPARE(ops.mirrorClients(published), 0);
+            QVERIFY2(sp.calls.isEmpty(), other);
+        }
+        QVERIFY(sp.timedCallsMs.isEmpty());
+
+        // One bounded inspect per snapshot, counting only exact matches to its answer.
+        const auto probe = [&](const QVector<MirrorEntry> &entries, const ProcResult &reply,
+                               int expected) {
+            FakeSpawner watcher;
+            watcher.mirrorSnapshots = {entries};
+            watcher.addressInspectResult = reply;
+            QCOMPARE(countMirrorClients(watcher, ctx, published, timeoutMs), expected);
+            QCOMPARE(watcher.mirrorQueries, 1);
+            QCOMPARE(watcher.calls, QStringList{inspect});
+            QCOMPARE(watcher.timedCallsMs, QList<int>{timeoutMs});
+        };
+        const auto other = mirrorAt(111, QStringLiteral("192.0.2.70:5555"), QStringLiteral("Other"));
+        const auto longer = mirrorAt(222, serial + '0', QStringLiteral("Other"));
+        const auto app = mirrorAt(333, serial, QStringLiteral("App"), MirrorKind::App);
+        probe({other, longer}, {0, "192.0.2.7\n", {}}, 0);
+        probe({other, window, longer, app}, {0, "192.0.2.7\r\n", {}}, 2);
+        probe({window}, {1, "192.0.2.7\n", {}}, 0);
+        probe({window}, {124, "192.0.2.7\n", "Timed out"}, 0);
+        probe({window}, {0, {}, {}}, 0);
+        probe({window}, {0, "192.0.2", {}}, 0);
+        probe({window}, {0, "192.0.2.7\n192.0.2.8\n", {}}, 0);
+        probe({window}, {0, "192.0.2.7\n\n", {}}, 0);
     }
 
     void autoSleepFollowsChangedTarget_data() {
