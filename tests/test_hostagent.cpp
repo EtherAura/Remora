@@ -152,7 +152,9 @@ case "$*" in
 load-module\ *) echo 7001 ;;
 '-f json list sink-inputs')
     while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$dir/streams.json" ;;
-move-sink-input\ *) printf '%s\n' "$*" >> "$dir/moves" ;;
+move-sink-input\ *)
+    printf '%s\n' "$*" >> "$dir/moves"
+    if [ -e "$dir/refuse-moves" ]; then exit 1; fi ;;
 unload-module\ *) ;;
 subscribe)
     printf '%s\n' "$PULSE_SERVER" >> "$dir/servers"
@@ -178,7 +180,12 @@ esac
     bool lists(const QByteArray &json) {
         return write(dir_.filePath(QStringLiteral("streams.json")), json);
     }
-    // Every move so far, oldest first.
+    // Whether moves fail from now on. They are logged either way.
+    bool refusesMoves(bool refuse) {
+        const QString marker = dir_.filePath(QStringLiteral("refuse-moves"));
+        return refuse ? write(marker, "") : QFile::remove(marker);
+    }
+    // Every move tried so far, oldest first.
     QStringList moves() const { return logged(QStringLiteral("moves")); }
     // The server each `subscribe` was pointed at.
     QStringList servers() const { return logged(QStringLiteral("servers")); }
@@ -194,6 +201,45 @@ private:
         return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush();
     }
     QTemporaryDir dir_;
+};
+
+// A stream of process `pid`, as `list sink-inputs` prints it; headed for `target` if one is given.
+QByteArray streamOf(qint64 pid, int index, const QString &target = {}) {
+    QByteArray json = R"({"index":)" + QByteArray::number(index) +
+                      R"(,"properties":{"application.process.id":")" + QByteArray::number(pid);
+    if (!target.isEmpty()) json += R"(","target.object":")" + target.toUtf8();
+    return json + R"("}})";
+}
+
+// A child of this process whose name reads like the end of the name in /proc/<pid>/stat and the
+// fields after it, with 1 for the parent. It waits on its standard input until this object goes.
+class OddlyNamedChild {
+public:
+    ~OddlyNamedChild() {
+        process_.kill();
+        process_.waitForFinished();
+    }
+    bool start() {
+        const QByteArray script = "#!/bin/sh\necho up\nread -r l\n";
+        QFile program(dir_.filePath(QStringLiteral("x) S 1 (y")));
+        if (!dir_.isValid() || !program.open(QIODevice::WriteOnly) ||
+            program.write(script) != script.size() ||
+            !program.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                    QFileDevice::ExeOwner))
+            return false;
+        program.close();
+        process_.start(program.fileName(), QStringList());
+        // Its first output, not its start: a process counts as started a moment before it has its
+        // new name.
+        if (!process_.waitForReadyRead()) return false;
+        QFile stat(QStringLiteral("/proc/%1/stat").arg(pid()));
+        return stat.open(QIODevice::ReadOnly) && stat.readAll().contains(" (x) S 1 (y) ");
+    }
+    qint64 pid() const { return process_.processId(); }
+
+private:
+    QTemporaryDir dir_;
+    QProcess process_;
 };
 #endif
 
@@ -761,6 +807,57 @@ private slots:
         QCOMPARE(processes.first()->write("\n"), qint64(1));
         QTRY_COMPARE(pactl.moves(),
                      QStringList{QStringLiteral("move-sink-input 41 ") + audio.sinkName()});
+    }
+
+    // A browser plays from a child of the process that owns its window, so a child's stream is
+    // taken. A parent's is the desk's own, and one headed for the sink already needs no move.
+    void movesTheStreamsOfSessionProcessesAndTheirChildren() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        OddlyNamedChild child;
+        QVERIFY(child.start());
+        const int self = int(QCoreApplication::applicationPid());
+
+        hostagent::SessionAudio audio(1, 128000);
+        QString error;
+        QVERIFY2(audio.openSink(&error), qPrintable(error));
+        QVERIFY(pactl.lists("[" + streamOf(self, 43) + "]"));
+        audio.setProcesses({int(child.pid())});
+        QCOMPARE(pactl.moves(), QStringList{});
+
+        QVERIFY(pactl.lists("[" + streamOf(child.pid(), 41) + "," +
+                            streamOf(child.pid(), 42, audio.sinkName()) + "]"));
+        audio.setProcesses({self});
+        QCOMPARE(pactl.moves(),
+                 QStringList{QStringLiteral("move-sink-input 41 ") + audio.sinkName()});
+    }
+
+    // A stream is moved once, so one that is sent back to the desk afterwards stays there. A move
+    // that failed does not count: the next pass tries again.
+    void movesAStreamOnceAndRetriesAFailedMove() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        const int self = int(QCoreApplication::applicationPid());
+        QVERIFY(pactl.lists("[" + streamOf(self, 41) + "]"));
+
+        hostagent::SessionAudio audio(1, 128000);
+        QString error;
+        QVERIFY2(audio.openSink(&error), qPrintable(error));
+        const QString move = QStringLiteral("move-sink-input 41 ") + audio.sinkName();
+        QVERIFY(pactl.refusesMoves(true));
+        audio.setProcesses({self});
+        QCOMPARE(pactl.moves(), QStringList{move});
+        audio.setProcesses({self});
+        QCOMPARE(pactl.moves(), QStringList(2, move));
+
+        QVERIFY(pactl.refusesMoves(false));
+        audio.setProcesses({self});
+        QCOMPARE(pactl.moves(), QStringList(3, move));
+        audio.setProcesses({self});
+        audio.setProcesses({self});
+        QCOMPARE(pactl.moves(), QStringList(3, move));
     }
 #endif
 

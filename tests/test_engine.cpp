@@ -8505,6 +8505,70 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QVERIFY(!hasCall(sp, "virgl_test_server"));
     }
 
+    void connectWaitsForDrawnFrameOrLitBudget_data() {
+        QTest::addColumn<bool>("waitLit");
+        QTest::addColumn<QStringList>("replies");
+        QTest::addColumn<int>("probes");
+        QTest::addColumn<int>("pauses");
+
+        QTest::newRow("threshold") << true
+            << QStringList{"", "not a count\n", "100000\n", " \t100001 \r\n"} << 4 << 3;
+        QTest::newRow("dark") << true << QStringList{"4096\n"} << 60 << 60;
+        QTest::newRow("disabled") << false << QStringList{"4096\n"} << 0 << 0;
+    }
+
+    void connectWaitsForDrawnFrameOrLitBudget() {
+        QFETCH(bool, waitLit);
+        QFETCH(QStringList, replies);
+        QFETCH(int, probes);
+        QFETCH(int, pauses);
+        struct LitSpawner : FakeSpawner {
+            QStringList probe;
+            QStringList replies;
+            QStringList events;
+            ProcResult runTimed(const QStringList &argv, int timeoutMs,
+                                const LineSink &log) override {
+                ProcResult r = FakeSpawner::runTimed(argv, timeoutMs, log);
+                if (argv == probe) {
+                    events << QStringLiteral("probe %1").arg(timeoutMs);
+                    // Hold the last count so a dark screen stays dark for the entire budget.
+                    r.out = replies.size() > 1 ? replies.takeFirst() : replies.value(0);
+                }
+                return r;
+            }
+            qint64 monotonicMs() const override { return waitedMs; }
+            void waitMs(int ms) override {
+                // Only a pause immediately following a screen probe belongs to this gate.
+                if (ms > 0 && calls.endsWith(probe.join(' ')))
+                    events << QStringLiteral("wait %1").arg(ms);
+                FakeSpawner::waitMs(ms);
+            }
+            Detached spawnDetached(const QStringList &argv,
+                                   const QMap<QString, QString> &env) override {
+                if (argv.value(1) == "mirror") events << "mirror";
+                return FakeSpawner::spawnDetached(argv, env);
+            }
+        } sp;
+        const auto ctx = makeContext(withGuest(), Backend::Remote);
+        sp.probe = {"adb", "-s", ctx.rc.target, "shell", "screencap -p 2>/dev/null | wc -c"};
+        sp.replies = replies;
+        RecordingSink sink;
+        const StepResult r =
+            doConnect(sp, ctx, sink, /*retries=*/1, /*retryDelayMs=*/0, /*livenessDelayMs=*/0,
+                      /*mirrorRetries=*/1, /*bootWaitMs=*/0, waitLit, /*bootStableMs=*/0,
+                      /*mirrorHoldMs=*/0);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(countCalls(sp, "shell screencap"), probes);  // include any untimed probes
+
+        QStringList expected;
+        for (int i = 0; i < probes; ++i) {
+            expected << "probe 8000";
+            if (i < pauses) expected << "wait 1000";
+        }
+        expected << "mirror";
+        QCOMPARE(sp.events, expected);
+    }
+
     // bd remora-4ei.65 — a wedged screencap must DELAY the connect, not block it. The lit-screen
     // gate budgets 60s by counting loop iterations, which silently assumes every probe returns;
     // screencap can hang forever on the Venus/NVIDIA stack, and `remora up` then sat at the connect
