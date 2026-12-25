@@ -893,6 +893,7 @@ static int cmdAutoSleep(const QStringList &a) {
     const QStringList pos = positional(a);
     const QString path = defaultRemorarcPath();
     const QString inst = pos.isEmpty() ? activeInstance(path) : requireInstance(pos[0]);
+    AutoSleepProfile profile(path, inst, !pos.isEmpty());
     RealSpawner sp;
     ConsoleSink sink;
     QTextStream(stderr) << "remora auto-sleep: watching '" << inst << "' (Ctrl-C to stop)\n";
@@ -911,7 +912,7 @@ static int cmdAutoSleep(const QStringList &a) {
     AutoSleepOps ops;
     ops.instance = inst;
     ops.autoSleepMinutes = [&] {
-        cfg = loadInstance(path, inst);
+        cfg = profile.reload();
         return cfg.advanced.autoSleepMinutes;
     };
     ops.resolveTarget = [&] {

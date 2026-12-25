@@ -24,6 +24,8 @@
 #include "hostagent/DeskLayout.h"
 #endif
 #ifdef REMORA_TEST_SESSION_AUDIO
+#include <QLocalSocket>
+
 #include "hostagent/SessionAudio.h"
 #endif
 
@@ -184,6 +186,13 @@ esac
         return QFile::remove(program()) &&
                QStandardPaths::findExecutable(QStringLiteral("pactl")).isEmpty();
     }
+    // Puts a parec beside it. Without one there is none on PATH.
+    bool addParec(const QByteArray &script, bool executable = true) {
+        const QString path = dir_.filePath(QStringLiteral("parec"));
+        QFileDevice::Permissions mode = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+        if (executable) mode |= QFileDevice::ExeOwner;
+        return write(path, script) && QFile::setPermissions(path, mode);
+    }
     // What `list sink-inputs` prints from now on.
     bool lists(const QByteArray &json) {
         return write(dir_.filePath(QStringLiteral("streams.json")), json);
@@ -225,6 +234,22 @@ private:
         return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush();
     }
     QTemporaryDir dir_;
+};
+
+// A client that keeps what it is sent.
+class CollectingClient : public QLocalSocket {
+public:
+    CollectingClient() { setOpenMode(QIODevice::WriteOnly | QIODevice::Unbuffered); }
+    QByteArray sent() const { return sent_; }
+
+protected:
+    qint64 writeData(const char *data, qint64 size) override {
+        sent_.append(data, size);
+        return size;
+    }
+
+private:
+    QByteArray sent_;
 };
 
 // The call that loads the sink of this process's session 7.
@@ -560,6 +585,45 @@ private slots:
         QCOMPARE(settled.count(), 1);
         QCOMPARE(settled.first(), (QVariantList{true, QString()}));
         QCOMPARE(kscreenDoctor.applied(), QStringList{});
+    }
+
+    // The phone changes its scale, or a second phone arrives, before KWin has taken the layout
+    // asked for: the newer layout is applied at once, not held back as a repeat of the older one,
+    // and the two repairs report once, for the newer.
+    void laterRepairSupersedesOneInProgress() {
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        const QString ours = QStringLiteral("Virtual-remora-1");
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        hostagent::DeskLayout desk;
+        QString error;
+        QVERIFY2(desk.snapshot(&error), qPrintable(error));
+
+        QVERIFY(kscreenDoctor.lists(kscreen(true)));
+        QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+        // No event loop between the two, so no look of the poll timer's can apply anything.
+        desk.repair({{ours, 2.625}});
+        desk.repair({{ours, 2}});
+        const QStringList applied{QStringLiteral("output.DP-1.priority.2 "
+                                                 "output.Virtual-remora-1.position.4314,0 "
+                                                 "output.Virtual-remora-1.priority.3 "
+                                                 "output.Virtual-remora-1.scale.2.625"),
+                                  QStringLiteral("output.DP-1.priority.2 "
+                                                 "output.Virtual-remora-1.position.4314,0 "
+                                                 "output.Virtual-remora-1.priority.3 "
+                                                 "output.Virtual-remora-1.scale.2")};
+        QCOMPARE(kscreenDoctor.applied(), applied);
+        QCOMPARE(settled.count(), 0);
+
+        QVERIFY(kscreenDoctor.lists(kscreen(true, 4314, 3, 2, 2.0)));
+        QVERIFY(settled.wait());
+        // The superseded repair sends no report of its own after that one.
+        QVERIFY(!settled.wait(300));
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(settled.first(), (QVariantList{true, QString()}));
+        QCOMPARE(kscreenDoctor.applied(), applied);
+        QCOMPARE(desk.geometryOf(ours).value_or(QRect()), QRect(4314, 0, 540, 1200));
     }
 
     // The session ends with the desk in place, the user moves a monitor, and the agent stops: the
@@ -941,6 +1005,90 @@ private slots:
         audio->setProcesses({int(QCoreApplication::applicationPid())});
         audio.reset();
         QCOMPARE(pactl.calls(), installed ? QStringList{loadOfSession7()} : QStringList{});
+    }
+
+    void attachesOnlyWhenParecStarts_data() {
+        QTest::addColumn<QByteArray>("parec");
+        QTest::addColumn<bool>("executable");
+        QTest::addColumn<bool>("starts");
+        const QByteArray waits = "#!/bin/sh\nread -r l\n";
+        QTest::newRow("no-parec") << QByteArray() << false << false;
+        QTest::newRow("not-executable") << waits << false << false;
+        // Found on PATH, and it cannot be started all the same.
+        QTest::newRow("no-interpreter") << QByteArray("#!/nonexistent/sh\n") << true << false;
+        QTest::newRow("waits") << waits << true << true;
+    }
+
+    // START promises the client sound, so it is sent nothing until there is a parec to take the
+    // sound from the sink. Without one the caller can still say so, and the sink goes with the
+    // object, as it does after a session with sound.
+    void attachesOnlyWhenParecStarts() {
+        QFETCH(QByteArray, parec);
+        QFETCH(bool, executable);
+        QFETCH(bool, starts);
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        if (!parec.isEmpty()) QVERIFY(pactl.addParec(parec, executable));
+        QCOMPARE(QStandardPaths::findExecutable(QStringLiteral("parec")).isEmpty(), !executable);
+
+        CollectingClient client;
+        auto audio = std::make_unique<hostagent::SessionAudio>(7, 128000);
+        QString error;
+        QVERIFY2(audio->openSink(&error), qPrintable(error));
+        const auto processes = audio->findChildren<QProcess *>();
+        QCOMPARE(processes.size(), 1);
+        QTRY_COMPARE(processes.first()->state(), QProcess::Running);
+        QCOMPARE(audio->attach(&client, &error), starts);
+        QCOMPARE(audio->attached(), starts);
+        if (starts) {
+            mirror::StreamDemuxer demux(mirror::StreamDemuxer::Kind::Audio);
+            demux.feed(client.sent());
+            QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::Started);
+            QCOMPARE(demux.codec(), mirror::kCodecOpus);
+            QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::Packet);
+            const mirror::MediaPacket config = demux.takePacket();
+            QVERIFY(config.config);
+            QVERIFY(config.payload.startsWith("OpusHead"));
+            QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::NeedMoreData);
+        } else {
+            QVERIFY2(error.contains(QStringLiteral("parec")), qPrintable(error));
+            QCOMPARE(client.sent(), QByteArray());
+        }
+
+        audio.reset();
+        QCOMPARE(pactl.callsButSubscribe(),
+                 (QStringList{loadOfSession7(), QStringLiteral("unload-module 7001")}));
+    }
+
+    // Sound that is there as soon as parec runs is not lost: the client gets it after START and
+    // CONFIG, and its time is the stream's first.
+    void sendsTheFirstSoundParecDelivers() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        // One frame: 20 ms of 48 kHz stereo s16 is 3840 bytes.
+        QVERIFY(pactl.addParec("#!/bin/sh\nprintf '%03840d' 0\nread -r l\n"));
+
+        CollectingClient client;
+        hostagent::SessionAudio audio(7, 128000);
+        QString error;
+        QVERIFY2(audio.openSink(&error), qPrintable(error));
+        QVERIFY2(audio.attach(&client, &error), qPrintable(error));
+        const qsizetype head = client.sent().size();
+        QTRY_VERIFY(client.sent().size() > head);
+
+        mirror::StreamDemuxer demux(mirror::StreamDemuxer::Kind::Audio);
+        demux.feed(client.sent());
+        QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::Started);
+        QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::Packet);
+        QVERIFY(demux.takePacket().config);
+        QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::Packet);
+        const mirror::MediaPacket sound = demux.takePacket();
+        QVERIFY(!sound.config);
+        QVERIFY(!sound.payload.isEmpty());
+        QCOMPARE(sound.ptsUs, std::optional<quint64>(0));
+        QCOMPARE(demux.next(), mirror::StreamDemuxer::Event::NeedMoreData);
     }
 #endif
 

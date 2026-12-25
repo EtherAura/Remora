@@ -33,6 +33,18 @@ ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
                                   const QString &newName,
                                   const std::function<void(const QString &)> &beforeRename);
 
+// Watch one name across polls. A failed read or a vanished profile leaves the timer unset.
+// Only the implicit "default" can inherit without a section, until we see it saved.
+class AutoSleepProfile {
+public:
+    AutoSleepProfile(const QString &path, const QString &name, bool explicitlyNamed);
+    RemoraConfig reload();
+
+private:
+    QString path_, name_;
+    bool requireSaved_;
+};
+
 // A user-configured image source — there are no built-ins any more (bd remora-2ylt): the
 // upstream catalogs are retired, and self-built images need no source entry because the library
 // always lists the build host's archives and docker images unconditionally.

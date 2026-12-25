@@ -20,6 +20,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Auto-sleep no longer pauses a device on the default timer after you rename or delete its profile.
+- If a container cannot be started or removed, Remora now shows the original error
+  instead of saying the container name is already in use.
 - Auto-sleep no longer pauses a device in use after its IP address or port changes.
 - After a failed or interrupted start, `remora status` no longer says the device is down
   when a Docker or SSH error prevents it from checking.
@@ -75,6 +78,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - On a desk whose language is not English, sound that starts later in an app the phone session did
   not launch itself, such as a browser that was already running, now also plays on the phone.
   Before, it could stay on the desk's speakers.
+- When `parec` is not installed on this computer, or cannot be run, a phone session with its apps no
+  longer goes without sound on both the phone and the computer. The sound now stays on the
+  computer, and the phone is told that `parec` could not be started.
 
 ## [2026.12.7] - 2026-12-23
 

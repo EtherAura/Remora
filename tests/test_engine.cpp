@@ -109,6 +109,7 @@ public:
     int officialFetches = 0;
     bool guestImageStale = false;  // ssh-side tag points at different content than the local tag
     bool startOk = false, runOk = true, netfixOk = true, sshOk = true, dockerOk = true;
+    QHash<QStringList, ProcResult> provisionReplies;  // exact argv, including the SSH wrapper
     std::optional<ProcResult> sshProbeResult, remoteDockerProbeResult;
     bool scpOk = true;  // remote host-prereqs staging (bd remora-4ei.88): a failed push must stop
     QString localPs, guestPs;
@@ -333,6 +334,8 @@ public:
     ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
                    const LineSink &) override {
         calls << argv.join(QLatin1Char(' '));
+        if (const auto reply = provisionReplies.constFind(argv); reply != provisionReplies.cend())
+            return reply.value();
         const bool installMultiple = argv.contains(QStringLiteral("install-multiple"));
         if (installMultiple) installCalls.append(argv);
         const QString cmd = argv.join(QLatin1Char(' '));
@@ -420,6 +423,8 @@ public:
         if (argv.mid(0, 2) == QStringList{"docker", "inspect"} &&
             cmd.contains("HostConfig.PortBindings"))
             return R(0, inspectFacts(localPs));
+        if (argv.mid(0, 2) == QStringList{"docker", "inspect"} && argv.contains("{{.Name}}"))
+            return inspectName(argv.last());
         // provision's stale-image check asks these two SEPARATELY (the combined probe below is the
         // smart-connect one). containerStale drives whether they disagree.
         if (argv.mid(0, 3) == QStringList{"docker", "image", "inspect"} && cmd.contains("{{.Id}}"))
@@ -725,6 +730,11 @@ public:
     }
 
 private:
+    // By default a failed start models a first deploy, not a stopped container.
+    ProcResult inspectName(const QString &name) const {
+        if (startOk) return {0, "/" + name + '\n', {}};
+        return {1, {}, QStringLiteral("No such container: ") + name};
+    }
     QString groupsStr() const {
         QStringList g{"user"};
         if (inDocker) g << "docker";
@@ -794,6 +804,8 @@ private:
             return containerRunning
                        ? R(0, containerPaused ? "true true\n" : "true false\n")
                        : R(1, {}, "No such container");
+        if (remote.startsWith("docker inspect --type container -f '{{.Name}}' -- "))
+            return inspectName(unquoteSshPayload(remote.section(" -- ", 1)));
         if (remote.contains("docker inspect"))  // macvlan auto-IP discovery at connect
             return R(0, macvlanIp.isEmpty() ? QString() : macvlanIp + "\n");
         if (remote.contains("getprop")) return R(0, pop(bootStates, "0"));
@@ -1524,6 +1536,7 @@ class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
     enum class HandshakePath { Initial, Reconnect, Direct };
+    enum class ProvisionPath { Start, ReplaceOwn, Stale };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
     enum class BootOutcome { Ready, Unfinished, Unreadable, Intermittent, Unstable, Lost };
     struct BootCall {
@@ -2399,6 +2412,167 @@ esac
         QVERIFY(runChain(makeDeployer(Backend::Bare, sp, 24, 0)->steps(ctx), sink));
         QVERIFY(hasCall(sp, "docker start"));
         QVERIFY(!hasCall(sp, "docker run"));
+    }
+
+    void provisionRequiresFreeName_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<ProvisionPath>("path");
+        QTest::addColumn<ProcResult>("before");
+        QTest::addColumn<ProcResult>("attempt");
+        QTest::addColumn<ProcResult>("inspect");
+        QTest::addColumn<bool>("create");
+
+        const QString name = QStringLiteral("remora-test.2");
+        const QString missing = QStringLiteral("Error response from daemon: No such container: ") + name;
+        const ProcResult gone{1, {}, missing};
+        const ProcResult present{0, "/" + name + '\n', {}};
+        const ProcResult stopped{0, "false\n", {}};
+        const ProcResult running{0, "true\n", {}};
+        const ProcResult portBusy{1, {}, "port is already allocated\n"
+                                         "Error: failed to start containers: " + name};
+        const ProcResult denied{1, {}, "Error response from daemon: removal denied"};
+        const ProcResult lost{255, {}, "Connection lost"};
+        using enum ProvisionPath;
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *tag, ProvisionPath path, const ProcResult &before,
+                                 const ProcResult &attempt, const ProcResult &inspect,
+                                 bool create = false) {
+                QTest::newRow(prefix + tag) << b << name << path << before << attempt << inspect
+                                            << create;
+            };
+            row("start-refused", Start, stopped, portBusy, present);
+            row("removal-refused", ReplaceOwn, running, denied, present);
+            row("stale-removal-refused", Stale, stopped, denied, present);
+            row("silent-start", Start, stopped, {42, {}, {}}, present);
+            row("silent-removal", ReplaceOwn, running, {125, {}, {}}, present);
+            row("blank-stderr", Start, stopped, {127, {}, " \r\n"}, lost);
+            row("start-said-missing", Start, stopped, gone, present);
+            row("ssh-after-name", Start, stopped, lost, {255, present.out, "Connection reset"});
+            row("ssh-after-partial-name", ReplaceOwn, running, lost, {255, "/remora-", missing});
+            row("ssh-with-miss", Start, stopped, portBusy, {255, {}, missing});
+            row("inspect-timeout", ReplaceOwn, running, denied, {124, {}, missing});
+            row("longer-name", Start, stopped, portBusy, {1, {}, missing + "-old"});
+            row("wrong-kind", ReplaceOwn, running, denied, {1, {}, "No such image: " + name});
+            row("earlier-miss", Start, stopped, portBusy, {1, {}, missing + "\nread failed"});
+            row("miss-with-output", ReplaceOwn, running, denied, {1, "/remora-", missing});
+            row("miss-on-success", Start, stopped, portBusy, {0, {}, missing});
+            row("empty-inspect", Start, stopped, portBusy, {});
+            row("silent-inspect", ReplaceOwn, running, denied, {1, {}, {}});
+            row("daemon-error", Start, stopped, portBusy, {1, {}, "Cannot connect to Docker"});
+            const ProcResult unnamed{1, {}, "No such container"};
+            QTest::newRow(prefix + "empty-name")
+                << b << QStringLiteral("") << Start << unnamed
+                << ProcResult{1, {}, "invalid container name"} << unnamed << false;
+
+            row("first-deploy", Start, gone,
+                {1, {}, missing + "\nError: failed to start containers: " + name}, gone, true);
+            row("removal-confirmed-gone", ReplaceOwn, running, lost,
+                {1, " \r\n", "warning\nError: No such object: " + name + "\r\n"}, true);
+            row("removed", ReplaceOwn, running, {0, name + '\n', {}}, {}, true);
+            row("stale-removed", Stale, stopped, {0, name + '\n', {}}, {}, true);
+            row("start-stopped", Start, stopped, {}, {});
+            row("already-running", Start, running, {}, {});
+        }
+    }
+
+    void provisionRequiresFreeName() {
+        QFETCH(Backend, backend);
+        if (backend == Backend::Bare) SKIP_ON_WINDOWS(kBareDeploy);
+        QFETCH(QString, name);
+        QFETCH(ProvisionPath, path);
+        QFETCH(ProcResult, before);
+        QFETCH(ProcResult, attempt);
+        QFETCH(ProcResult, inspect);
+        QFETCH(bool, create);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto cfg = withGuest();
+        cfg.backend.containerName = name;
+        auto ctx = makeContext(cfg, backend);
+        ctx.replaceOwn = path == ProvisionPath::ReplaceOwn;
+        ctx.statusPath = dir.filePath(QStringLiteral("status"));
+        appendStatusLine(ctx.statusPath, QStringLiteral("starting..."));
+
+        FakeSpawner sp;
+        sp.orphanEncoderPids = QStringLiteral("507\n");
+        if (path == ProvisionPath::Stale) sp.containerNetworks = QStringLiteral("lan= ");
+        const bool remote = backend == Backend::Remote;
+        const bool remove = path != ProvisionPath::Start;
+        const QStringList state = remote
+            ? Spawner::sshArgv(ctx.guest, "docker inspect -f '{{.State.Running}}' " + name)
+            : QStringList{"docker", "inspect", "-f", "{{.State.Running}}", name};
+        const QStringList op = remove ? QStringList{"docker", "rm", "-f", name}
+                                      : QStringList{"docker", "start", name};
+        const QStringList command = remote ? Spawner::sshArgv(ctx.guest, op.join(' ')) : op;
+        const QStringList check = remote
+            ? Spawner::sshArgv(ctx.guest, "docker inspect --type container -f '{{.Name}}' -- " +
+                                             shellQuote(name))
+            : QStringList{"docker", "inspect", "--type", "container", "-f", "{{.Name}}", "--", name};
+        sp.provisionReplies[state] = before;
+        sp.provisionReplies[command] = attempt;
+        sp.provisionReplies[check] = inspect;
+
+        auto deployer = makeDeployer(backend, sp);
+        const auto steps = deployer->steps(ctx);
+        const auto provision = std::find_if(steps.begin(), steps.end(), [](const Step &step) {
+            return step.name == QLatin1String("provision");
+        });
+        QVERIFY(provision != steps.end());
+        RecordingSink sink;
+        const bool ok = runChain({*provision}, sink);
+        QCOMPARE(countCalls(sp, "docker run "), create ? 1 : 0);
+        QCOMPARE(countCalls(sp, "docker start "), remove ? 0 : 1);
+        QCOMPARE(countCalls(sp, "docker rm -f "), remove ? 1 : 0);
+        const int index = sp.calls.indexOf(command.join(' '));
+        QVERIFY(index >= 0);
+        QCOMPARE(countCalls(sp, "{{.Name}}"), attempt.rc != 0 ? 1 : 0);
+        if (attempt.rc != 0) {
+            QCOMPARE(sp.calls.value(index + 1), check.join(' '));
+            QCOMPARE(sp.timedCallsMs, QList<int>{10000});
+        }
+        if (create) {
+            const QString run = ctx.dockerRunArgv.join(' ');
+            QCOMPARE(sp.calls.last(), remote ? Spawner::sshArgv(ctx.guest, run).join(' ') : run);
+        }
+        const bool reap = !remote && ctx.replaceOwn && create;
+        QCOMPARE(countCalls(sp, "ps -C remora-frame-encoder"), reap ? 1 : 0);
+        QCOMPARE(everStopped(sp, 507), reap);
+        QCOMPARE(hasCall(sp, "rm -f " + hostEncodeFrameSocketFor(name)), reap);
+        const bool boot = create || (attempt.rc == 0 && before.out != "true\n");
+        QCOMPARE(statusFileText(ctx.statusPath), boot ? QStringLiteral("starting...\nREMORA_BOOTING\n")
+                                                      : QStringLiteral("starting...\n"));
+        QCOMPARE(ok, create || attempt.rc == 0);
+        QCOMPARE(sink.of("provision"), ok ? StepState::Ok : StepState::Failed);
+        if (!ok) {
+            QString detail = QStringLiteral("provision: %1 failed").arg(op.join(' '));
+            if (attempt.stderrTail.trimmed().isEmpty())
+                detail += QStringLiteral(" (exit status %1)").arg(attempt.rc);
+            QCOMPARE(sink.details, QStringList{detail});
+            QCOMPARE(sink.failureStderr, attempt.stderrTail);
+        } else if (!create) {
+            QCOMPARE(sink.details, QStringList{"provision: started existing " + name});
+        }
+    }
+
+    void provisionDoesNotSignalBootWhenRunFails() {
+        for (const Backend b : deployTargets()) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            auto ctx = makeContext(withGuest(), b);
+            ctx.statusPath = dir.filePath(QStringLiteral("status"));
+            FakeSpawner sp;
+            sp.containerRunning = false;
+            sp.runOk = false;
+            RecordingSink sink;
+            QVERIFY(!runChain(makeDeployer(b, sp)->steps(ctx), sink));
+            QCOMPARE(countCalls(sp, "docker run "), 1);
+            QCOMPARE(sink.of("provision"), StepState::Failed);
+            QVERIFY(sink.details.join(' ').contains("docker run failed"));
+            QVERIFY(!statusFileText(ctx.statusPath).contains("REMORA_BOOTING"));
+        }
     }
 
     // bd remora-4ei.76 — the boot-id ashmem node must be recreated on every container recreate,

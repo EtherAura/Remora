@@ -121,10 +121,8 @@ bool SessionAudio::attach(QLocalSocket *client, QString *error) {
     opus_encoder_ctl(opus_, OPUS_SET_BITRATE(bitRate_));
     opus_int32 lookahead = 0;
     opus_encoder_ctl(opus_, OPUS_GET_LOOKAHEAD(&lookahead));
-    client_ = client;
-    client_->write(streamStartRecord(kCodecOpus));
-    client_->write(streamConfigRecord(opusHead(int(lookahead))));
 
+    // Before the client is told anything: START promises it sound.
     parec_ = new QProcess(this);
     parec_->setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGTERM); });
     connect(parec_, &QProcess::readyReadStandardOutput, this, &SessionAudio::onPcm);
@@ -133,6 +131,19 @@ bool SessionAudio::attach(QLocalSocket *client, QString *error) {
                    QStringLiteral("--format=s16le"), QStringLiteral("--rate=%1").arg(kRate),
                    QStringLiteral("--channels=%1").arg(kChannels), QStringLiteral("--raw"),
                    QStringLiteral("--latency-msec=20")});
+    if (!parec_->waitForStarted(3000)) {
+        *error = QStringLiteral("parec could not be started to capture the session's sound — is it "
+                                "installed? (%1)")
+                     .arg(parec_->errorString());
+        // One that is only slow must not start later. SIGKILL, because until it is parec it still
+        // has this process's handler for SIGTERM.
+        parec_->kill();
+        parec_->waitForFinished(1000);
+        return false;
+    }
+    client_ = client;
+    client_->write(streamStartRecord(kCodecOpus));
+    client_->write(streamConfigRecord(opusHead(int(lookahead))));
     return true;
 }
 

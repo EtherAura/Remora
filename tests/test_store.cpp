@@ -1,6 +1,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -1311,6 +1312,141 @@ private slots:
                  (QStringList{QStringLiteral("1.1.1.1"), QStringLiteral("9.9.9.9")}));
         QCOMPARE(c.backend.backend, std::optional<Backend>(Backend::Remote));
         QVERIFY(c.backend.retiredVmBackend);
+    }
+
+    void autoSleepReloadRequiresSavedProfile() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const QString path = rc(dir);
+        const QString phone = QStringLiteral("Phone"), other = QStringLiteral("Phone 2");
+        const QByteArray inherited =
+            "[Defaults]\nauto_sleep_minutes=1\n[Instance-Phone]\nwidth=720\n";
+        const QByteArray disabled = inherited + "auto_sleep_minutes=0\n";
+        write(path, disabled);
+        AutoSleepProfile watch(path, phone, true);
+        const auto minutes = [&] { return watch.reload().advanced.autoSleepMinutes; };
+        QCOMPARE(minutes(), std::optional<int>(0));
+        QCOMPARE(read(path), disabled);
+        for (const QString &missing : {QString(), QStringLiteral("phone"), QStringLiteral("Phone/"),
+                                       QStringLiteral("Phone\n2")}) {
+            AutoSleepProfile active(path, missing, false);
+            QVERIFY(!active.reload().advanced.autoSleepMinutes);
+        }
+
+        const auto renamed = renameProfile(path, phone, other, {});
+        QVERIFY2(renamed.ok, qPrintable(renamed.error));
+        QCOMPARE(listInstances(path), QStringList{other});
+        QVERIFY(!minutes());
+        // An ordinary load still derives the very container that the rename preserved.
+        const auto absent = loadInstance(path, phone);
+        QCOMPARE(absent.advanced.autoSleepMinutes, std::optional<int>(1));
+        QCOMPARE(absent.backend.containerName, std::optional<QString>("remora-phone"));
+        const auto moved = AutoSleepProfile(path, other, true).reload();
+        QCOMPARE(moved.backend.containerName, absent.backend.containerName);
+        QCOMPARE(moved.advanced.autoSleepMinutes, std::optional<int>(0));
+
+        RemoraConfig restored;
+        restored.display.width = 720;
+        saveInstance(path, phone, restored);
+        QCOMPARE(minutes(), std::optional<int>(1));
+        restored.advanced.autoSleepMinutes = 0;
+        saveInstance(path, phone, restored);
+        QCOMPARE(minutes(), std::optional<int>(0));
+        QVERIFY(deleteInstance(path, phone));
+        QCOMPARE(listInstances(path), QStringList{other});
+        QVERIFY(!minutes());
+        QCOMPARE(loadInstance(path, phone).advanced.autoSleepMinutes, std::optional<int>(1));
+
+        QVERIFY(QFile::remove(path));
+        QVERIFY(!minutes());
+        QVERIFY(listInstances(path).isEmpty());
+        QVERIFY(!minutes());
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(QDir().mkdir(path));
+        QVERIFY(!minutes());
+        QVERIFY(QDir().rmdir(path));
+        write(path, "");
+        QVERIFY(!minutes());
+        write(path, "[Instance-Phone]\nauto_sleep_minutes=\n");
+        QVERIFY(!minutes());
+        write(path, "[Instance-Phone]\nauto_sleep_minutes=1\\n2\n");
+        QVERIFY(!minutes());
+
+        // A bad key may only be parsed on access. The next poll and a poll after
+        // another reader has populated QSettings' cache must still reject the file.
+        const QByteArray badKey = inherited + "missing equals sign\n";
+        write(path, badKey);
+        QVERIFY(!minutes());
+        QVERIFY(!minutes());
+        QVERIFY(listInstances(path).contains(phone));
+        QVERIFY(!minutes());
+        QCOMPARE(read(path), badKey);
+        const QByteArray badHeader = inherited + "[broken\n";
+        write(path, badHeader);
+        QVERIFY(listInstances(path).contains(phone));
+        QVERIFY(!minutes());
+        QVERIFY(!minutes());
+        QCOMPARE(read(path), badHeader);
+
+        write(path, inherited);
+        QCOMPARE(minutes(), std::optional<int>(1));
+        QCOMPARE(read(path), inherited);
+
+#ifdef Q_OS_UNIX
+        const QString link = dir.filePath(QStringLiteral("settings-link"));
+        QVERIFY(QFile::link(path, link));
+        AutoSleepProfile linked(link, phone, true);
+        QCOMPARE(linked.reload().advanced.autoSleepMinutes, std::optional<int>(1));
+        {
+            // No room for a private snapshot: TMPDIR points to a file, not a directory.
+            const auto tmp = qgetenv("TMPDIR");
+            const auto restore = qScopeGuard([&] {
+                if (tmp.isNull()) qunsetenv("TMPDIR");
+                else qputenv("TMPDIR", tmp);
+            });
+            QVERIFY(qputenv("TMPDIR", QFile::encodeName(link)));
+            QVERIFY(!minutes());
+            QCOMPARE(read(path), inherited);
+        }
+        QCOMPARE(minutes(), std::optional<int>(1));
+        QVERIFY(QFile::remove(path));
+        QVERIFY(!linked.reload().advanced.autoSleepMinutes);
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(QDir().mkdir(path));
+        QVERIFY(!linked.reload().advanced.autoSleepMinutes);
+        QVERIFY(QFileInfo(link).isSymLink());
+        QVERIFY(QDir().rmdir(path));
+#endif
+    }
+
+    void autoSleepOnlyAllowsAnImplicitDefaultUntilFirstSave() {
+        QTemporaryDir dir(renameDirTemplate_);
+        QVERIFY(dir.isValid());
+        const ScopedLocalDockerIsGuest guest(true);
+        const QString path = rc(dir);
+        const QString name = activeInstance(path);
+        QCOMPARE(name, QStringLiteral("default"));
+        AutoSleepProfile implicit(path, name, false);
+        const auto starter = implicit.reload();
+        QVERIFY(!starter.advanced.autoSleepMinutes);
+        QCOMPARE(starter.backend.containerName, loadInstance(path, name).backend.containerName);
+        QVERIFY(!QFileInfo::exists(path));
+
+        write(path, "[Defaults]\nauto_sleep_minutes=1\n[Instance-default 2]\nwidth=720\n");
+        QCOMPARE(implicit.reload().advanced.autoSleepMinutes, std::optional<int>(1));
+        QVERIFY(!AutoSleepProfile(path, name, true).reload().advanced.autoSleepMinutes);
+        AutoSleepProfile active(path, QStringLiteral("Phone"), false);
+        QVERIFY(!active.reload().advanced.autoSleepMinutes);
+
+        RemoraConfig saved;
+        saved.advanced.autoSleepMinutes = 0;
+        saveInstance(path, name, saved);
+        QCOMPARE(implicit.reload().advanced.autoSleepMinutes, std::optional<int>(0));
+        AutoSleepProfile beforeFirstPoll(path, name, false);
+        QVERIFY(deleteInstance(path, name));
+        QVERIFY(!implicit.reload().advanced.autoSleepMinutes);
+        QVERIFY(!beforeFirstPoll.reload().advanced.autoSleepMinutes);
+        QCOMPARE(loadInstance(path, name).advanced.autoSleepMinutes, std::optional<int>(1));
     }
 
     // Pins today's behaviour, not a wish: the loader hands the raw backend= value to

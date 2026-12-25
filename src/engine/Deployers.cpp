@@ -987,6 +987,59 @@ static StepResult archVariantPreflight(Spawner &sp, const RunContext &ctx,
     return StepResult::good(passedChecks + QStringLiteral(", ") + diagnostic.preflightDetail);
 }
 
+// A failed start need not mean the name is free, and a lost SSH reply says nothing about
+// whether a removal took effect. Ask Docker separately: even for a missing container, start's
+// last diagnostic is just "failed to start containers".
+static bool containerConfirmedAbsent(Spawner &sp, const RunContext &ctx, const LineSink &log) {
+    constexpr int kInspectTimeoutMs = 10000;
+    const QString &name = ctx.rc.containerName;
+    // An image can share the name. Request just the container's name so a miss leaves
+    // stdout empty, not a JSON array.
+    const QStringList argv =
+        ctx.backend == Backend::Bare
+            ? QStringList{"docker", "inspect", "--type", "container", "-f", "{{.Name}}", "--", name}
+            : Spawner::sshArgv(ctx.guest,
+                               QStringLiteral("docker inspect --type container -f '{{.Name}}' -- ") +
+                                   shellQuote(name));
+    const ProcResult st = sp.runTimed(argv, kInspectTimeoutMs, log);
+    return st.out.trimmed().isEmpty() && dockerReportsMissing(st, QLatin1String("container"), name);
+}
+
+static StepResult startOrCreateContainer(Spawner &sp, const RunContext &ctx, const LineSink &log,
+                                         bool wasRunning, bool recreate) {
+    const QString &name = ctx.rc.containerName;
+    const bool remote = ctx.backend == Backend::Remote;
+    const auto run = [&](const QStringList &argv) {
+        return remote ? sp.run(Spawner::sshArgv(ctx.guest, argv.join(QLatin1Char(' '))), {}, log)
+                      : sp.run(argv, {}, log);
+    };
+    const QStringList op = recreate ? QStringList{"docker", "rm", "-f", name}
+                                    : QStringList{"docker", "start", name};
+    const ProcResult attempt = run(op);
+    if (!recreate && attempt.rc == 0) {
+        if (!wasRunning) appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
+        return StepResult::good(QStringLiteral("started existing %1").arg(name));
+    }
+    if (attempt.rc != 0 && !containerConfirmedAbsent(sp, ctx, log)) {
+        QString detail = QStringLiteral("%1 failed").arg(op.join(QLatin1Char(' ')));
+        if (attempt.stderrTail.trimmed().isEmpty())
+            detail += QStringLiteral(" (exit status %1)").arg(attempt.rc);
+        return StepResult::fail(detail, attempt.stderrTail);
+    }
+
+    // Only now is the old session gone. Spare the mirrors (one is the splash for this boot)
+    // but reap the old encoder and sockets on bare.
+    if (ctx.replaceOwn) reapSessionOrphans(sp, name, QString(), log, ctx.backend);
+    const ProcResult created = run(ctx.dockerRunArgv);
+    if (created.rc != 0)
+        return StepResult::fail(remote ? QStringLiteral("remote docker run failed")
+                                       : QStringLiteral("docker run failed"),
+                                created.stderrTail);
+    appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
+    return StepResult::good(remote ? QStringLiteral("created %1 on remote").arg(name)
+                                   : QStringLiteral("created %1").arg(name));
+}
+
 // ─────────────────────────────── BARE (local docker) ───────────────────────────────
 class BareDeployer : public Deployer {
 public:
@@ -1332,7 +1385,8 @@ private:
                         {}, log)
                     .out,
                 ctx.rc);
-        if (ctx.replaceOwn || staleImage || staleNet || staleDevs || staleUpdater) {
+        const bool recreate = ctx.replaceOwn || staleImage || staleNet || staleDevs || staleUpdater;
+        if (recreate) {
             log(QStringLiteral("stdout"),
                 staleImage
                     ? QStringLiteral("%1 was created from a superseded %2 — recreating")
@@ -1351,19 +1405,8 @@ private:
                                      "recreating").arg(ctx.rc.containerName)
                     : QStringLiteral("%1 no longer matches the profile — recreating")
                           .arg(ctx.rc.containerName));
-            sp_.run({"docker", "rm", "-f", ctx.rc.containerName}, {}, log);
-            // What the takeover used to reap up front, minus the mirrors: the splash on this target
-            // is one, and it is about to show this boot. The old session's frame encoder and its
-            // sockets go; the next connect's husk reaper takes any window that outlived its device.
-            if (ctx.replaceOwn) reapSessionOrphans(sp_, ctx.rc.containerName, QString(), log);
-        } else if (sp_.run({"docker", "start", ctx.rc.containerName}, {}, log).rc == 0) {
-            if (!wasRunning) appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
-            return StepResult::good(QStringLiteral("started existing %1").arg(ctx.rc.containerName));
         }
-        auto r = sp_.run(ctx.dockerRunArgv, {}, log);
-        if (r.rc != 0) return StepResult::fail("docker run failed", r.stderrTail);
-        appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
-        return StepResult::good(QStringLiteral("created %1").arg(ctx.rc.containerName));
+        return startOrCreateContainer(sp_, ctx, log, wasRunning, recreate);
     }
     StepResult bootWait(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "boot-wait");
@@ -1640,7 +1683,8 @@ private:
                                                        "{{end}}' %1").arg(c)),
             {}, log);
         const bool staleUpdater = binds.rc == 0 && containerLacksUpdaterBind(binds.out, ctx.rc);
-        if (ctx.replaceOwn || staleNet || staleUpdater) {
+        const bool recreate = ctx.replaceOwn || staleNet || staleUpdater;
+        if (recreate) {
             log(QStringLiteral("stdout"),
                 staleNet ? QStringLiteral("%1 was created with different networking than %2 mode "
                                           "now asks for — recreating")
@@ -1649,18 +1693,8 @@ private:
                                                 "channel — recreating").arg(c)
                                : QStringLiteral("%1 no longer matches the profile — recreating")
                                      .arg(c));
-            sp_.run(Spawner::sshArgv(ctx.guest, "docker rm -f " + c), {}, log);
-            if (ctx.replaceOwn)  // as on bare, less the encoder this backend never ran
-                reapSessionOrphans(sp_, c, QString(), log, Backend::Remote);
-        } else if (sp_.run(Spawner::sshArgv(ctx.guest, "docker start " + c), {}, log).rc == 0) {
-            if (!wasRunning) appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
-            return StepResult::good(QStringLiteral("started existing %1").arg(c));
         }
-        auto r = sp_.run(Spawner::sshArgv(ctx.guest, ctx.dockerRunArgv.join(QLatin1Char(' '))), {},
-                         log);
-        if (r.rc != 0) return StepResult::fail("remote docker run failed", r.stderrTail);
-        appendStatusLine(ctx.statusPath, QStringLiteral("REMORA_BOOTING"));
-        return StepResult::good(QStringLiteral("created %1 on remote").arg(c));
+        return startOrCreateContainer(sp_, ctx, log, wasRunning, recreate);
     }
     StepResult bootWait(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "boot-wait");

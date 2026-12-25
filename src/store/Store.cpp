@@ -10,6 +10,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
 namespace remora {
 
@@ -105,10 +106,9 @@ static QString derivedContainerName(const QString &name) {
     return QStringLiteral("remora-%1").arg(profileSlug(name));
 }
 
-RemoraConfig loadInstance(const QString &path, const QString &name) {
-    QSettings s(path, QSettings::IniFormat);
+static RemoraConfig readInstance(QSettings &s, const QString &name) {
     RemoraConfig c;
-    if (name == QLatin1String("default") && freshGuestStore(path)) {
+    if (name == QLatin1String("default") && freshGuestStore(s.fileName())) {
         c = newProfileConfig(kPublicImageAndroidVersion);
         const auto identity = guestStarterIdentity();
         c.backend.containerName = identity.containerName;
@@ -303,6 +303,41 @@ RemoraConfig loadInstance(const QString &path, const QString &name) {
     if (!c.backend.containerName.has_value())
         c.backend.containerName = derivedContainerName(name);
     return c;
+}
+
+RemoraConfig loadInstance(const QString &path, const QString &name) {
+    QSettings s(path, QSettings::IniFormat);
+    return readInstance(s, name);
+}
+
+// A saved default could disappear during the wait for the very first tick.
+AutoSleepProfile::AutoSleepProfile(const QString &path, const QString &name, bool explicitlyNamed)
+    : path_(path), name_(name),
+      requireSaved_(explicitlyNamed || name != QLatin1String("default") ||
+                    listInstances(path).contains(name)) {}
+
+RemoraConfig AutoSleepProfile::reload() {
+    const QFileInfo file(path_);
+    if (file.exists() && !file.isFile()) return {};
+    if (!file.exists() && requireSaved_) return {};
+
+    // QSettings caches parsed keys by path, but not the format error. Give each poll
+    // a fresh, private snapshot so even an unchanged broken INI fails every time.
+    QTemporaryDir dir;
+    if (!dir.isValid()) return {};
+    const QString snapshot = dir.filePath(QStringLiteral("snapshot.ini"));
+    // Leave the snapshot absent too for the implicit first-run starter.
+    if (file.exists() && !QFile::copy(path_, snapshot)) return {};
+
+    QSettings s(snapshot, QSettings::IniFormat);
+    if (listInstances(s).contains(name_))
+        requireSaved_ = true;
+    else if (requireSaved_)
+        return {};
+
+    RemoraConfig cfg = readInstance(s, name_);
+    if (s.status() != QSettings::NoError) return {};  // INI sections are parsed lazily
+    return cfg;
 }
 
 void saveInstance(const QString &path, const QString &name, const RemoraConfig &c) {
