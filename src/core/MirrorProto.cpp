@@ -376,7 +376,8 @@ QStringList adbAgentTunnelArgv(const QString &adb, const QString &serial, quint1
     const QString local = QStringLiteral("tcp:%1").arg(port);
     QStringList a{adb, QStringLiteral("-s"), serial, QStringLiteral("forward")};
     if (remove) return a << QStringLiteral("--remove") << local;
-    return a << local
+    // Another window may claim the port after our probe. Let adb refuse so we try the next port.
+    return a << QStringLiteral("--no-rebind") << local
              << QStringLiteral("localabstract:") + QString::fromLatin1(kAgentSocketName);
 }
 

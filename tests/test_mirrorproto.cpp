@@ -1329,10 +1329,20 @@ private slots:
     void agentTunnelArgvGolden() {
         // Forward only — the agent listens, so the client always dials in.
         QCOMPARE(adbAgentTunnelArgv("adb", "127.0.0.1:5555", 27183, false),
-                 (QStringList{"adb", "-s", "127.0.0.1:5555", "forward", "tcp:27183",
-                              "localabstract:remora_agent"}));
+                 (QStringList{"adb", "-s", "127.0.0.1:5555", "forward", "--no-rebind",
+                              "tcp:27183", "localabstract:remora_agent"}));
         QCOMPARE(adbAgentTunnelArgv("adb", "127.0.0.1:5555", 27183, true),
                  (QStringList{"adb", "-s", "127.0.0.1:5555", "forward", "--remove", "tcp:27183"}));
+    }
+
+    void agentTunnelArgvCollision() {
+        for (const QString &serial : {QStringLiteral("device1"), QStringLiteral("device10")}) {
+            QCOMPARE(adbAgentTunnelArgv("adb", serial, 27199, false),
+                     (QStringList{"adb", "-s", serial, "forward", "--no-rebind", "tcp:27199",
+                                  "localabstract:remora_agent"}));
+            QCOMPARE(adbAgentTunnelArgv("adb", serial, 27199, true),
+                     (QStringList{"adb", "-s", serial, "forward", "--remove", "tcp:27199"}));
+        }
     }
 
     void inputKeymap() {

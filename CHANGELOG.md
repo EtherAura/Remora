@@ -20,6 +20,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Opening two app windows at once could send one to the wrong profile. If both choose
+  the same port, the second window now tries another instead of taking it over.
 - When setting up guest graphics locally or remotely, Remora now stops on a
   generation error and keeps the previous `build.prop` instead of starting Android
   with an incomplete file. Cache paths with spaces or quotes work too.
