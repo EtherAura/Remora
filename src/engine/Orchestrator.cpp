@@ -430,11 +430,14 @@ bool sleepRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &
             return StepResult::fail(
                 QStringLiteral("container %1 is not running — nothing to freeze").arg(c),
                 st.stderrTail);
+        // A failed address lookup leaves no safe window to close, but we can still pause.
+        constexpr int kTargetTimeoutMs = 10000;
+        const QString target = resolveAdbTarget(sp, ctx, nullptr, {}, kTargetTimeoutMs);
         // Close the LOCAL end of the mirror session before freezing the container, so the window
         // is not left sitting on a dead frame. The guest end needs nothing: the agent is an init
         // service that pauses and resumes with the container, not a per-session server that would
         // leak the VF encoder context if frozen (killStaleServer, removed).
-        stopMirrorClients(sp, instanceMirrorPids(sp, ctx.rc.target, ctx.windowTitle));
+        stopMirrorClients(sp, instanceMirrorPids(sp, target, ctx.windowTitle));
         const ProcResult p = guestRun(QStringLiteral("docker pause %1").arg(c),
                                       {"docker", "pause", c});
         if (p.rc != 0)

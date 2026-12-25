@@ -3,7 +3,6 @@
 #include <algorithm>
 
 #include <QCryptographicHash>
-#include <QDeadlineTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
@@ -16,6 +15,7 @@
 #include "core/ManagedHost.h"
 #include "core/Parsers.h"
 #include "core/Prereqs.h"
+#include "engine/HostShell.h"  // withoutSshWarning
 #include "engine/PublicImages.h"
 #include "engine/SourceBuild.h"  // shellQuote
 
@@ -916,6 +916,71 @@ static StepResult ensureImageOn(Spawner &sp, const QString &host, const QString 
 // What a boot wait asks docker once `docker exec` fails: core/Parsers.h parseContainerExit.
 static const char kStateAndExitCode[] = "{{.State.Status}} {{.State.ExitCode}}";
 
+static StepResult bootWait(Spawner &sp, const RunContext &ctx, LogSink &sink, int attempts,
+                           int intervalMs, int timeoutMs = 0) {
+    const auto log = mkLog(sink, QStringLiteral("boot-wait"));
+    const QString &name = ctx.rc.containerName;
+    const bool remote = ctx.backend == Backend::Remote;
+    const QStringList getprop = remote
+        ? Spawner::sshArgv(ctx.guest,
+                           QStringLiteral("docker exec %1 getprop sys.boot_completed").arg(name))
+        : QStringList{"docker", "exec", name, "getprop", "sys.boot_completed"};
+    const QStringList inspect = remote
+        ? Spawner::sshArgv(ctx.guest, QStringLiteral("docker inspect -f '%1' %2")
+                                          .arg(QLatin1String(kStateAndExitCode), name))
+        : QStringList{"docker", "inspect", "-f", kStateAndExitCode, name};
+
+    const bool timed = timeoutMs > 0;
+    const qint64 deadline = timed ? sp.monotonicMs() + timeoutMs : 0;
+    const auto remainingMs = [&] { return int(qMax<qint64>(0, deadline - sp.monotonicMs())); };
+    const auto probe = [&](const QStringList &argv) -> std::optional<ProcResult> {
+        // Counted polls allow the full 5 s SSH connect timeout plus 5 s for Docker.
+        // Under WHPX the budget covers both commands and the pauses between polls.
+        const int limitMs = timed ? qMin(30000, remainingMs()) : 10000;
+        // Zero means unlimited to runTimed. No call means no new error to report either.
+        if (limitMs <= 0) return std::nullopt;
+        return sp.runTimed(argv, limitMs, log);
+    };
+
+    bool answered = false;
+    QString lastError = QStringLiteral("no polls ran");
+    for (int i = 0; timed || i < attempts; ++i) {
+        const auto r = probe(getprop);
+        if (!r) break;
+        if (r->rc == 0) {
+            answered = true;  // An unset property is a successful, blank reply during boot.
+            if (parseBootCompleted(r->out).value_or(false))
+                return StepResult::good(timed
+                    ? QStringLiteral("booted (after %1 polls, %2 s WHPX budget)")
+                          .arg(i + 1).arg(timeoutMs / 1000)
+                    : QStringLiteral("booted (after %1 polls)").arg(i + 1));
+        } else {
+            if (r->rc == 124) {
+                lastError = QStringLiteral("timed out");
+            } else {
+                lastError = (remote ? withoutSshWarning(r->stderrTail) : r->stderrTail).simplified();
+                if (lastError.isEmpty()) lastError = QStringLiteral("exit status %1").arg(r->rc);
+            }
+            // A failed exec can mean "not up yet" or "gone". A disconnect can cut an
+            // exit code short, so only a successful inspect can end the wait early.
+            const auto st = probe(inspect);
+            if (!st) break;
+            if (st->rc == 0) {
+                if (const auto gone = parseContainerExit(st->out))
+                    return StepResult::fail(containerExitMessage(*gone, name));
+            }
+        }
+        sp.waitMs(timed ? qMin(intervalMs, remainingMs()) : intervalMs);
+    }
+    if (!answered)
+        return StepResult::fail(QStringLiteral("could not read sys.boot_completed with getprop: %1")
+                                    .arg(lastError));
+    if (timed)
+        return StepResult::fail(QStringLiteral("Android boot did not complete within %1 s under WHPX")
+                                    .arg(timeoutMs / 1000));
+    return StepResult::fail(QStringLiteral("boot did not complete after %1 polls").arg(attempts));
+}
+
 // Every backend's connect launches the local adb + mirror clients — catch missing tools in
 // preflight, not as a confusing late failure inside the connect step.
 static std::optional<StepResult> missingHostTools(Spawner &sp, const LineSink &log) {
@@ -1091,7 +1156,9 @@ public:
             {"spoof-arm", "Arm the Play spoof (pre-zygote)",
              [this, ctx](LogSink &s) { return playSpoofArm(sp_, ctx, s); }},
             {"boot-wait", "Wait for Android boot",
-             [this, ctx](LogSink &s) { return bootWait(ctx, s); }},
+             [this, ctx](LogSink &s) {
+                 return bootWait(sp_, ctx, s, bootAttempts_, bootIntervalMs_);
+             }},
             // AFTER boot-wait. Moving these ahead of it looked free — neither wants a booted
             // FRAMEWORK — but both are shell scripts, and for the first second of a container's
             // life there is no shell to run them with: /system is not mounted yet, so netfix died
@@ -1419,26 +1486,6 @@ private:
         }
         return startOrCreateContainer(sp_, ctx, log, wasStopped, recreate);
     }
-    StepResult bootWait(const RunContext &ctx, LogSink &sink) {
-        auto log = mkLog(sink, "boot-wait");
-        for (int i = 0; i < bootAttempts_; ++i) {
-            auto r = sp_.run({"docker", "exec", ctx.rc.containerName, "getprop", "sys.boot_completed"},
-                             {}, log);
-            if (parseBootCompleted(r.out) == std::optional<bool>(true))
-                return StepResult::good(QStringLiteral("booted (after %1 polls)").arg(i + 1));
-            // A failed exec is either a container not up yet or one that is gone; only the second
-            // ends the wait (see the remote deployer's bootWait).
-            if (r.rc != 0) {
-                const auto st = sp_.run({"docker", "inspect", "-f", kStateAndExitCode,
-                                         ctx.rc.containerName},
-                                        {}, log);
-                if (const auto gone = parseContainerExit(st.out))
-                    return StepResult::fail(containerExitMessage(*gone, ctx.rc.containerName));
-            }
-            sp_.waitMs(bootIntervalMs_);
-        }
-        return StepResult::fail(QStringLiteral("boot did not complete after %1 polls").arg(bootAttempts_));
-    }
     StepResult netfix(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "netfix");
         const QString c = ctx.rc.containerName;
@@ -1483,7 +1530,9 @@ public:
             {"spoof-arm", "Arm the Play spoof (pre-zygote)",
              [this, ctx](LogSink &s) { return playSpoofArm(sp_, ctx, s); }},
             {"boot-wait", "Wait for Android boot",
-             [this, ctx](LogSink &s) { return bootWait(ctx, s); }},
+             [this, ctx](LogSink &s) {
+                 return bootWait(sp_, ctx, s, bootAttempts_, bootIntervalMs_, bootTimeoutMs_);
+             }},
             {"netfix", "Wire adb (netfix + forwarder)",
              [this, ctx](LogSink &s) { return netfix(ctx, s); }},
             {"ashmem-node", "Boot-id ashmem node (A17 WebView)",
@@ -1686,46 +1735,6 @@ private:
                                      .arg(c));
         }
         return startOrCreateContainer(sp_, ctx, log, wasStopped, recreate);
-    }
-    StepResult bootWait(const RunContext &ctx, LogSink &sink) {
-        auto log = mkLog(sink, "boot-wait");
-        const QString c = ctx.rc.containerName;
-        const bool timed = bootTimeoutMs_ > 0;
-        const QDeadlineTimer deadline(bootTimeoutMs_, Qt::PreciseTimer);
-        const auto probe = [&](const QString &command) {
-            const auto argv = Spawner::sshArgv(ctx.guest, command);
-            if (!timed) return sp_.run(argv, {}, log);
-            constexpr int kProbeTimeoutMs = 30 * 1000;
-            const int remainingMs = int(deadline.remainingTime());
-            if (remainingMs <= 0) return ProcResult{124, {}, {}};
-            return sp_.runTimed(argv, qMin(kProbeTimeoutMs, remainingMs), log);
-        };
-        for (int i = 0; timed ? !deadline.hasExpired() : i < bootAttempts_; ++i) {
-            const auto r = probe("docker exec " + c + " getprop sys.boot_completed");
-            if ((!timed || r.rc == 0) && parseBootCompleted(r.out) == std::optional<bool>(true)) {
-                const auto detail = timed
-                    ? QStringLiteral("booted (after %1 polls, %2 s WHPX budget)")
-                          .arg(i + 1).arg(bootTimeoutMs_ / 1000)
-                    : QStringLiteral("booted (after %1 polls)").arg(i + 1);
-                return StepResult::good(detail);
-            }
-            // A container that stopped under the wait is not going to boot. Without this the wait
-            // polled one for its whole budget: half an hour under an emulated guest, seen on the
-            // Windows VM, when Android asked to reboot nine minutes in (bd remora-7oih). Asked only
-            // when the exec failed, so a boot that is merely slow costs nothing extra.
-            if (r.rc != 0) {
-                const auto st = probe(QStringLiteral("docker inspect -f '%1' %2")
-                                          .arg(QLatin1String(kStateAndExitCode), c));
-                if (const auto gone = parseContainerExit(st.out))
-                    return StepResult::fail(containerExitMessage(*gone, c));
-            }
-            sp_.waitMs(timed ? qMin(bootIntervalMs_, int(deadline.remainingTime()))
-                             : bootIntervalMs_);
-        }
-        if (timed)
-            return StepResult::fail(QStringLiteral("Android boot did not complete within %1 s under WHPX")
-                                        .arg(bootTimeoutMs_ / 1000));
-        return StepResult::fail(QStringLiteral("boot did not complete after %1 polls").arg(bootAttempts_));
     }
     StepResult netfix(const RunContext &ctx, LogSink &sink) {
         auto log = mkLog(sink, "netfix");

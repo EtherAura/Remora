@@ -20,6 +20,12 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Sleep now closes the device's window when its network address was assigned automatically,
+  instead of leaving it open on a frozen picture.
+- While waiting for Android to boot, Remora now limits how long each Docker or SSH
+  check can take. It no longer mistakes an interrupted reply for a completed boot
+  or a stopped container. If it never gets a boot status, it reports the error
+  instead of saying Android was slow to boot.
 - A brief Docker or SSH error during startup no longer makes Remora remove and
   recreate a good container or show the boot animation for one already running.
 - Auto-sleep no longer pauses a device on the default timer after you rename or delete its profile.

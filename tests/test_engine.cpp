@@ -26,6 +26,7 @@
 #include "core/ImageBuild.h"
 #include "core/ImageLineage.h"
 #include "core/ManagedHost.h"
+#include "core/Parsers.h"
 #include "core/Prereqs.h"
 #include "core/Resolver.h"
 #include "core/SourcePatches.h"
@@ -1546,6 +1547,7 @@ class TestEngine : public QObject {
         ProcResult binds{0, "/srv/updater:/rezmods/updater\n", {}};
     };
     enum class ConnectOutcome { Unreadable, Down, Running, Paused };
+    enum class SleepOutcome { CloseAndPause, PauseOnly, PauseDenied, AlreadyPaused, Refused };
     enum class BootOutcome { Ready, Unfinished, Unreadable, Intermittent, Unstable, Lost };
     struct BootCall {
         int timeoutMs;
@@ -5202,6 +5204,96 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
                 < sp.calls.indexOf(QRegularExpression(QStringLiteral(".*docker pause.*"))));
         QVERIFY(!spawnsProgram(sp, QStringLiteral("pkill")));
         QVERIFY(sp.containerPaused);
+    }
+
+    void sleepClosesAutoAssignedMirror_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<SleepOutcome>("expected");
+        QTest::addColumn<ProcResult>("state");
+        QTest::addColumn<ProcResult>("address");
+        QTest::addColumn<QString>("pin");
+        using enum SleepOutcome;
+        const ProcResult running{0, "true false\n", {}};
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, SleepOutcome expected, const ProcResult &state,
+                                 const ProcResult &address = {}, const QString &pin = {}) {
+                QTest::newRow(prefix + name) << b << expected << state << address << pin;
+            };
+            row("assigned", CloseAndPause, running, {0, "192.0.2.7\n", {}});
+            row("empty-pin", CloseAndPause, running, {0, "192.0.2.7\r\n", {}}, QStringLiteral(""));
+            row("pinned", CloseAndPause, running, {}, QStringLiteral("192.0.2.7"));
+            row("failed", PauseOnly, running, {1, "192.0.2.7\n", {}});
+            row("timeout", PauseOnly, running, {124, "192.0.2.7\n", "Timed out"});
+            row("empty", PauseOnly, running, {});
+            row("partial", PauseOnly, running, {0, "192.0.2", {}});
+            row("suffix", PauseOnly, running, {0, "192.0.2.7/24\n", {}});
+            row("two-lines", PauseOnly, running, {0, "192.0.2.7\n192.0.2.8\n", {}});
+            row("pause-denied", PauseDenied, running, {1, "192.0.2.7\n", "inspect failed"});
+            row("stopped", Refused, {0, "false false\n", {}});
+            row("paused", AlreadyPaused, {0, "true true\n", {}});
+            row("unknown", Refused, {255, "true false\n", "Connection lost"});
+            row("truncated-state", Refused, {0, "true", {}});
+        }
+    }
+
+    void sleepClosesAutoAssignedMirror() {
+        QFETCH(Backend, backend);
+        QFETCH(SleepOutcome, expected);
+        QFETCH(ProcResult, state);
+        QFETCH(ProcResult, address);
+        QFETCH(QString, pin);
+        using enum SleepOutcome;
+        auto cfg = withMacvlan();
+        if (!pin.isNull()) cfg.network.macvlanIp = pin;
+        const QString title = QStringLiteral("Phone");
+        const QString target = QStringLiteral("192.0.2.7:5556");
+        const auto rc = resolve(cfg, backend);
+        QCOMPARE(rc.target, pin.isEmpty() ? QString() : target);
+
+        FakeSpawner sp;
+        sp.sleepInspectResult = state;
+        sp.addressInspectResult = address;
+        if (expected == PauseDenied) sp.pauseFailure = ProcResult{1, {}, "pause denied"};
+        sp.mirrorSnapshots = {{
+            mirrorAt(111, target, title),
+            mirrorAt(112, target, title, MirrorKind::Splash, MirrorSessionState::Pending),
+            mirrorAt(113, target, pipWindowTitle(title), MirrorKind::Pip),
+            mirrorAt(114, target, title, MirrorKind::App),
+            mirrorAt(115, target, kDesktopTitlePrefix + title, MirrorKind::Desktop),
+            mirrorAt(116, target, QStringLiteral("Phone 2")),
+            mirrorAt(117, target + '0', title),
+            mirrorAt(118, QStringLiteral("192.0.2.8:5556"), title)}};
+        RecordingSink sink;
+        const bool ok = expected != Refused && expected != PauseDenied;
+        QCOMPARE(sleepRun(backend, cfg, sink, sp, std::nullopt, title), ok);
+        QCOMPARE(sink.of("sleep"), ok ? StepState::Ok : StepState::Failed);
+        if (sp.pauseFailure) QCOMPARE(sink.failureStderr, sp.pauseFailure->stderrTail);
+
+        const bool pause = expected != AlreadyPaused && expected != Refused;
+        const bool discover = pause && pin.isEmpty();
+        QVERIFY(sp.calls.value(0).contains("{{.State.Running}} {{.State.Paused}}"));
+        QCOMPARE(countCalls(sp, "NetworkSettings.Networks"), discover ? 1 : 0);
+        QCOMPARE(sp.timedCallsMs, QList<int>(discover ? 1 : 0, 10000));
+        if (discover) {
+            QVERIFY(sp.calls.value(1).contains("NetworkSettings.Networks"));
+            QVERIFY(sp.calls.at(1).startsWith(backend == Backend::Bare ? "sh -c " : "ssh "));
+        }
+        if (expected == CloseAndPause) {
+            QCOMPARE(sp.stops.size(), 1);
+            QVERIFY(stopped(sp, {111, 112}));
+            QVERIFY(sp.calls.value(discover ? 2 : 1).startsWith("STOP "));
+        } else {
+            QVERIFY(sp.stops.isEmpty());
+        }
+        QCOMPARE(countCalls(sp, "docker pause "), pause ? 1 : 0);
+        if (pause) {
+            QVERIFY(sp.calls.last().contains("docker pause " + rc.containerName));
+            QCOMPARE(sp.containerPaused, expected != PauseDenied);
+        } else {
+            QCOMPARE(sp.calls.size(), 1);
+            QCOMPARE(sp.mirrorQueries, 0);
+        }
     }
 
     void sleepIsIdempotentWhenAlreadyPaused() {
@@ -10897,6 +10989,150 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QVERIFY(!holds(folder, QStringLiteral("App 5.lnk")));
         QVERIFY(!QDir(folder).exists());
         QVERIFY(appMenuEntries(QStringLiteral("settle")).isEmpty());
+    }
+
+    void deployBootProbeOutcomes_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<int>("budgetMs");
+        QTest::addColumn<QList<HandoffCall>>("script");
+        QTest::addColumn<bool>("ok");
+        QTest::addColumn<QString>("detail");
+
+        const auto rows = [](const char *mode, Backend backend, bool whpx) {
+            const auto ctx = makeContext(withGuest(), backend);
+            const QString &name = ctx.rc.containerName;
+            const QStringList prop = backend == Backend::Bare
+                ? QStringList{"docker", "exec", name, "getprop", "sys.boot_completed"}
+                : Spawner::sshArgv(ctx.guest, "docker exec " + name + " getprop sys.boot_completed");
+            const QStringList state = backend == Backend::Bare
+                ? QStringList{"docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name}
+                : Spawner::sshArgv(ctx.guest,
+                                   "docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' " + name);
+            const auto row = [&](const char *tag, const QList<HandoffCall> &script, bool ok,
+                                 const QString &detail, int budgetMs = 6000) {
+                QTest::addRow("%s-%s", mode, tag) << backend << (whpx ? budgetMs : 0) << script
+                                                  << ok << detail;
+            };
+            const auto retry = [&](const char *tag, QList<HandoffCall> firstPoll) {
+                firstPoll << HandoffCall{prop, {0, " \t1\r\n", {}}};
+                const QString ready = whpx ? QStringLiteral("booted (after 2 polls, 60 s WHPX budget)")
+                                           : QStringLiteral("booted (after 2 polls)");
+                row(tag, firstPoll, true, ready, 60000);
+            };
+            const int cap = whpx ? 30000 : 10000;
+            const HandoffCall timeout{prop, {124, "1\n", "partial reply"}, cap};
+            const HandoffCall lost{prop, {255, "1\n", "connection lost"}};
+            const HandoffCall failedInspect{state, {255, "exited 129", "inspect failed"}, 0, 2000};
+            const HandoffCall running{state, {0, "running 0\n", {}}, 0, 2000};
+            retry("timeout-one", {timeout, failedInspect});
+            retry("disconnect-one", {lost, {state, {124, "exited 129", {}}, cap, 2000}});
+            retry("nonzero-one", {{prop, {1, "1", {}}}, running});
+            retry("empty-errors", {{prop, {124, {}, {}}, cap}, {state, {1, {}, {}}, 0, 2000}});
+            retry("partial-code", {lost, {state, {1, "exited 12", {}}, 0, 2000}});
+            retry("failed-dead", {lost, {state, {255, "dead 137", {}}, 0, 2000}});
+            retry("empty-state", {lost, {state, {0, {}, "exited 129"}, 0, 2000}});
+            retry("missing-code", {lost, {state, {0, "dead", {}}, 0, 2000}});
+            retry("longer-state", {lost, {state, {0, "not-exited 129", {}}, 0, 2000}});
+            retry("multiline-state", {lost, {state, {0, "exited 129\nrunning 0", {}}, 0, 2000}});
+            retry("ten", {{prop, {0, "10", {}}, 0, 2000}});
+            retry("multiline-one", {{prop, {0, "1\n0", {}}, 0, 2000}});
+            row("exited", {lost, {state, {0, "exited 129\r\n", {}}}}, false,
+                containerExitMessage({"exited", 129}, name));
+            row("dead", {lost, {state, {0, "dead 137\n", {}}}}, false,
+                containerExitMessage({"dead", 137}, name));
+
+            const HandoffCall blank{prop, {0, " \r\n", "1"}, 0, 2000};
+            const HandoffCall zero{prop, {0, "0\r\n", {}}, 0, 2000};
+            const QString slow = whpx ? QStringLiteral("Android boot did not complete within 6 s under WHPX")
+                                      : QStringLiteral("boot did not complete after 3 polls");
+            row("slow", {blank, zero, {prop, {}, 0, 2000}}, false, slow);
+            row("blank-then-errors", {blank, lost, failedInspect, lost, running}, false, slow);
+            row("zero-amid-errors", {lost, running, zero, lost, failedInspect}, false, slow);
+
+            const QString unreadable = QStringLiteral("could not read sys.boot_completed with getprop: ");
+            row("timeouts", {timeout, running, timeout, running, timeout, running}, false,
+                unreadable + "timed out", 96000);
+            row("diagnostic", {lost, running, lost, running,
+                               {prop, {1, "0\n", "daemon error\naccess denied\r\n"}}, failedInspect},
+                false, unreadable + "daemon error access denied");
+            row("silent", {lost, running, lost, running, {prop, {125, {}, {}}}, failedInspect},
+                false, unreadable + "exit status 125");
+            row("whitespace", {lost, running, lost, running, {prop, {255, "1", " \r\n"}}, running},
+                false, unreadable + "exit status 255");
+            if (backend == Backend::Remote) {
+                row("warning-and-error", {lost, running, lost, running,
+                                          {prop, {255, {}, "** WARNING: advisory\nconnection reset"}},
+                                          running},
+                    false, unreadable + "connection reset");
+                row("warning-only", {lost, running, lost, running,
+                                     {prop, {255, {}, "** WARNING: advisory\n"}}, running},
+                    false, unreadable + "exit status 255");
+            }
+            if (whpx) {
+                // Spend the last millisecond at each boundary. Neither an unstarted probe
+                // nor a failed inspect may replace the real getprop error.
+                row("last-getprop", {{prop, lost.reply, 6000}}, false, unreadable + "connection lost");
+                row("last-inspect", {{prop, lost.reply, 1700}, {state, {124, "dead 1", {}}, 4300}},
+                    false, unreadable + "connection lost");
+                row("last-pause", {{prop, lost.reply, 1400}, {state, failedInspect.reply, 3600, 1000}},
+                    false, unreadable + "connection lost");
+            }
+        };
+        rows("bare", Backend::Bare, false);
+        rows("ssh", Backend::Remote, false);
+        rows("whpx", Backend::Remote, true);
+    }
+
+    void deployBootProbeOutcomes() {
+        QFETCH(Backend, backend);
+        QFETCH(int, budgetMs);
+        QFETCH(QList<HandoffCall>, script);
+        QFETCH(bool, ok);
+        QFETCH(QString, detail);
+        struct ProbeSpawner : ScriptedSpawner {
+            ProbeSpawner() : ScriptedSpawner({}) {}
+            qint64 now = 100000;
+            QList<int> runtimes, limits;
+            QList<QPair<qsizetype, int>> pauses;
+            qint64 monotonicMs() const override { return now; }
+            void waitMs(int ms) override {
+                if (ms > 0) pauses.append({calls.size(), ms});
+                now += ms;
+            }
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                limits << timeoutMs;
+                now += runtimes.value(calls.size());
+                return ScriptedSpawner::runTimed(argv, timeoutMs, log);
+            }
+        } sp;
+        QList<QStringList> commands;
+        QList<int> limits;
+        QList<QPair<qsizetype, int>> pauses;
+        int left = budgetMs;
+        for (const auto &call : script) {
+            sp.replies << call.reply;
+            sp.runtimes << call.runtimeMs;
+            commands << call.argv;
+            limits << (budgetMs ? qMin(30000, left) : 10000);
+            if (call.pauseMs) pauses.append({commands.size(), call.pauseMs});
+            left -= call.runtimeMs + call.pauseMs;
+        }
+
+        auto deployer = makeDeployer(backend, sp, budgetMs ? 1 : 3, 2000, budgetMs);
+        const auto steps = deployer->steps(makeContext(withGuest(), backend));
+        const auto boot = std::find_if(steps.begin(), steps.end(), [](const Step &step) {
+            return step.name == QLatin1String("boot-wait");
+        });
+        QVERIFY(boot != steps.end());
+        RecordingSink sink;
+        const auto result = boot->run(sink);
+        QCOMPARE(sp.unscripted, 0);  // includes every unbounded run()
+        QCOMPARE(sp.calls, commands);
+        for (int limit : sp.limits) QVERIFY(limit > 0 && limit <= 30000);
+        QCOMPARE(sp.limits, limits);
+        QCOMPARE(sp.pauses, pauses);
+        QCOMPARE(result.ok, ok);
+        QCOMPARE(result.detail, detail);
     }
 
     void whpxBootWaitUsesTimedProbesAndStopsOnContainerExit() {
