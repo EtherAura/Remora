@@ -20,6 +20,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- After a failed or interrupted start, `remora status` no longer says the device is down
+  when a Docker or SSH error prevents it from checking.
+- Connect no longer hangs if Docker or SSH stalls while Remora checks for a previous
+  successful boot or records one after the mirror opens.
 - When you restore a saved Google check-in identity, Remora now tells you if any step fails.
   It leaves the identity untouched if it cannot stop Google Play services.
 - Remora now reports failed or interrupted screenshots and keeps any earlier image
@@ -67,6 +71,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   read the monitor layout, the phone could show an empty message, or one that broke off before the
   reason. It now always says why: `kscreen-doctor` is not installed, gave no answer within
   5 seconds, crashed, printed nothing, or stopped with an error message or exit code.
+- On a desk whose language is not English, sound that starts later in an app the phone session did
+  not launch itself, such as a browser that was already running, now also plays on the phone.
+  Before, it could stay on the desk's speakers.
 
 ## [2026.12.7] - 2026-12-23
 

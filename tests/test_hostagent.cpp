@@ -22,6 +22,9 @@
 #ifdef REMORA_TEST_DESK_LAYOUT
 #include "hostagent/DeskLayout.h"
 #endif
+#ifdef REMORA_TEST_SESSION_AUDIO
+#include "hostagent/SessionAudio.h"
+#endif
 
 using namespace remora;
 
@@ -124,6 +127,74 @@ bool openSession(StandInKScreen &kscreenDoctor, hostagent::DeskLayout &desk) {
     return (!settled.isEmpty() || settled.wait()) && settled.first().first().toBool() &&
            desk.hasSnapshot() && kscreenDoctor.applied().isEmpty();
 }
+#endif
+
+#ifdef REMORA_TEST_SESSION_AUDIO
+// Puts an environment variable back when the scope ends; one that was unset is unset again.
+auto restoresVariable(const char *name) {
+    return qScopeGuard([name, wasSet = qEnvironmentVariableIsSet(name), value = qgetenv(name)] {
+        if (wasSet)
+            qputenv(name, value);
+        else
+            qunsetenv(name);
+    });
+}
+
+// A stand-in pactl that announces a new stream, number 41, for each line written to its
+// `subscribe`: in English in the C locale, translated in any other. As with the kscreen-doctor
+// above it is the only program on PATH, so a real sound server is never asked for anything.
+class StandInPactl {
+public:
+    bool install() {
+        const QByteArray script = R"(#!/bin/sh
+dir=${0%/*}
+case "$*" in
+load-module\ *) echo 7001 ;;
+'-f json list sink-inputs')
+    while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$dir/streams.json" ;;
+move-sink-input\ *) printf '%s\n' "$*" >> "$dir/moves" ;;
+unload-module\ *) ;;
+subscribe)
+    printf '%s\n' "$PULSE_SERVER" >> "$dir/servers"
+    while read -r l; do
+        if [ "$LC_ALL" = C ]; then
+            echo "Event 'new' on sink-input #41"
+        else
+            echo "Ereignis 'neu' auf Sink-Eingabe #41"
+        fi
+    done ;;
+*) exit 1 ;;
+esac
+)";
+        const QString program = dir_.filePath(QStringLiteral("pactl"));
+        if (!dir_.isValid() || !write(program, script) ||
+            !QFile::setPermissions(program, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                QFileDevice::ExeOwner))
+            return false;
+        qputenv("PATH", dir_.path().toLocal8Bit());
+        return QStandardPaths::findExecutable(QStringLiteral("pactl")) == program;
+    }
+    // What `list sink-inputs` prints from now on.
+    bool lists(const QByteArray &json) {
+        return write(dir_.filePath(QStringLiteral("streams.json")), json);
+    }
+    // Every move so far, oldest first.
+    QStringList moves() const { return logged(QStringLiteral("moves")); }
+    // The server each `subscribe` was pointed at.
+    QStringList servers() const { return logged(QStringLiteral("servers")); }
+
+private:
+    QStringList logged(const QString &name) const {
+        QFile f(dir_.filePath(name));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    }
+    static bool write(const QString &path, const QByteArray &data) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush();
+    }
+    QTemporaryDir dir_;
+};
 #endif
 
 }  // namespace
@@ -658,6 +729,38 @@ private slots:
         QCOMPARE(settled.count(), 1);
         QCOMPARE(kscreenDoctor.looks() - snapshotLooks, 21);
         QCOMPARE(kscreenDoctor.applied(), applied);
+    }
+#endif
+
+#ifdef REMORA_TEST_SESSION_AUDIO
+    // A stream that starts later, in a process the session did not launch, is only learnt of from
+    // pactl's events, and pactl prints those in the desk's language.
+    void movesALaterStreamOnADeskNotInEnglish() {
+        const auto restorePath = restoresVariable("PATH");
+        const auto restoreLocale = restoresVariable("LC_ALL");
+        const auto restoreServer = restoresVariable("PULSE_SERVER");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+        QVERIFY(pactl.lists("[]"));
+        qputenv("LC_ALL", "de_DE.UTF-8");
+        qputenv("PULSE_SERVER", "unix:/stand-in");
+
+        hostagent::SessionAudio audio(1, 128000);
+        QString error;
+        QVERIFY2(audio.openSink(&error), qPrintable(error));
+        const int pid = int(QCoreApplication::applicationPid());
+        audio.setProcesses({pid});
+        QCOMPARE(pactl.moves(), QStringList{});
+
+        QVERIFY(pactl.lists(R"([{"index":41,"properties":{"application.process.id":")" +
+                            QByteArray::number(pid) + R"("}}])"));
+        const auto processes = audio.findChildren<QProcess *>();
+        QCOMPARE(processes.size(), 1);
+        // The agent's own environment reaches it too: without it, it would ask another server.
+        QTRY_COMPARE(pactl.servers(), QStringList{QStringLiteral("unix:/stand-in")});
+        QCOMPARE(processes.first()->write("\n"), qint64(1));
+        QTRY_COMPARE(pactl.moves(),
+                     QStringList{QStringLiteral("move-sink-input 41 ") + audio.sinkName()});
     }
 #endif
 

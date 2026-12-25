@@ -872,14 +872,17 @@ static QString waitFirstBootSettled(Spawner &sp, const RunContext &ctx, const QS
                                       : QString());
 }
 
+static QStringList containerExecArgv(const RunContext &ctx, const QString &inner) {
+    if (ctx.backend == Backend::Bare)
+        return {"docker", "exec", ctx.rc.containerName, "sh", "-c", inner};
+    return Spawner::sshArgv(ctx.guest, QStringLiteral("docker exec %1 sh -c %2")
+                                          .arg(ctx.rc.containerName, shSingleQuote(inner)));
+}
+
 // One command inside the container, whichever backend owns it (declared in Engine.h).
 ProcResult containerExec(Spawner &sp, const RunContext &ctx, const QString &inner,
                          const LineSink &log) {
-    if (ctx.backend == Backend::Bare)
-        return sp.run({"docker", "exec", ctx.rc.containerName, "sh", "-c", inner}, {}, log);
-    return sp.run(Spawner::sshArgv(ctx.guest, QStringLiteral("docker exec %1 sh -c %2")
-                                                  .arg(ctx.rc.containerName, shSingleQuote(inner))),
-                  {}, log);
+    return sp.run(containerExecArgv(ctx, inner), {}, log);
 }
 
 // Has THIS /data ever carried a boot through to a working mirror?
@@ -894,9 +897,13 @@ ProcResult containerExec(Spawner &sp, const RunContext &ctx, const QString &inne
 // has already survived the window the hold defends. A factory reset removes it along with
 // everything else, which is exactly right: the hazard returns and so does the hold.
 static const char *const kBootStableMarker = "/data/adb/.remora-boot-stable";
+// Leave room for SSH's 5s connection timeout, but never let a stalled marker read or write
+// block the first boot probe or the return from a successful Connect.
+static constexpr int kBootMarkerCallMs = 8000;
 
 static bool dataHasBootedBefore(Spawner &sp, const RunContext &ctx, const LineSink &log) {
-    return containerExec(sp, ctx, QStringLiteral("test -f %1").arg(kBootStableMarker), log).rc == 0;
+    const QString inner = QStringLiteral("test -f %1").arg(kBootStableMarker);
+    return sp.runTimed(containerExecArgv(ctx, inner), kBootMarkerCallMs, log).rc == 0;
 }
 
 // How long a reaped mirror gets to leave on its own (its teardown removes the adb forward and
@@ -3052,8 +3059,10 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
             // it cannot be claimed by a boot that was still about to reboot out from under us —
             // the one thing it is asked to rule out. Only when a hold was actually requested; a
             // warm reconnect proves nothing about a first boot.
-            if (bootStableMs > 0)
-                containerExec(sp, ctx, QStringLiteral("touch %1").arg(kBootStableMarker), log);
+            if (bootStableMs > 0) {
+                const QString inner = QStringLiteral("touch %1").arg(kBootStableMarker);
+                sp.runTimed(containerExecArgv(ctx, inner), kBootMarkerCallMs, log);
+            }
             return StepResult::good(detail);
         }
         // alive-but-broken: get this blank instance out of the way before retrying, so it cannot

@@ -4456,6 +4456,76 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
                  "a successful first boot must mark the data dir, or the hold never goes away");
     }
 
+    void bootMarkerTimeoutsAreNonfatal_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<int>("lookupRc");
+        QTest::addColumn<int>("touchRc");
+        QTest::addColumn<int>("holdMs");
+        QTest::addColumn<bool>("deadMirror");
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const auto row = [&](const char *name, int lookup, int touch, int hold = 4000,
+                                 bool dead = false) {
+                QTest::newRow(prefix + name) << b << lookup << touch << hold << dead;
+            };
+            row("lookup-timeout", 124, 0);
+            row("lookup-error", 255, 0);
+            row("established", 0, 0);
+            row("touch-error", 1, 1);
+            row("touch-timeout", 1, 124);
+            row("mirror-failed", 1, 0, 4000, true);
+            row("warm", 0, 0, 0);
+        }
+    }
+
+    void bootMarkerTimeoutsAreNonfatal() {
+        QFETCH(Backend, backend);
+        QFETCH(int, lookupRc);
+        QFETCH(int, touchRc);
+        QFETCH(int, holdMs);
+        QFETCH(bool, deadMirror);
+        struct MarkerSpawner : FakeSpawner {
+            QStringList lookup, touch;
+            int lookupRc = 0, touchRc = 0;
+            QList<int> lookups, touches;
+            qint64 elapsedMs = 0;
+            qint64 monotonicMs() const override { return elapsedMs + waitedMs; }
+            ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                if (argv != lookup && argv != touch)
+                    return FakeSpawner::runTimed(argv, timeoutMs, log);
+                const bool reading = argv == lookup;
+                (reading ? lookups : touches) << timeoutMs;
+                const int rc = reading ? lookupRc : touchRc;
+                if (rc == 124) elapsedMs += timeoutMs;
+                return {rc, {}, {}};
+            }
+        } sp;
+        const auto ctx = makeContext(withGuest(), backend);
+        const auto markerArgv = [&](const QString &inner) {
+            if (backend == Backend::Bare)
+                return QStringList{"docker", "exec", ctx.rc.containerName, "sh", "-c", inner};
+            return Spawner::sshArgv(ctx.guest, QStringLiteral("docker exec %1 sh -c '%2'")
+                                                  .arg(ctx.rc.containerName, inner));
+        };
+        sp.lookup = markerArgv(QStringLiteral("test -f /data/adb/.remora-boot-stable"));
+        sp.touch = markerArgv(QStringLiteral("touch /data/adb/.remora-boot-stable"));
+        sp.lookupRc = lookupRc;
+        sp.touchRc = touchRc;
+        sp.detachedDead = deadMirror;
+        RecordingSink sink;
+        // Allow a second launch so a retry on a failed touch would be visible.
+        const StepResult r = doConnect(sp, ctx, sink, 1, 0, 0, 2, 5000, false, holdMs);
+        // Only the exact timed commands bypass FakeSpawner::run and its call log.
+        QCOMPARE(countCalls(sp, ".remora-boot-stable"), 0);
+        QCOMPARE(sp.lookups, holdMs ? QList<int>{8000} : QList<int>{});
+        QCOMPARE(sp.touches, holdMs && !deadMirror ? QList<int>{8000} : QList<int>{});
+        QCOMPARE(r.ok, !deadMirror);
+        QCOMPARE(countCalls(sp, " mirror -s "), deadMirror ? 2 : 1);
+        const bool held = holdMs > 0 && lookupRc != 0;
+        QCOMPARE(countCalls(sp, "getprop sys.boot_completed"), held ? 4 : 1);
+        QCOMPARE(sp.waitedMs, held ? 3000 : 0);
+    }
+
     void deploySkipsBootMarkerWhenNothingBooted() {
         SKIP_ON_WINDOWS(kBareDeploy);
         // A provision that found the container already running boots nothing and must emit no
@@ -9786,6 +9856,9 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
                 if (advanceOnWait) now += ms;
             }
             ProcResult runTimed(const QStringList &argv, int timeoutMs, const LineSink &log) override {
+                // Marker commands have their own deadlines outside the boot probe budget.
+                if (argv.last().contains(QStringLiteral("/data/adb/.remora-boot-stable")))
+                    return FakeSpawner::run(argv, {}, log);
                 // A successful boot is followed by a separate, timed first-boot module check.
                 if (replies.isEmpty() && argv == moduleProbe) {
                     moduleCallsMs << timeoutMs;
@@ -13854,6 +13927,118 @@ esac
         QCOMPARE(unfinished.value("result").toString(), QStringLiteral("unfinished"));
         QVERIFY(!unfinished.contains("exit_code"));
         QVERIFY(!unfinished.contains("failed_step"));
+    }
+
+    void statusWarnsOnlyOnConfirmedAbsence_data() {
+        QTest::addColumn<LastUp::Result>("result");
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("local");
+        QTest::addColumn<QString>("remote");
+        QTest::addColumn<bool>("warn");
+        for (const auto result : {LastUp::Result::Failed, LastUp::Result::Unfinished}) {
+            const auto row = [&](Backend backend, const QString &local, const QString &remote,
+                                 bool warn) {
+                const QString tag = backendToString(backend) + '-' + lastUpResultName(result) +
+                                    "-local-" + local + "-remote-" + remote;
+                QTest::newRow(tag.toLatin1()) << result << backend << local << remote << warn;
+            };
+            row(Backend::Bare, "error", "unset", false);
+            row(Backend::Bare, "timeout", "unset", false);
+            row(Backend::Bare, "running", "unset", false);
+            row(Backend::Bare, "paused", "unset", false);
+            row(Backend::Bare, "empty", "unset", true);
+            row(Backend::Bare, "other", "unset", true);
+            row(Backend::Remote, "empty", "error", false);
+            row(Backend::Remote, "empty", "timeout", false);
+            row(Backend::Remote, "empty", "unreachable", false);
+            row(Backend::Remote, "empty", "unset", false);
+            row(Backend::Remote, "empty", "running", false);
+            row(Backend::Remote, "empty", "paused", false);
+            row(Backend::Remote, "empty", "empty", true);
+            row(Backend::Remote, "empty", "other", true);
+            row(Backend::Remote, "error", "empty", true);
+            row(Backend::Remote, "running", "empty", true);
+        }
+    }
+
+    void statusWarnsOnlyOnConfirmedAbsence() {
+        SKIP_ON_WINDOWS("uses shell scripts as stand-ins for docker and ssh");
+        QFETCH(LastUp::Result, result);
+        QFETCH(Backend, backend);
+        QFETCH(QString, local);
+        QFETCH(QString, remote);
+        QFETCH(bool, warn);
+
+        const QString bin = QCoreApplication::applicationDirPath();
+        QTemporaryDir home(bin + QStringLiteral("/status-XXXXXX"));
+        QVERIFY(home.isValid());
+        RemoraConfig cfg = remote == "unset" ? RemoraConfig{} : withGuest();
+        cfg.backend.backend = backend;
+        cfg.backend.containerName = QStringLiteral("remora-probe");
+        saveInstance(home.filePath("remorarc"), QStringLiteral("probe"), cfg);
+        const bool failed = result == LastUp::Result::Failed;
+        QVERIFY(saveLastUp(home.filePath("cache/remora/last-up/remora-probe"),
+                           {QDateTime::currentDateTimeUtc(), result, {}, failed ? 1 : 0}));
+
+        writeExec(home.filePath("docker"), R"sh(#!/bin/sh
+[ "$1" = ps ] || exit 1
+case "$LISTING" in
+    error) echo 'socket unavailable' >&2; exit 1 ;;
+    timeout) echo 'remora-probe running'; exit 124 ;;
+    running|paused) echo "remora-probe $LISTING" ;;
+    other) printf 'other paused\nremora-probe-extra running\n' ;;
+    empty) exit 0 ;;
+    *) exit 1 ;;
+esac
+)sh");
+        writeExec(home.filePath("ssh"), R"sh(#!/bin/sh
+[ "$REMOTE_LISTING" = unreachable ] && exit 255
+case "$6" in
+    *"echo ok"*) echo ok ;;
+    *"docker ps "*) LISTING="$REMOTE_LISTING" exec docker ps ;;
+    *) exit 1 ;;
+esac
+)sh");
+        QProcessEnvironment env;
+        env.insert("HOME", home.path());
+        env.insert("XDG_CONFIG_HOME", home.path());
+        env.insert("XDG_CACHE_HOME", home.filePath("cache"));
+        env.insert("XDG_DATA_HOME", home.filePath("data"));
+        env.insert("PATH", home.path());
+        env.insert("LISTING", local);
+        env.insert("REMOTE_LISTING", remote);
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.start(bin + QStringLiteral("/remora"), {"status", "probe"});
+        QVERIFY2(p.waitForFinished(20000), qPrintable(p.errorString()));
+        QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(p.exitCode(), 0);
+
+        const QByteArray out = p.readAllStandardOutput();
+        const auto end = out.indexOf("\nWARNING:");
+        const QJsonDocument doc = QJsonDocument::fromJson(end < 0 ? out : out.left(end));
+        QVERIFY2(doc.isObject(), out.constData());
+        const QJsonObject json = doc.object();
+        QCOMPARE(json.value("backend").toString(), backendToString(backend));
+        QCOMPARE(json.value("last_up").toObject().value("result").toString(),
+                 failed ? QStringLiteral("failed") : QStringLiteral("unfinished"));
+        const QJsonObject bare = json.value("bare").toObject();
+        const QJsonObject guest = json.value("remote").toObject();
+        const bool sshOk = remote != "unset" && remote != "unreachable";
+        QCOMPARE(guest.value("ssh_ok"), QJsonValue(sshOk));
+        const auto checkListing = [](const QJsonObject &row, const QString &state) {
+            if (state == "error" || state == "timeout") {
+                QVERIFY(!row.value("docker_error").toString().isEmpty());
+            } else {
+                QVERIFY(!row.contains("docker_error"));
+                QCOMPARE(row.value("running"), QJsonValue(state == "running"));
+                QCOMPARE(row.value("asleep"), QJsonValue(state == "paused"));
+            }
+        };
+        checkListing(bare, local);
+        if (sshOk) checkListing(guest, remote);
+        QCOMPARE(out.contains("WARNING: the device is not up, and its last `remora up`"), warn);
+        if (warn) QVERIFY(out.contains(failed ? "`remora up` failed" : "never finished"));
     }
 
     // boot_completed is three-state on both rows: absent when never observed, false when the

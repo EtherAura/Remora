@@ -5,7 +5,10 @@ the guest Remora manages for you, and what differs from Linux.
 
 > **Status: preview.** Every release carries a Windows installer. It has been tested in virtual
 > machines, not yet on a range of PCs, so expect rough edges, and please
-> [report](https://github.com/EtherAura/Remora/issues/new/choose) what you find.
+> [report](https://github.com/EtherAura/Remora/issues/new/choose) what you find. The published
+> installer was run on a clean Windows 10 virtual machine and a clean Windows 11 one, both without a
+> GPU and on one host; in each, Remora started its Linux guest, downloaded the ready-made Android 17
+> image, booted it, opened Android's Settings and connected the mirror window.
 
 ## Where Android runs
 
@@ -114,7 +117,8 @@ When a start fails and you report it, run `remora.exe guest diagnose` and attach
 writes. It writes `diagnose.txt` in `%LOCALAPPDATA%\remora\guest` and prints its path. The file
 lists the Remora version, the Windows version and build, and each check a guest start makes. It
 also holds the end of QEMU's output and of the Linux console. The command never starts or stops
-the guest, and the file holds no keys.
+the guest, and the file holds no keys. The file can contain folder paths with your Windows account
+name, so look through it and replace what should not be public before you attach it.
 If Linux panics during early XSAVE initialization, Remora retries WHPX once with XSAVE disabled.
 AVX is unavailable in that guest boot.
 
@@ -183,7 +187,8 @@ To find out more, run these in PowerShell from the Remora install directory:
 `guest status` says whether the guest is running and, when it is stopped after a failed start,
 which step failed, with its reason and where the logs are. `guest start` starts it if needed and names the
 step that fails, with its reason. If it still fails, run `.\remora.exe guest diagnose` and attach
-the `diagnose.txt` it writes to your bug report.
+the `diagnose.txt` it writes to your bug report, after looking through it as described under
+[The guest](#the-guest).
 
 ### Settings
 

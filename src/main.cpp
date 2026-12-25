@@ -292,11 +292,15 @@ static int cmdStatus(const QStringList &a, QTextStream &out) {
     rep.lastUp = loadLastUp(lastUpPath(rc.containerName));
     out << statusToJson(rep) << "\n";
     // The failed-login detector (remora-4l8p): the login service's `up` runs with nobody watching,
-    // and once it failed in silence and its journal was gone before anyone looked. Only while the
-    // device is down: a failure that something has since brought up is history, not a fault.
+    // and once it failed in silence and its journal was gone before anyone looked. Only warn when
+    // the selected backend confirmed the device is down. A failed or skipped listing also leaves
+    // both the running and asleep flags false.
+    const bool listed = b == Backend::Bare
+                            ? rep.host.localOs == LocalOs::Unix && !rep.bareDockerError
+                            : rep.remoteSshOk && !rep.remoteDockerError;
     const bool deviceUp = b == Backend::Bare ? rep.bareRunning || rep.bareAsleep
                                              : rep.remoteRunning || rep.remoteAsleep;
-    if (rep.lastUp && rep.lastUp->result != LastUp::Result::Ok && !deviceUp) {
+    if (rep.lastUp && rep.lastUp->result != LastUp::Result::Ok && listed && !deviceUp) {
         const QString when = rep.lastUp->at.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         if (rep.lastUp->result == LastUp::Result::Failed)
             out << "WARNING: the device is not up, and its last `remora up` failed"

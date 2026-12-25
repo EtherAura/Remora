@@ -50,11 +50,13 @@ Does not work yet, or is not proven:
 - Android 17 stopped during boot in an early Windows test, and the cause was never found. It has since booted in the Windows 10 and 11 virtual machines, but is not confirmed on a range of physical PCs. <!-- remora-kg46 -->
 - The Linux guest can still fail to start on some PCs. Remora then says at which step. <!-- remora-fnpv -->
 - Android draws and encodes video in software, so it is slower than on a Linux PC with a GPU. <!-- remora-1978 -->
-- Steady 1080p at 60 frames a second is not confirmed across PCs; one test PC holds 60 in a *Full* phone session. <!-- remora-1978.6 -->
+- Steady 1080p at 60 frames a second is not confirmed across PCs; one test PC holds 60 in a session of the [phone app](phone/README.md) with its *Session size* set to *Full*, which asks for the phone's own pixels. <!-- remora-1978.6 -->
 
 **If the start fails,** run `.\remora.exe guest diagnose` in PowerShell from the Remora install
 directory. Attach the file it writes, `%LOCALAPPDATA%\remora\guest\diagnose.txt`, to a
-[new issue](https://github.com/EtherAura/Remora/issues/new/choose).
+[new issue](https://github.com/EtherAura/Remora/issues/new/choose). The file can contain folder paths
+with your Windows account name, so look through it and replace what should not be public before you
+attach it.
 
 ## Quick start
 

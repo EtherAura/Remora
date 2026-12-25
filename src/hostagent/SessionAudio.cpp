@@ -92,6 +92,12 @@ bool SessionAudio::openSink(QString *error) {
     moduleIndex_ = QString::fromUtf8(module).trimmed();
 
     subscribe_ = new QProcess(this);
+    // pactl translates its events, and the one looked for below is the English one. C and not
+    // C.UTF-8, with which gettext can still follow LANGUAGE. The rest of the environment stays: it
+    // says where the sound server is.
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    subscribe_->setProcessEnvironment(env);
     subscribe_->setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGTERM); });
     connect(subscribe_, &QProcess::readyReadStandardOutput, this, [this] {
         bool fresh = false;
