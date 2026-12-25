@@ -172,6 +172,36 @@ ArchVariantProbe parseArchVariantProbe(const QString &probeOut) {
     return p;
 }
 
+std::optional<WatermarkProbe> parseWatermarkProbe(const QString &probeOut) {
+    // The two lines have to be adjacent and whole. A login shell may print its own lines around
+    // them; a value broken over two lines, or a reply cut short, is no answer.
+    static const QRegularExpression reply(
+        QStringLiteral("^vm\\.watermark_scale_factor=([0-9]+)\\r?\\n"
+                       "set_by_file=(yes|no|unknown)\\r?$"),
+        QRegularExpression::MultilineOption);
+    const QRegularExpressionMatch m = reply.match(probeOut);
+    if (!m.hasMatch()) return std::nullopt;
+    bool ok = false;
+    WatermarkProbe p;
+    p.value = m.captured(1).toInt(&ok);
+    if (!ok) return std::nullopt;
+    if (m.captured(2) != QLatin1String("unknown"))
+        p.setByFile = m.captured(2) == QLatin1String("yes");
+    return p;
+}
+
+QString watermarkAdvice(int value, std::optional<bool> setByFile) {
+    if (value <= 100 || setByFile.value_or(true)) return {};
+    return QStringLiteral(
+        "Starting Android containers may have raised this setting of the docker host, and it stays "
+        "raised after they stop.\n"
+        "At this value the host keeps too much memory free: it can swap and report little available "
+        "memory.\n"
+        "To restore the Linux default, 10, run `sudo sysctl vm.watermark_scale_factor=10` on the "
+        "docker host, or reboot it.\n"
+        "A later container start can raise it again.");
+}
+
 // parseInputDevicesKbdNode and parseHwKbd stood here and are gone (bd remora-28ix.4
 // step 4). They located a guest uinput keyboard BY DEVICE NAME, defaulting to the vm-era
 // persist-kbd's — a device nothing has created since that mechanism left with the vm backend (bd

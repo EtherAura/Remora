@@ -678,6 +678,27 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
     return r;
 }
 
+// The value comes from /proc rather than from `sysctl -n`, which is outside a plain user's PATH on
+// some hosts. `look` counts a line sysctl would apply: either separator, spaces around the =, a
+// leading -, and a value; a commented-out line starts with # or ; and cannot match. Its -f test
+// passes over what is missing and what is not a file (a link to /dev/null is how one is switched
+// off). What is there but unreadable may set the key, so it makes the answer unknown, not no.
+QString watermarkProbeScript(const QString &root) {
+    return QStringLiteral(
+               "r=%1; v=$(cat \"$r/proc/sys/vm/watermark_scale_factor\" 2>/dev/null) || exit 1; "
+               "s=no; unsure() { [ \"$s\" = yes ] || s=unknown; }; "
+               "look() { [ -f \"$1\" ] || return 0; grep -Eq '^[[:space:]]*-?[[:space:]]*"
+               "vm[./]watermark_scale_factor[[:space:]]*=[[:space:]]*[0-9]' \"$1\" 2>/dev/null; "
+               "case $? in 0) s=yes ;; 1) ;; *) unsure ;; esac; }; "
+               "look \"$r/etc/sysctl.conf\"; "
+               "for d in etc run usr/local/lib usr/lib lib; do d=\"$r/$d/sysctl.d\"; "
+               "[ -d \"$d\" ] || continue; "
+               "if [ -r \"$d\" ] && [ -x \"$d\" ]; then "
+               "for f in \"$d\"/*.conf; do look \"$f\"; done; else unsure; fi; done; "
+               "printf 'vm.watermark_scale_factor=%s\\nset_by_file=%s\\n' \"$v\" \"$s\"")
+        .arg(shellQuote(root));
+}
+
 QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
                      const QString &instance) {
     const RunContext ctx = makeContext(cfg, backend);
@@ -738,6 +759,23 @@ QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
                                             "{{.Image}} started {{.State.StartedAt}}' %1 2>&1")
                                  .arg(ctx.rc.containerName)).out)
        << "\n";
+
+    ts << "\n## docker host settings\nvm.watermark_scale_factor: ";
+    const ProcResult wm = onDockerHost(watermarkProbeScript());
+    // A dropped connection can leave even a complete-looking reply.
+    const auto watermark = wm.rc == 0 ? parseWatermarkProbe(wm.out) : std::nullopt;
+    if (!watermark) {
+        ts << "unknown (could not be read)\n";
+    } else {
+        ts << watermark->value;
+        if (!watermark->setByFile)
+            ts << " (a sysctl configuration file could not be read, so one may set this)";
+        else if (*watermark->setByFile)
+            ts << " (a sysctl configuration file sets this)";
+        ts << "\n";
+        const QString advice = watermarkAdvice(watermark->value, watermark->setByFile);
+        if (!advice.isEmpty()) ts << advice << "\n";
+    }
 
     QString err;
     const QString target = resolveAdbTarget(sp, ctx, &err);

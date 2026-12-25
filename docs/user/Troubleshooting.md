@@ -24,8 +24,9 @@ remora doctor <profile>            # writes a timestamped file in the current di
 remora doctor <profile> --stdout   # prints it instead
 ```
 
-The bundle collects the resolved configuration, the host probes and readiness, versions, and the
-device's state and recent log. It takes about 15 seconds.
+The bundle collects the resolved configuration, the host probes and readiness, versions, the docker
+host's `vm.watermark_scale_factor`, and the device's state and recent log. It takes about 15
+seconds.
 
 **Read the bundle before you share it.** It contains your profile's settings and the device's
 logcat, which can include things you would rather not publish. Redact freely.
@@ -115,6 +116,27 @@ for key in pressure_after_kill_min_score psi_complete_stall_ms swap_compression_
     docker exec "$container" device_config delete lmkd_native "$key"
 done
 ```
+
+## The docker host swaps although much of its memory is free
+
+After many container starts, the docker host can swap all the time or report little available
+memory although much of it is free. Starting an Android container can raise the host's
+`vm.watermark_scale_factor`, which sets how much memory the kernel keeps free. It stays raised
+after `remora stop`. Read it on the docker host:
+
+```sh
+sysctl vm.watermark_scale_factor
+```
+
+The Linux default is 10. `remora doctor` reports the value too, and gives this advice when it is
+above 100 and no sysctl configuration file sets it. To restore the default, run this on the docker
+host, or reboot it:
+
+```sh
+sudo sysctl vm.watermark_scale_factor=10
+```
+
+A later container start can raise it again.
 
 ## GPU and video
 

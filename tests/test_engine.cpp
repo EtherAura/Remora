@@ -2,6 +2,7 @@
 #include <utility>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QLockFile>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
@@ -323,6 +324,8 @@ public:
     // state every deployed instance settles into, so unrelated status tests stay quiet.
     QString forwarderProbe =
         QStringLiteral("fwd_l=1\nadbd_l=1\nsvc=running\n");
+    // What watermarkProbeScript answers, on bare and over ssh alike. Empty by default: unknown.
+    ProcResult watermarkResult;
     int spawnCount = 0;
     int waitedMs = 0;  // what the engine ASKED to wait for; nothing here ever actually sleeps
     QStringList calls;
@@ -336,6 +339,7 @@ public:
         auto R = [](int rc, QString out = {}, QString err = {}) { return ProcResult{rc, out, err}; };
 
         if (argv.value(0) == "id") return R(0, groupsStr());
+        if (cmd.contains("watermark_scale_factor")) return watermarkResult;
         // The boot wait's "is it still there?" (bd remora-7oih), first: its format is unique.
         if (cmd.contains("State.Status")) return R(0, containerExit.isEmpty() ? "running 0\n"
                                                                               : containerExit + "\n");
@@ -1098,6 +1102,33 @@ static void writeExec(const QString &path, const QByteArray &body) {
 static void writeEmpty(const QString &path) {
     QFile f(path);
     QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(path));
+}
+
+static const QString kWatermarkProc = QStringLiteral("proc/sys/vm/watermark_scale_factor");
+// `body` in the file `path` under `root`, making the directories it needs.
+static void writeUnder(const QString &root, const QString &path, const QByteArray &body) {
+    QFile f(root + QLatin1Char('/') + path);
+    QVERIFY(QDir().mkpath(QFileInfo(f.fileName()).path()));
+    QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(f.fileName()));
+    QCOMPARE(f.write(body), qint64(body.size()));
+}
+// Run watermarkProbeScript(root) the way a remote host does: its shell parses what ssh hands it and
+// starts /bin/sh on the script. `firstInPath` holds stand-ins for the tools the script calls.
+static ProcResult runWatermarkScript(const QString &root, const QString &firstInPath = {}) {
+    const QString host = QStringLiteral("host.invalid");
+    const QStringList argv = Spawner::sshArgv(host, watermarkProbeScript(root));
+    QProcess sh;
+    if (!firstInPath.isEmpty()) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PATH"),
+                   firstInPath + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+        sh.setProcessEnvironment(env);
+    }
+    sh.start(QStringLiteral("/bin/sh"),
+             {QStringLiteral("-c"), argv.mid(argv.indexOf(host) + 1).join(QLatin1Char(' '))});
+    if (!sh.waitForFinished(5000) || sh.exitStatus() != QProcess::NormalExit) return {-1, {}, {}};
+    return {sh.exitCode(), QString::fromUtf8(sh.readAllStandardOutput()),
+            QString::fromUtf8(sh.readAllStandardError())};
 }
 
 static MesaTailRun runMesaTail(const QString &dir, const MesaTailSetup &s) {
@@ -6043,6 +6074,229 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         } else {
             QVERIFY(!readiness.contains(QStringLiteral("no bare-only GPU settings")));
         }
+    }
+
+    // Container starts raise the docker host's vm.watermark_scale_factor and nothing lowers it
+    // again (remora-ydf7): doctor shows the value, and the way back when the containers are the
+    // likely cause. What could not be read is unknown, and the report goes on either way.
+    void doctorReportHostWatermark_data() {
+        QTest::addColumn<ProcResult>("reply");
+        QTest::addColumn<QString>("line");
+        QTest::addColumn<bool>("advice");
+        const auto reply = [](const char *value, const char *file, int rc = 0) {
+            return ProcResult{rc, QStringLiteral("vm.watermark_scale_factor=%1\nset_by_file=%2\n")
+                                      .arg(QLatin1String(value), QLatin1String(file)), {}};
+        };
+        const QString unknown = QStringLiteral("unknown (could not be read)");
+        const QString byFile = QStringLiteral(" (a sysctl configuration file sets this)");
+        QTest::newRow("raised") << reply("961", "no") << QStringLiteral("961") << true;
+        QTest::newRow("just above") << reply("101", "no") << QStringLiteral("101") << true;
+        QTest::newRow("at the limit") << reply("100", "no") << QStringLiteral("100") << false;
+        QTest::newRow("default") << reply("10", "no") << QStringLiteral("10") << false;
+        QTest::newRow("set by a file") << reply("961", "yes") << "961" + byFile << false;
+        QTest::newRow("unreadable file")
+            << reply("961", "unknown")
+            << QStringLiteral("961 (a sysctl configuration file could not be read, so one may set "
+                              "this)")
+            << false;
+        QTest::newRow("login shell output")
+            << ProcResult{0, "Welcome\n" + reply("961", "no").out + "Bye\n", {}}
+            << QStringLiteral("961") << true;
+        QTest::newRow("unreachable") << ProcResult{255, {}, "ssh: no route"} << unknown << false;
+        QTest::newRow("failed after replying") << reply("961", "no", 255) << unknown << false;
+        QTest::newRow("timed out") << reply("10", "no", 124) << unknown << false;
+        QTest::newRow("empty reply") << ProcResult{} << unknown << false;
+        QTest::newRow("garbage") << ProcResult{0, "no such command\n", {}} << unknown << false;
+        QTest::newRow("empty value") << reply("", "no") << unknown << false;
+        QTest::newRow("not a number") << reply("961x", "no") << unknown << false;
+        QTest::newRow("cut short")
+            << ProcResult{0, "vm.watermark_scale_factor=961\n", {}} << unknown << false;
+    }
+
+    void doctorReportHostWatermark() {
+        QFETCH(ProcResult, reply);
+        QFETCH(QString, line);
+        QFETCH(bool, advice);
+        for (Backend backend : deployTargets()) {
+            FakeSpawner sp;
+            sp.watermarkResult = reply;
+            const QString rep = doctorReport(sp, withMacvlan(), backend, QStringLiteral("default"));
+            const QString section = rep.section(QStringLiteral("\n## docker host settings\n"), 1, 1)
+                                        .section(QStringLiteral("\n\n## "), 0, 0);
+            const QStringList rows = section.trimmed().split(QLatin1Char('\n'));
+            QCOMPARE(rows.first(), "vm.watermark_scale_factor: " + line);
+            if (advice) {
+                for (const char *part :
+                     {"Starting Android containers may have raised this", "too much memory free",
+                      "the Linux default, 10,", "`sudo sysctl vm.watermark_scale_factor=10` on the "
+                      "docker host, or reboot it", "A later container start can raise it again"})
+                    QVERIFY2(section.contains(QLatin1String(part)), qPrintable(section));
+            } else {
+                QCOMPARE(rows.size(), 1);  // the value and nothing else
+                QVERIFY(!rep.contains(QLatin1String("sudo sysctl")));
+            }
+            const qsizetype at = rep.indexOf(QLatin1String("## docker host settings"));
+            QVERIFY(rep.indexOf(QLatin1String("## device")) > at);
+            QVERIFY(rep.indexOf(QLatin1String("## recent logcat")) > at);
+        }
+    }
+
+    // The value that counts is the one on the machine docker runs on.
+    void doctorReadsTheWatermarkOverSshForRemote() {
+        FakeSpawner sp;
+        doctorReport(sp, withMacvlan(), Backend::Remote, QStringLiteral("default"));
+        QCOMPARE(countCalls(sp, QStringLiteral("watermark_scale_factor")), 1);
+        QVERIFY(sp.calls.contains(
+            Spawner::sshArgv(*withGuest().backend.sshHost, watermarkProbeScript())
+                .join(QLatin1Char(' '))));
+    }
+
+    void doctorReadsTheWatermarkLocallyForBare() {
+        SKIP_ON_WINDOWS(kBareHost);
+        FakeSpawner sp;
+        doctorReport(sp, RemoraConfig{}, Backend::Bare, QStringLiteral("default"));
+        QCOMPARE(countCalls(sp, QStringLiteral("watermark_scale_factor")), 1);
+        QVERIFY(sp.calls.contains("sh -c " + watermarkProbeScript()));
+
+        // A Windows client has no local docker host to ask, which is unknown and not fine.
+        FakeSpawner win;
+        win.os = LocalOs::Windows;
+        const QString rep =
+            doctorReport(win, RemoraConfig{}, Backend::Bare, QStringLiteral("default"));
+        QVERIFY(!hasCall(win, QStringLiteral("watermark_scale_factor")));
+        QVERIFY(rep.contains(QLatin1String("vm.watermark_scale_factor: unknown")));
+        QVERIFY(!rep.contains(QLatin1String("sudo sysctl")));
+    }
+
+    // The script itself, run by sh against files of its own under a root whose name needs quoting,
+    // so what this machine is set to never decides the result.
+    void watermarkScriptFindsTheFileThatSetsIt_data() {
+        QTest::addColumn<QString>("file");
+        QTest::addColumn<QByteArray>("text");
+        QTest::addColumn<bool>("sets");
+        const QByteArray line = "vm.watermark_scale_factor = 125\n";
+        const auto in = [](const char *path) { return QString::fromLatin1(path); };
+        QTest::newRow("no file") << QString() << QByteArray() << false;
+        for (const char *path :
+             {"etc/sysctl.conf", "etc/sysctl.d/99-a.conf", "run/sysctl.d/99-a.conf",
+              "usr/local/lib/sysctl.d/99-a.conf", "usr/lib/sysctl.d/99-a.conf",
+              "lib/sysctl.d/99-a.conf", "etc/sysctl.d/with space.conf"})
+            QTest::newRow(path) << in(path) << line << true;
+        QTest::newRow("not a .conf") << in("etc/sysctl.d/99-a.conf.bak") << line << false;
+        QTest::newRow("another directory") << in("etc/other.d/99-a.conf") << line << false;
+
+        const QString conf = in("etc/sysctl.d/99-a.conf");
+        const auto text = [&](const char *name, const QByteArray &body, bool sets) {
+            QTest::newRow(name) << conf << body << sets;
+        };
+        text("slashes", "vm/watermark_scale_factor=125\n", true);
+        text("no spaces, no newline", "vm.watermark_scale_factor=125", true);
+        text("leading dash", "-vm.watermark_scale_factor = 125\n", true);
+        text("indented, tabs", " \tvm.watermark_scale_factor\t=\t125\n", true);
+        text("CRLF", "vm.swappiness=10\r\nvm.watermark_scale_factor=125\r\n", true);
+        text("among others", "# memory\nvm.swappiness = 10\n" + line + "kernel.sysrq = 1\n", true);
+        text("commented out", "#vm.watermark_scale_factor = 125\n", false);
+        text("commented out, spaces", "  # vm.watermark_scale_factor = 125\n", false);
+        text("commented out, semicolon", "; vm/watermark_scale_factor = 125\n", false);
+        text("in a later comment", "vm.swappiness = 10 # vm.watermark_scale_factor = 125\n", false);
+        text("longer key", "vm.watermark_scale_factor_max = 125\n", false);
+        text("longer prefix", "xvm.watermark_scale_factor = 125\n", false);
+        text("other separator", "vm_watermark_scale_factor = 125\n", false);
+        text("no value", "vm.watermark_scale_factor =\n10\n", false);
+        text("no equals sign", "vm.watermark_scale_factor 125\n", false);
+        text("empty file", "", false);
+    }
+
+    void watermarkScriptFindsTheFileThatSetsIt() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, file);
+        QFETCH(QByteArray, text);
+        QFETCH(bool, sets);
+        QTemporaryDir tmp;
+        const QString root = tmp.filePath(QStringLiteral("docker host's $HOME"));
+        writeUnder(root, kWatermarkProc, "961\n");
+        if (!file.isEmpty()) writeUnder(root, file, text);
+        const ProcResult r = runWatermarkScript(root);
+        QCOMPARE(r.rc, 0);
+        const auto p = parseWatermarkProbe(r.out);
+        QVERIFY2(p.has_value(), qPrintable(r.out));
+        QCOMPARE(p->value, 961);
+        QCOMPARE(p->setByFile, std::optional(sets));
+    }
+
+    // Directories, links and files that are not what the script looks for: none of them is an
+    // error, and none hides the file that does set the key.
+    void watermarkScriptSurvivesOddFiles() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp;
+        const QString root = tmp.path();
+        writeUnder(root, kWatermarkProc, "961\n");
+        QVERIFY(QDir(root).mkpath(QStringLiteral("etc/sysctl.conf")));      // a directory
+        QVERIFY(QDir(root).mkpath(QStringLiteral("etc/sysctl.d/d.conf")));  // and another
+        writeUnder(root, QStringLiteral("run/sysctl.d"), "vm.watermark_scale_factor = 125\n");
+        QVERIFY(QFile::link(QStringLiteral("/dev/null"), root + "/etc/sysctl.d/off.conf"));
+        QVERIFY(QFile::link(root + "/gone", root + "/etc/sysctl.d/dangling.conf"));
+        auto p = parseWatermarkProbe(runWatermarkScript(root).out);
+        QVERIFY(p.has_value());
+        QCOMPARE(p->setByFile, std::optional(false));
+
+        // Distributions link one directory to another, and sysctl.conf into sysctl.d.
+        writeUnder(root, QStringLiteral("real/a.conf"), "vm/watermark_scale_factor = 125\n");
+        QVERIFY(QFile::link(root + "/real/a.conf", root + "/etc/sysctl.d/linked.conf"));
+        p = parseWatermarkProbe(runWatermarkScript(root).out);
+        QVERIFY(p.has_value());
+        QCOMPARE(p->setByFile, std::optional(true));
+        QVERIFY(QFile::remove(root + "/etc/sysctl.d/linked.conf"));
+        QVERIFY(QDir(root).mkpath(QStringLiteral("usr/lib")));
+        QVERIFY(QFile::link(root + "/real", root + "/usr/lib/sysctl.d"));
+        p = parseWatermarkProbe(runWatermarkScript(root).out);
+        QVERIFY(p.has_value());
+        QCOMPARE(p->setByFile, std::optional(true));
+    }
+
+    // A search that failed has not shown that no file sets the key, and a value that was not read
+    // is no value.
+    void watermarkScriptFailuresAreUnknown() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp, bin;
+        const QString root = tmp.path();
+        QVERIFY(runWatermarkScript(root).rc != 0);  // no such value on this kernel
+        QVERIFY(QDir(root).mkpath(kWatermarkProc));
+        QVERIFY(runWatermarkScript(root).rc != 0);  // cat fails on it
+        QVERIFY(QDir(root).rmdir(kWatermarkProc));
+
+        for (const char *value : {"", "\n", "max\n", "9\n61\n", "-5\n", "99999999999\n"}) {
+            writeUnder(root, kWatermarkProc, value);
+            QVERIFY2(!parseWatermarkProbe(runWatermarkScript(root).out).has_value(), value);
+        }
+        writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("etc/sysctl.d/99-a.conf"), "vm.swappiness = 10\n");
+        QCOMPARE(parseWatermarkProbe(runWatermarkScript(root).out)->setByFile,
+                 std::optional(false));
+
+        // A grep that cannot read the file, whoever runs this suite: root reads any file.
+        writeExec(bin.filePath("grep"), "#!/bin/sh\nexit 2\n");
+        auto p = parseWatermarkProbe(runWatermarkScript(root, bin.path()).out);
+        QVERIFY(p.has_value());
+        QCOMPARE(p->value, 961);
+        QVERIFY(!p->setByFile.has_value());
+
+        // One unreadable file does not hide another that sets the key, before or after it.
+        writeExec(bin.filePath("grep"),
+                  "#!/bin/sh\ncase \"$*\" in *50-sets.conf) exit 0 ;; *) exit 2 ;; esac\n");
+        writeUnder(root, QStringLiteral("etc/sysctl.d/50-sets.conf"), "");
+        p = parseWatermarkProbe(runWatermarkScript(root, bin.path()).out);
+        QVERIFY(p.has_value());
+        QCOMPARE(p->setByFile, std::optional(true));
+
+        const QString dir = root + "/etc/sysctl.d";
+        const auto perms = QFile::permissions(dir);
+        QVERIFY(QFile::setPermissions(dir, QFileDevice::Permissions()));
+        const bool readable = QFileInfo(dir).isReadable();  // still true for root
+        p = parseWatermarkProbe(runWatermarkScript(root).out);
+        QVERIFY(QFile::setPermissions(dir, perms));
+        QVERIFY(p.has_value());
+        QCOMPARE(p->setByFile, readable ? std::optional(false) : std::nullopt);
     }
 
     // The auto-sleep idle signal: every local client on the target — mirror, splash, PIP, app and
@@ -13837,6 +14091,116 @@ cat > "$dir/stdin"
         QCOMPARE(transfer, AppearanceTransfer::SeparateCalls);
         QCOMPARE(accent, uploaded ? applied : QStringLiteral("527d90"));
         QCOMPARE(sentBeforeSample, uploaded ? QList<QByteArray>{wallpaper.jpeg} : QList<QByteArray>{});
+    }
+
+    // Profiles of the watcher tests below. The process ID keeps two runs of the suite apart, which
+    // share the test location.
+    static QString watcherProfile(const QString &name) {
+        return QStringLiteral("watcher-start-%1-").arg(QCoreApplication::applicationPid()) + name;
+    }
+    static void removeWatcherFiles(const QString &profile) {
+        QFile::remove(appearanceLockPath(profile));
+        QFile::remove(appearanceWakePath(profile));
+    }
+
+    void appearanceWatcherNeedsAProfile() {
+        FakeSpawner sp;
+        startAppearanceWatcher(sp, QString());
+        startAppearanceWatcher(sp, QStringLiteral(""));
+        QVERIFY(spawnerUntouched(sp));
+    }
+
+    void appearanceWatcherStartsWhenNoneRuns_data() {
+        QTest::addColumn<QString>("name");
+        QTest::newRow("plain") << QStringLiteral("phone");
+        QTest::newRow("space") << QStringLiteral("my phone");
+        QTest::newRow("slash") << QStringLiteral("home/phone");
+        QTest::newRow("newline") << QStringLiteral("phone\nsecond line");
+    }
+
+    void appearanceWatcherStartsWhenNoneRuns() {
+        QFETCH(QString, name);
+        const QString profile = watcherProfile(name);
+        const QString lockPath = appearanceLockPath(profile);
+        QVERIFY2(lockPath.contains(QLatin1String("qttest")), qPrintable(lockPath));
+        removeWatcherFiles(profile);
+        const auto cleanup = qScopeGuard([&profile] { removeWatcherFiles(profile); });
+
+        // A managed watcher that finds the lock taken gives up without a word, so the lock has to be
+        // free by the time it is started, not only afterwards.
+        struct WatcherSpawner : FakeSpawner {
+            QString lockPath;
+            QList<QStringList> started;
+            bool lockWasFree = false;
+            Detached spawnDetached(const QStringList &argv,
+                                   const QMap<QString, QString> &env) override {
+                started << argv;
+                QLockFile lock(lockPath);
+                lockWasFree = lock.tryLock();
+                return FakeSpawner::spawnDetached(argv, env);
+            }
+        };
+        WatcherSpawner sp;
+        sp.lockPath = lockPath;
+        startAppearanceWatcher(sp, profile);
+
+        const QStringList watch{QCoreApplication::applicationFilePath(), "appearance", "watch",
+                                profile, "--managed"};
+        QCOMPARE(sp.started, QList<QStringList>{watch});
+        QCOMPARE(sp.calls.size(), 1);  // the start itself
+        sp.calls.clear();
+        QVERIFY(spawnerUntouched(sp));
+        QVERIFY(sp.lockWasFree);
+        QVERIFY(!QFile::exists(appearanceWakePath(profile)));
+        QLockFile lock(lockPath);
+        QVERIFY(lock.tryLock());
+    }
+
+    // The wake file is how a connect retries an update that failed while the device was asleep.
+    void appearanceWatcherIsWokenWhenOneRuns() {
+        const QString profile = watcherProfile(QStringLiteral("phone"));
+        const QString other = watcherProfile(QStringLiteral("phone 2"));
+        const QString lockPath = appearanceLockPath(profile);
+        QVERIFY2(lockPath.contains(QLatin1String("qttest")), qPrintable(lockPath));
+        const auto clean = [&profile, &other] {
+            removeWatcherFiles(profile);
+            removeWatcherFiles(other);
+        };
+        clean();
+        const auto cleanup = qScopeGuard(clean);
+
+        QLockFile running(lockPath);
+        running.setStaleLockTime(0);
+        QVERIFY(running.tryLock());
+
+        FakeSpawner sp;
+        // The second connect comes before the watcher has taken the first one's file.
+        for (int connect = 1; connect <= 2; ++connect) {
+            startAppearanceWatcher(sp, profile);
+            QVERIFY(spawnerUntouched(sp));
+            QCOMPARE(statusFileText(appearanceWakePath(profile)), QStringLiteral("1"));
+        }
+
+        // One profile's watcher does not stand in for another's.
+        startAppearanceWatcher(sp, other);
+        QCOMPARE(sp.calls.size(), 1);
+        QVERIFY2(sp.calls.first().startsWith(QLatin1String("DETACH ")), qPrintable(sp.calls.first()));
+        QVERIFY(!QFile::exists(appearanceWakePath(other)));
+    }
+
+    void appearanceLockPathIsPerProfile() {
+        const QStringList names{"phone", "phone 2", "home/phone", "home_phone", "../phone"};
+        const QString dir = QFileInfo(appearanceLockPath(watcherProfile(names.first()))).path();
+        QVERIFY2(dir.contains(QLatin1String("qttest")), qPrintable(dir));
+        QSet<QString> paths;
+        for (const QString &name : names) {
+            const QString profile = watcherProfile(name);
+            const QString path = appearanceLockPath(profile);
+            QCOMPARE(QFileInfo(path).path(), dir);
+            QCOMPARE(appearanceWakePath(profile), path + QStringLiteral(".wake"));
+            paths << path;
+        }
+        QCOMPARE(paths.size(), names.size());
     }
 
     // ─────────── the flow probe's gate (bd remora-d3t) ───────────

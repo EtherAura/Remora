@@ -2141,6 +2141,41 @@ private slots:
         QCOMPARE(probe.flagsLine, expectedFlags);
     }
 
+    // The docker host's vm.watermark_scale_factor (remora-ydf7). Anything but the whole two-line
+    // reply is unknown: a value misread as low would call an affected host fine.
+    void watermarkProbeParsesOnlyAWholeReply() {
+        const auto p = parseWatermarkProbe(
+            QStringLiteral("motd\nvm.watermark_scale_factor=961\r\nset_by_file=no\r\n"));
+        QVERIFY(p.has_value());
+        QCOMPARE(p->value, 961);
+        QCOMPARE(p->setByFile, std::optional(false));
+        const QString value = QStringLiteral("vm.watermark_scale_factor=10\n");
+        QCOMPARE(parseWatermarkProbe(value + "set_by_file=yes")->setByFile, std::optional(true));
+        QVERIFY(!parseWatermarkProbe(value + "set_by_file=unknown\n")->setByFile.has_value());
+
+        for (const QString &bad :
+             {QString(), QStringLiteral("961\n"), value, value + "set_by_file=\n",
+              value + "set_by_file=nope\n", value + "61\nset_by_file=no\n",
+              QStringLiteral("set_by_file=no\n"),
+              QStringLiteral("vm.watermark_scale_factor=\nset_by_file=no\n"),
+              QStringLiteral("vm.watermark_scale_factor=-1\nset_by_file=no\n"),
+              QStringLiteral("vm.watermark_scale_factor=99999999999\nset_by_file=no\n"),
+              QStringLiteral("xvm.watermark_scale_factor=961\nset_by_file=no\n")})
+            QVERIFY2(!parseWatermarkProbe(bad).has_value(), qPrintable(bad));
+    }
+
+    void watermarkAdviceNeedsAHighValueNoFileSets() {
+        QVERIFY(watermarkAdvice(10, false).isEmpty());
+        QVERIFY(watermarkAdvice(100, false).isEmpty());
+        QVERIFY(!watermarkAdvice(101, false).isEmpty());
+        QVERIFY(watermarkAdvice(961, true).isEmpty());
+        QVERIFY(watermarkAdvice(961, std::nullopt).isEmpty());
+        const QString advice = watermarkAdvice(961, false);
+        QVERIFY(advice.contains(QLatin1String("sudo sysctl vm.watermark_scale_factor=10")));
+        QVERIFY(advice.contains(QLatin1String("reboot")));
+        QVERIFY(advice.contains(QLatin1String("can raise it again")));
+    }
+
     // The host encoder's published shape (bd remora-e5x.18.3): the line the encoder writes at
     // <frame socket>.status must round-trip, and the note must speak only when something is
     // actually reduced — a false "degraded" would send the user chasing the note instead of

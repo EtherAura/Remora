@@ -150,6 +150,20 @@ struct ArchVariantProbe {
 // would have passed by luck rather than because anything decided it should.
 ArchVariantProbe parseArchVariantProbe(const QString &probeOut);
 
+// The docker host's vm.watermark_scale_factor, and whether a sysctl configuration file there sets
+// it (watermarkProbeScript). A privileged Android container writes the HOST's value: procfs gives a
+// container no /proc/sys/vm of its own. Android's init adds to whatever it finds, so container
+// starts can raise it again and again, and nothing takes it back (remora-ydf7).
+struct WatermarkProbe {
+    int value = 0;
+    std::optional<bool> setByFile;  // nullopt = a configuration file could not be read
+};
+// nullopt unless both lines of the reply are there and the value is a number: UNKNOWN, never fine.
+std::optional<WatermarkProbe> parseWatermarkProbe(const QString &probeOut);
+// What to tell the user about that value, or empty. Only a value above 100 that no file sets gets
+// advice: one a file sets is somebody's choice, and where that is unknown so is the advice.
+QString watermarkAdvice(int value, std::optional<bool> setByFile);
+
 // The host encoder's published shape, one line of key=value it rewrites atomically at
 // <frame socket>.status on every (re)build (vendor/native/remora-frame-encoder.c). Exists because
 // the encoder degrades AUTONOMOUSLY — halving its output on GPU allocation failures — and that

@@ -928,9 +928,14 @@ inline QString playCertRegistrationUrl() {
     return QStringLiteral("https://www.google.com/android/uncertified/");
 }
 
+// The sh script that reads vm.watermark_scale_factor on the docker host and looks for a sysctl
+// configuration file that sets it; parseWatermarkProbe reads its reply. It only reads. `root` goes
+// in front of every path, so a test can run it against files of its own.
+QString watermarkProbeScript(const QString &root = QString());
+
 // remora doctor: one shareable text bundle for triage — resolved config, the status probe,
-// readiness, component versions, device props and recent logcat. Every section tolerates failure:
-// a dead target still yields a bundle.
+// readiness, component versions, the docker host's vm.watermark_scale_factor, device props and
+// recent logcat. Every section tolerates failure: a dead target still yields a bundle.
 QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
                      const QString &instance);
 

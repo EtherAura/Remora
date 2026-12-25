@@ -7,6 +7,15 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+### Added
+
+- `remora doctor` now shows the docker host's `vm.watermark_scale_factor`. Starting Android
+  containers can raise this kernel setting, and the host then keeps too much memory free, swaps
+  and reports little available memory. If the value is above 100 and no sysctl configuration file
+  sets it, the report says how to restore the Linux default: run
+  `sudo sysctl vm.watermark_scale_factor=10` on the docker host, or reboot it. A later container
+  start can raise it again.
+
 ### Fixed
 
 - When you restore a saved Google check-in identity, Remora now tells you if any step fails.
