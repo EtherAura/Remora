@@ -60,7 +60,8 @@ QByteArray movedDesk() {
 }
 const QString kMoveBack = QStringLiteral("output.HDMI-A-1.position.474,1011");
 
-// A stand-in kscreen-doctor: -j prints the layout file, any other call is logged as one line.
+// A stand-in kscreen-doctor: -j prints the layout file, any other call is an apply. Each call is
+// logged as one line, looks (-j) and applies apart.
 // It is the only program on PATH while a case runs (hence the shell built-ins), so a real
 // kscreen-doctor is never found, not even where a case takes the stand-in away.
 class StandInKScreen {
@@ -72,9 +73,10 @@ public:
         R"(while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done)"
         R"( < "$dir/next.json" > "$dir/layout.json")";
 
-    // Shell for what -j does, and for what an apply does once it is logged.
+    // Shell for what -j does, and for what an apply does, each once it is logged.
     bool install(const QByteArray &onQuery = kPrintLayout, const QByteArray &onApply = "exit 0") {
-        const QByteArray script = "#!/bin/sh\ndir=${0%/*}\nif [ \"$1\" = -j ]; then\n" + onQuery +
+        const QByteArray script = "#!/bin/sh\ndir=${0%/*}\nif [ \"$1\" = -j ]; then\n"
+                                  "printf '%s\\n' \"$*\" >> \"$dir/looks\"\n" + onQuery +
                                   "\nexit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$dir/applied\"\n" +
                                   onApply + "\n";
         if (!dir_.isValid() || !write(program(), script) ||
@@ -93,14 +95,17 @@ public:
         return write(dir_.filePath(QStringLiteral("next.json")), json);
     }
     // Every apply so far, oldest first.
-    QStringList applied() const {
-        QFile f(dir_.filePath(QStringLiteral("applied")));
-        if (!f.open(QIODevice::ReadOnly)) return {};
-        return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    }
+    QStringList applied() const { return logged(QStringLiteral("applied")); }
+    // How often the layout was asked for so far.
+    qsizetype looks() const { return logged(QStringLiteral("looks")).size(); }
 
 private:
     QString program() const { return dir_.filePath(QStringLiteral("kscreen-doctor")); }
+    QStringList logged(const QString &name) const {
+        QFile f(dir_.filePath(name));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    }
     static bool write(const QString &path, const QByteArray &data) {
         QFile f(path);
         return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush();
@@ -606,6 +611,53 @@ private slots:
                                                      "failed: ") + reason}));
         // The failure ended the polling: no second report follows.
         QVERIFY(!settled.wait(300));
+    }
+
+    void repairGivesUpAndSaysWhy_data() {
+        QTest::addColumn<QByteArray>("listed");
+        QTest::addColumn<QStringList>("applied");
+        QTest::addColumn<QString>("detail");
+        const QString args = QStringLiteral("output.DP-1.priority.2 "
+                                            "output.Virtual-remora-1.position.4314,0 "
+                                            "output.Virtual-remora-1.priority.3 "
+                                            "output.Virtual-remora-1.scale.2.625");
+        QTest::newRow("never-listed") << kscreen(false) << QStringList{}
+                                      << QStringLiteral("KWin never listed the virtual output");
+        // Applied on the first look, then again on every fifth.
+        QTest::newRow("never-taken") << kscreen(true) << QStringList(5, args)
+                                     << QStringLiteral("KWin did not take the layout: ") + args;
+    }
+
+    // The desk never comes to look as asked: twenty tries, then one report on the look after them,
+    // and nothing more. Its text is all there is to explain a misplaced screen.
+    void repairGivesUpAndSaysWhy() {
+        QFETCH(QByteArray, listed);
+        QFETCH(QStringList, applied);
+        QFETCH(QString, detail);
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        hostagent::DeskLayout desk(nullptr, 1);
+        QString error;
+        QVERIFY2(desk.snapshot(&error), qPrintable(error));
+        const qsizetype snapshotLooks = kscreenDoctor.looks();
+        QCOMPARE(snapshotLooks, 1);
+
+        QVERIFY(kscreenDoctor.lists(listed));
+        QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+        desk.repair({{QStringLiteral("Virtual-remora-1"), 2.625}});
+        QVERIFY(settled.wait(30000));
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(settled.first(), (QVariantList{false, detail}));
+        QCOMPARE(kscreenDoctor.looks() - snapshotLooks, 21);
+        QCOMPARE(kscreenDoctor.applied(), applied);
+
+        // Still polling, it would look again within this time.
+        QTest::qWait(50);
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(kscreenDoctor.looks() - snapshotLooks, 21);
+        QCOMPARE(kscreenDoctor.applied(), applied);
     }
 #endif
 

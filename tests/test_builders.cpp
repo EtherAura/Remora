@@ -2327,17 +2327,17 @@ private slots:
         ResolvedConfig c = bareCfg();
         c.gpuMode = GpuMode::Host;
         c.gpuNode = QString("/dev/dri/renderD128");
-        c.gralloc = std::nullopt;  // unknown driver -> image default (gbm) applies
+        // Unknown driver -> gpu_config.sh's host-mode default (gbm) applies. On a mesa_source image
+        // the script turns that into minigbm_gbm_mesa.
+        c.gralloc = std::nullopt;
         const QStringList argv = buildDockerRunArgv(c);
         QVERIFY(argv.contains("androidboot.remora_gpu_node=/dev/dri/renderD128"));
         for (const QString &a : argv) QVERIFY(!a.startsWith("androidboot.remora_gralloc="));
     }
 
-    // The composer HAL A/B (bd remora-emoe / 28ix.4 R4). Both HALs are installed in every image and
-    // hw_get_module resolves the library from ro.hardware.hwcomposer at runtime, so this one token
-    // is the whole switch — which is what keeps trying Remora's HAL a container restart instead of
-    // an image rebuild. UNSET MUST EMIT NOTHING: an empty token would set the property to the empty
-    // string, and hw_get_module would then look for hwcomposer..so and find no composer at all.
+    // Composer HAL selection (bd remora-emoe / 28ix.4 R4). Remora's own HAL is the only composer in
+    // the image, and gpu_config.sh picks it (remora) in both GPU modes when nothing is set; any
+    // other name finds no composer. UNSET MUST EMIT NOTHING: an empty token would name no library.
     void hwcomposerSelectionRidesOnlyWhenAsked() {
         ResolvedConfig c = bareCfg();
         for (const QString &a : buildDockerRunArgv(c))
@@ -2352,6 +2352,38 @@ private slots:
         g.gpuMode = GpuMode::Guest;
         g.hwcomposer = QString("remora");
         QVERIFY(buildDockerRunArgv(g).contains("androidboot.remora_hwc=remora"));
+    }
+
+    // The image defaults behind the two tests above. The builder emits the gralloc and composer
+    // tokens only when they are set, so an unset one boots on the word gpu_config.sh falls back to.
+    // The mode token is always sent; its default is for a container started without one.
+    void gpuConfigDefaultsBehindTheUnsetTokens() {
+        QFile f(sourcePath(QStringLiteral("vendor/source-build/vendor-remora/gpu_config.sh")));
+        QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text),
+                 qPrintable(QStringLiteral("cannot open %1: %2").arg(f.fileName(), f.errorString())));
+        QStringList code;
+        for (const QString &line : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n')))
+            if (!line.trimmed().startsWith(QLatin1Char('#'))) code << line;
+        const QString script = code.join(QLatin1Char('\n'));
+
+        const auto captures = [&script](const QString &pattern) {
+            QStringList out;
+            auto it = QRegularExpression(pattern).globalMatch(script);
+            while (it.hasNext()) out << it.next().captured(1);
+            return out;
+        };
+        // Everything between the property name and the closing parenthesis, so gbm_other is not gbm.
+        const auto defaults = [&captures](const QString &key) {
+            return captures(QStringLiteral("getprop ro\\.boot\\.%1 ([^)\\n]*)\\)").arg(key));
+        };
+        QCOMPARE(defaults(QStringLiteral("remora_gpu_mode")), QStringList{"guest"});
+        QCOMPARE(defaults(QStringLiteral("remora_gralloc")), QStringList{"gbm"});
+        // Twice: host mode and guest mode each name the composer, and nothing else may name it.
+        QCOMPARE(defaults(QStringLiteral("remora_hwc")), (QStringList{"remora", "remora"}));
+        const QString pick = QStringLiteral("\"$(getprop ro.boot.remora_hwc remora)\"");
+        QCOMPARE(captures(QStringLiteral(
+                     "setprop\\s+[\"']?ro\\.hardware\\.hwcomposer[\"']?\\s+(\"[^\"\\n]*\"|\\S+)")),
+                 (QStringList{pick, pick}));
     }
 
     void mirrorDefaultVectorAndEnv() {

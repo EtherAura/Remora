@@ -6,9 +6,8 @@
 namespace remora::hostagent {
 
 namespace {
-constexpr int kPollMs = 100;
-// Two seconds for KWin to list a new output, then to show that the repair took. Measured: it
-// lists within a few hundred milliseconds.
+// At the default poll interval, two seconds for KWin to list a new output, then to show that the
+// repair took. Measured: it lists within a few hundred milliseconds.
 constexpr int kMaxTries = 20;
 const QString kKScreenDoctor = QStringLiteral("kscreen-doctor");
 
@@ -24,8 +23,8 @@ QString failureReason(QProcess &p) {
 }
 }  // namespace
 
-DeskLayout::DeskLayout(QObject *parent) : QObject(parent), poll_(new QTimer(this)) {
-    poll_->setInterval(kPollMs);
+DeskLayout::DeskLayout(QObject *parent, int pollMs) : QObject(parent), poll_(new QTimer(this)) {
+    poll_->setInterval(pollMs);
     connect(poll_, &QTimer::timeout, this, &DeskLayout::attempt);
 }
 

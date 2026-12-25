@@ -23,7 +23,7 @@ namespace remora {
 // HIDDEN ON PURPOSE. This HAL exports exactly one symbol, HMI, and that is not incidental tidiness:
 // bd remora-emoe measured the closed prebuilt's export list as part of establishing what it did,
 // and matching it is how we show this module is the same kind of thing. Phase 2 adds a second
-// translation unit, and without this its two entry points would join HMI in the dynamic table.
+// translation unit, and without this its three entry points would join HMI in the dynamic table.
 #define REMORA_HAL_LOCAL __attribute__((visibility("hidden")))
 
 // Called once at HAL open. Reads the socket path property and loads the gralloc module used to

@@ -168,8 +168,8 @@ struct ResolvedConfig {
     // here (bd remora-wzaa.3). Never set when host encode drives the mirror.
     bool vaEncodeUnusable = false;
     // Encode the mirror on the host GPU rather than inside Android (bd remora-e5x.6). When set,
-    // `up` starts remora-frame-encoder alongside the container; frameSocket is where the patched
-    // Venus renderer publishes composed frames, videoSocket is where the encoded h265 is served.
+    // `up` starts remora-frame-encoder alongside the container; frameSocket is where the image's
+    // hwcomposer publishes composed frames, videoSocket is where the encoded h265 is served.
     bool hostEncode = false;
     QString hostEncodeFrameSocket, hostEncodeVideoSocket;
     int hostEncodeMaxSize = 0;  // 0 = encode at the display's own size

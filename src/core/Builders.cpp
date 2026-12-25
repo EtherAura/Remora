@@ -334,15 +334,12 @@ QStringList buildDockerRunArgv(const ResolvedConfig &cfg) {
 
     // COMPOSE MODE, THE COMPOSER HALF (bd remora-emoe phase 2). The Remora hwcomposer publishes the
     // composed client target straight to the host encoder, so the encoder is HANDED the display
-    // instead of inferring which render-server context is the screen — pick_display's whole job,
-    // and the source of the three bugs its comments record.
+    // instead of inferring which render-server context is the screen.
     // A DIRECTORY, not the socket file, for the reason the venus bind above states: the encoder
     // recreates the socket inode whenever it restarts, and a file bind would leave the container
     // holding a deleted one.
-    // Emitted whenever host encode is on. Both publishers then exist — the Venus interception and
-    // the composer — and pick_display arbitrates, which is the deliberate incremental step: the
-    // composer's frames win on their own merits (largest extent, always live) before anything is
-    // deleted. Removing the interception is a later change, once this is proven end to end.
+    // Emitted whenever host encode is on. The composer is the only publisher on this socket: the
+    // render server is never given its path (ensureVenusServer in Chain.cpp).
     if (cfg.hostEncode && !cfg.hostEncodeFrameSocket.isEmpty()) {
         a << "-v" << QStringLiteral("%1:/dev/remora-frames")
                          .arg(hostEncodeFrameSocketDirFor(cfg.containerName));

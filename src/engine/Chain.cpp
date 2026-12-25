@@ -460,9 +460,9 @@ StepResult ensureVenusServer(Spawner &sp, const ResolvedConfig &rc, const LineSi
         {QStringLiteral("VTEST_MAPPABLE_GPU"), QStringLiteral("1")},
         {QStringLiteral("RENDER_SERVER_EXEC_PATH"), root + QStringLiteral("/bin/virgl_render_server")},
         {QStringLiteral("LD_LIBRARY_PATH"), root + QStringLiteral("/lib")}};
-    // Frame capture lives INSIDE the render server, so it is enabled here and nowhere else. It is
-    // read once per process, so a server already running without it cannot start publishing — the
-    // encoder step below reports that rather than waiting forever.
+    // REMORA_VIDEO_CAPTURE turns on the frame TRACKING in the render server's interception patches.
+    // The server reads it once per process, so it has to be in the environment it starts with. The
+    // mirror's frames do not come from there, as the next paragraph says.
     if (rc.hostEncode) {
         env.insert(QStringLiteral("REMORA_VIDEO_CAPTURE"), QStringLiteral("1"));
         // THE RENDER SERVER NO LONGER PUBLISHES FRAMES, and REMORA_FRAME_SOCKET is deliberately

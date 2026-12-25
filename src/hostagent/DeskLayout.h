@@ -18,7 +18,8 @@ namespace remora::hostagent {
 class DeskLayout : public QObject {
     Q_OBJECT
 public:
-    explicit DeskLayout(QObject *parent = nullptr);
+    // pollMs is the time between two looks at the desk while a repair is in progress.
+    explicit DeskLayout(QObject *parent = nullptr, int pollMs = 100);
 
     // Records the desk as it is. Call while none of the agent's outputs exist — the snapshot is
     // what every later repair restores. False with *error when kscreen-doctor cannot be run.
