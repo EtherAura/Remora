@@ -36,7 +36,7 @@ public:
     void audioUnavailable();
     bool push(const MediaPacket &pkt, QString *error);       // video packets
     bool pushAudio(const MediaPacket &pkt, QString *error);  // audio packets
-    void finalize();  // write trailer + close; idempotent
+    void finalize();  // finish any held video, write trailer + close; idempotent
 
 private:
     bool writeHeader(QString *error);
@@ -53,7 +53,7 @@ private:
     qint64 holdSinceMs_ = -1;    // when the first video packet started waiting (the cap's clock)
     QList<MediaPacket> pendingVideo_, pendingAudio_;  // buffered while the header is held
     qint64 ptsOrigin_ = -1;
-    bool headerWritten_ = false, finalized_ = false;
+    bool headerAttempted_ = false, headerWritten_ = false, finalized_ = false;
 };
 
 }  // namespace remora::mirror
