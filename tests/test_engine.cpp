@@ -8442,11 +8442,187 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
                                                QStringLiteral("remora24:tag"));
         for (const QString &k : overlayOwnedKeys())
             QVERIFY2(s.contains(k), qPrintable(k + QStringLiteral(" missing from the strip")));
-        QVERIFY(s.contains(QStringLiteral("docker create remora24:tag")));
+        QVERIFY(s.contains(QStringLiteral("docker create 'remora24:tag'")));
         QVERIFY(s.contains(QStringLiteral(":/vendor/build.prop")));
         QVERIFY(s.contains(QStringLiteral("ro.hardware.vulkan=pastel")));
         QVERIFY(!s.contains(QStringLiteral("ro.hardware.egl=")));   // never appended
         QVERIFY(!s.contains(QStringLiteral("vulkan=virtio")));      // venus content stays venus's
+    }
+
+    void guestBuildPropScriptPublishesOnlyCompleteOverlays_data() {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<bool>("publish");
+        for (const char *name : {"local", "remote", "only-owned", "empty-image", "file-link",
+                                 "dangling-link", "empty-dir"})
+            QTest::newRow(name) << QString::fromLatin1(name) << true;
+        for (const char *name : {"empty-home", "unset-home", "parent-file", "parent-link", "mktemp",
+                                 "empty-stage", "create", "empty-id", "multiline-id", "cp",
+                                 "missing-copy", "copy-link", "overlay-link", "rm", "sed",
+                                 "empty-strip", "grep", "append", "chmod", "mv", "nonempty-dir",
+                                 "dir-link"})
+            QTest::newRow(name) << QString::fromLatin1(name) << false;
+    }
+
+    void guestBuildPropScriptPublishesOnlyCompleteOverlays() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, scenario);
+        QFETCH(bool, publish);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString home = tmp.filePath("Home's [1] $HOME");
+        const QString folder = QStringLiteral("cache %2 'quoted' \"$HOME\"\n");
+        const QString name = QStringLiteral("guest-build.prop-%3 ' *");
+        const QString parent = QDir(home).filePath(folder);
+        const QString path = QDir(parent).filePath(name);
+        const QString sentinel = tmp.filePath("sentinel");
+        const QString otherDir = tmp.filePath("other");
+        writeUnder(tmp.path(), "sentinel", "untouched");
+        QVERIFY(QDir().mkdir(otherDir));
+        QVERIFY(QDir().mkdir(home));
+        if (scenario != "remote") {  // remote also exercises creation of the cache directory
+            QVERIFY(QDir().mkdir(parent));
+            if (scenario == "empty-dir" || scenario == "nonempty-dir") {
+                QVERIFY(QDir().mkdir(path));
+                if (scenario == "nonempty-dir") writeUnder(path, "keep", "important");
+            } else if (scenario == "dir-link") {
+                QVERIFY(QFile::link(otherDir, path));
+            } else if (scenario == "file-link" || scenario == "parent-link") {
+                QVERIFY(QFile::link(sentinel, path));
+            } else if (scenario == "dangling-link") {
+                QVERIFY(QFile::link(tmp.filePath("absent"), path));
+            } else {
+                writeUnder(parent, name, "previous\n");
+            }
+            // The old predictable copy destination must not be opened or cleaned up either.
+            QVERIFY(QFile::link(sentinel, path + ".tmp"));
+        }
+        const QStringList expectedFiles = scenario == "remote" ? QStringList{name}
+                                                               : exportEntries(parent);
+
+        writeExec(tmp.filePath("docker"),
+                  "#!/bin/sh\n"
+                  "set -eu\n"
+                  "case \"$1\" in\n"
+                  "  create)\n"
+                  "    [ \"$#\" = 2 ] && [ \"$2\" = \"$TAG\" ] || exit 2\n"
+                  "    echo create >> \"$LOG\"\n"
+                  "    case \"$SCENARIO\" in\n"
+                  "      empty-id) exit 0 ;;\n"
+                  "      multiline-id) echo unexpected ;;\n"
+                  "    esac\n"
+                  "    echo prop-id\n"
+                  "    if [ \"$SCENARIO\" = create ]; then echo 'create failed' >&2; exit 124; fi ;;\n"
+                  "  cp)\n"
+                  "    [ \"$#\" = 3 ] && [ \"$2\" = prop-id:/vendor/build.prop ] || exit 2\n"
+                  "    [ \"${3%/*/*}\" = \"$PARENT\" ] || exit 2\n"
+                  "    echo cp >> \"$LOG\"\n"
+                  "    case \"$SCENARIO\" in\n"
+                  "      cp) echo partial > \"$3\"; echo 'cp failed' >&2; exit 1 ;;\n"
+                  "      missing-copy) exit 0 ;;\n"
+                  "      copy-link) ln -s \"$SENTINEL\" \"$3\" ;;\n"
+                  "      overlay-link) printf '%s' \"$IMAGE\" > \"$3\"\n"
+                  "                    ln -s \"$SENTINEL\" \"${3%/*}/overlay\" ;;\n"
+                  "      *) printf '%s' \"$IMAGE\" > \"$3\" ;;\n"
+                  "    esac ;;\n"
+                  "  rm)\n"
+                  "    [ \"$#\" = 2 ] && [ \"$2\" = prop-id ] || exit 2\n"
+                  "    echo rm >> \"$LOG\"\n"
+                  "    if [ \"$SCENARIO\" = rm ]; then echo 'rm failed' >&2; exit 1; fi ;;\n"
+                  "  *) exit 2 ;;\n"
+                  "esac\n");
+        QVERIFY(QFileInfo(tmp.filePath("docker")).isExecutable());
+        const bool failTool = QStringList{"mktemp", "sed", "grep", "chmod", "mv"}.contains(scenario);
+        if (failTool)
+            writeExec(tmp.filePath(scenario),
+                      "#!/bin/sh\necho partial\necho \"$SCENARIO failed\" >&2\nexit 2\n");
+        if (scenario == "empty-stage") writeExec(tmp.filePath("mktemp"), "#!/bin/sh\nexit 0\n");
+        if (scenario == "empty-strip") writeExec(tmp.filePath("sed"), "#!/bin/sh\nexit 0\n");
+
+        QString owned;
+        for (const QString &key : overlayOwnedKeys()) owned += key + "=baked\n";
+        QString kept = QStringLiteral("ro.product.name=phone\nro.hardware.egl.extra=keep\n"
+                                      "ro_hardware_vulkan=other\n# ro.hardware.egl=comment\n");
+        if (scenario == "only-owned" || scenario == "empty-image") kept.clear();
+        if (scenario == "empty-image") owned.clear();
+        const QString tag = QStringLiteral("remora24:tag '\" %3\n$TAG *");
+        const bool noHome = scenario == "empty-home" || scenario == "unset-home";
+        const bool badParent = scenario == "parent-file" || scenario == "parent-link";
+        QString target = path;
+        if (scenario == "remote") target = "~/" + folder + "/" + name;
+        if (noHome) target = "~" + path;  // even an erroneous expansion stays inside tmp
+        if (badParent) target += "/build.prop";
+        QString script = guestBuildPropScript(target, tag);
+        if (scenario == "append")  // printf is a shell builtin, not found on PATH
+            script.prepend("printf() { echo partial; echo 'append failed' >&2; return 1; }\n");
+        if (scenario == "remote" || noHome) {
+            // Run the login shell's command, including sshArgv's outer layer of quoting.
+            const auto argv = Spawner::sshArgv(*withGuest().backend.sshHost, script);
+            script = argv.mid(argv.size() - 3).join(QLatin1Char(' '));
+        }
+        if (scenario == "unset-home") script.prepend("unset HOME\n");
+        const QString log = tmp.filePath("docker.log");
+        const QMap<QString, QString> env{
+            {"PATH", tmp.path() + ":/bin:/usr/bin"}, {"ROOT", tmp.path()}, {"TAG", tag},
+            {"HOME", scenario == "empty-home" ? QStringLiteral("") : home}, {"LOG", log},
+            {"SCENARIO", scenario}, {"PARENT", parent}, {"SENTINEL", sentinel},
+            {"IMAGE", owned + kept}};
+        const ProcResult r = RealSpawner().run(
+            {"/bin/sh", "-c", "cd \"$ROOT\" || exit 1\numask 077\n" + script}, env, {});
+        QCOMPARE(r.rc == 0, publish);
+        if (failTool || scenario == "create" || scenario == "cp" || scenario == "rm" ||
+            scenario == "append")
+            QCOMPARE(r.stderrTail, scenario + " failed");
+        if (noHome || badParent || scenario == "mktemp" || scenario == "empty-stage")
+            QVERIFY(!QFileInfo::exists(log));
+        else if (scenario == "create" || scenario.endsWith("-id"))
+            QCOMPARE(statusFileText(log), "create\n");
+        else
+            QCOMPARE(statusFileText(log), "create\ncp\nrm\n");  // including after a partial copy
+        QCOMPARE(exportEntries(parent), expectedFiles);  // including hidden staging files
+        QCOMPARE(statusFileText(sentinel), "untouched");
+        QVERIFY(!QFileInfo::exists(tmp.filePath("absent")));
+        QVERIFY(QDir(otherDir).exists());
+        QVERIFY(exportEntries(otherDir).isEmpty());
+        if (publish) {
+            const QString footer = QStringLiteral(
+                "# gpu_mode=guest SwiftShader ICD — generated by Remora (bd remora-e5x.33)\n"
+                "ro.hardware.vulkan=pastel\n");
+            QCOMPARE(statusFileText(path), kept + footer);
+#ifdef Q_OS_UNIX
+            struct stat st {};
+            QVERIFY(::lstat(QFile::encodeName(path).constData(), &st) == 0);
+            QVERIFY(S_ISREG(st.st_mode));
+            QCOMPARE(int(st.st_mode & 07777), 0644);
+#endif
+        } else if (scenario == "nonempty-dir") {
+            QCOMPARE(exportEntries(path), QStringList{"keep"});
+            QCOMPARE(statusFileText(path + "/keep"), "important");
+        } else if (scenario == "dir-link") {
+            QCOMPARE(QFileInfo(path).symLinkTarget(), otherDir);
+        } else if (scenario == "parent-link") {
+            QCOMPARE(QFileInfo(path).symLinkTarget(), sentinel);
+        } else {
+            QCOMPARE(statusFileText(path), "previous\n");
+        }
+    }
+
+    void guestBuildPropScriptFailureStopsDeployment() {
+        for (const Backend b : deployTargets()) {
+            FakeSpawner sp;
+            const auto ctx = makeContext(withGuest(), b);
+            QVERIFY(ctx.rc.buildPropOverlay.has_value());
+            const QString script = guestBuildPropScript(*ctx.rc.buildPropOverlay, ctx.rc.imageTag);
+            const QStringList argv = b == Backend::Bare ? QStringList{"sh", "-c", script}
+                                                        : Spawner::sshArgv(ctx.guest, script);
+            sp.provisionReplies[argv] = {1, {}, "overlay write failed"};
+            RecordingSink sink;
+            QVERIFY(!runChain(makeDeployer(b, sp, 24, 0)->steps(ctx), sink));
+            QCOMPARE(sink.of("host-prereqs"), StepState::Failed);
+            QCOMPARE(sink.failureStderr, "overlay write failed");
+            QCOMPARE(sink.of("provision"), StepState::Skipped);
+            QVERIFY(!hasCall(sp, "docker start"));
+            QVERIFY(!hasCall(sp, "docker run"));
+        }
     }
 
     // Default gpu_mode is GUEST on bare, so the overlay is part of the DEFAULT deploy: it must be

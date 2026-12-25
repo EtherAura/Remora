@@ -1715,12 +1715,10 @@ private:
                 notes << cf.detail;
         }
         // gpu_mode=guest — the REMOTE DEFAULT — needs the /vendor/build.prop overlay on the
-        // machine running docker, generated there by one script (docker cp the image's own copy
-        // out, strip the Remora-owned GPU keys, append the SwiftShader ICD — the same transform
-        // buildPropOverlayLines applies for bare). FATAL on failure, unlike cpufreq: without it
-        // the baked Intel ICD wins over gpu_setup_guest's setprop and SurfaceFlinger crash-loops
-        // before boot ever completes (bd remora-e5x.33). The rmdir first heals docker's
-        // missing-bind-source directory artefact, remote twin of clearDockerCreatedDir.
+        // machine running docker. Run the same guestBuildPropScript as bare, here over ssh.
+        // FATAL on failure, unlike cpufreq: without it the baked Intel ICD wins over
+        // gpu_setup_guest's setprop and SurfaceFlinger crash-loops before boot ever completes
+        // (bd remora-e5x.33).
         if (ctx.rc.gpuMode == GpuMode::Guest && ctx.rc.buildPropOverlay) {
             const auto r = sp_.run(
                 Spawner::sshArgv(ctx.guest, guestBuildPropScript(*ctx.rc.buildPropOverlay,
