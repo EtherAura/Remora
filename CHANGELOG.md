@@ -18,8 +18,25 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   `vm.watermark_* = 125`, counts too, but a file that sysctl skips because another one of the same
   name replaces it does not.
 
+### Changed
+
+- The Play spoof add-on is now described by what it is for: signing in to Google Play, and
+  installing and updating apps from it. Passing a Play Integrity check is no longer a goal, not even
+  at the basic level, because on Android 13 and later that needs an attestation key issued by
+  Google, which a Remora container does not have. Apps that check Play Integrity, as many banking
+  and payment apps and some games do, are not expected to work. Updating an app from the Play Store
+  has not been confirmed yet. What the add-on installs and does is unchanged.
+
 ### Fixed
 
+- Short recordings with sound now keep the picture even if you close the mirror
+  before the sound starts.
+- The Image and Apps pages no longer scroll sideways at the default window size.
+- Remora now sets the socket permissions Android apps need even when it reuses a running
+  NVIDIA Venus render server. If it cannot create the socket directory, remove a stale
+  socket or set permissions, it reports the error instead of saying the server is ready.
+- A mirror window that loses its connection while starting up no longer keeps
+  the device from going to auto-sleep.
 - On hosts that don't report maximum CPU frequencies, Android now sees the host's CPU groups
   instead of an empty list. If Remora can't refresh the list, it keeps any previous copy and
   warns you without stopping deployment.
@@ -119,6 +136,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - The phone's list of this computer's apps no longer shows leftover menu entries of programs that
   are not installed. Before, such an app could stay in the list, for example because a folder in
   your home directory had the same name as the program.
+- If Remora cannot save the full Venus `build.prop`, it now stops deployment and keeps
+  the previous file instead of starting Android with an incomplete one.
 
 ## [2026.12.7] - 2026-12-23
 

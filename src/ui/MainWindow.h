@@ -7,6 +7,7 @@
 #include <QHash>
 
 #include <atomic>
+#include <optional>
 
 #include "core/Backend.h"
 #include "core/Config.h"
@@ -37,17 +38,28 @@ class QProcess;
 
 namespace remora {
 
+// Set up the application identity and icon theme before building the workspace.
+void configureGuiApplication();
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     // Jump to a page by its sidebar title (REMORA_SHOT_PAGE screenshots); false if unknown.
     bool selectPage(const QString &title);
+    struct PageWidths {
+        int needed;
+        int available;
+        bool overflows() const { return needed > available; }
+    };
+    std::optional<PageWidths> currentPageWidths() const;
     void warnIfPageOverflows() const;  // REMORA_SHOT: report a page wider than its viewport
     // Show/hide the log pane (REMORA_SHOT_LOG screenshots — same toggle as the status bar's).
     void setLogVisible(bool visible);
     // Collapse/expand the sidebar (the sidebar's own chevron + REMORA_SHOT_COLLAPSED shots).
     void setSidebarCollapsed(bool collapsed);
+    // The library scan's readouts, also supplied directly for an offline render.
+    void showArchiveSizes(qint64 buildDirSize, qint64 srcOutSize, int orphaned, qint64 bytes);
 
 protected:
     // Terminate an in-flight source pull when the window closes, so it doesn't orphan to init.
