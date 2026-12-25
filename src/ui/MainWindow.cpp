@@ -103,6 +103,12 @@
 namespace remora {
 namespace {
 
+// Documentation shots still show the real image library, source refs and host status.
+// A shot in Qt's test mode must stay offline and leave no probe threads running at exit.
+bool offlineShot() {
+    return qEnvironmentVariableIsSet("REMORA_SHOT") && QStandardPaths::isTestModeEnabled();
+}
+
 // The desktop accent. QPalette::Accent is Qt 6.6+; older Qt has no such role, and Highlight is
 // the nearest thing it does have.
 QColor paletteAccent(const QPalette &pal) {
@@ -737,6 +743,7 @@ static QToolButton *disclosure(QVBoxLayout *col, const QString &title, QWidget *
 QVBoxLayout *MainWindow::newPage(const QString &title,
                                  std::initializer_list<const char *> icons) {
     auto *scroll = new QScrollArea();
+    scroll->setObjectName(title);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     auto *root = new QWidget();
@@ -889,17 +896,19 @@ bool MainWindow::selectPage(const QString &title) {
     return true;
 }
 
-// REMORA_SHOT companion: say so when the shown page is wider than its viewport. A page that scrolls
-// sideways is a layout defect, and the docs screenshots are the one place every page is rendered
-// at the default width on a schedule — so the render is where the regression gets caught.
-void MainWindow::warnIfPageOverflows() const {
+std::optional<MainWindow::PageWidths> MainWindow::currentPageWidths() const {
     auto *scroll = qobject_cast<QScrollArea *>(pages_->currentWidget());
-    if (!scroll || !scroll->widget()) return;
-    const int need = scroll->widget()->minimumSizeHint().width();
-    const int have = scroll->viewport()->width();
-    if (need > have)
+    if (!scroll || !scroll->widget()) return std::nullopt;
+    return PageWidths{scroll->widget()->minimumSizeHint().width(), scroll->viewport()->width()};
+}
+
+// The docs shots and the offscreen test check the same viewport, after any vertical bar appears.
+void MainWindow::warnIfPageOverflows() const {
+    const auto widths = currentPageWidths();
+    if (widths && widths->overflows())
         fprintf(stderr, "REMORA_SHOT: page '%s' needs %d px but the viewport is %d — it scrolls sideways\n",
-                qPrintable(sidebarLabels_.value(sidebar_->currentRow())), need, have);
+                qPrintable(sidebarLabels_.value(sidebar_->currentRow())), widths->needed,
+                widths->available);
 }
 
 void MainWindow::setSidebarCollapsed(bool collapsed) {
@@ -1033,6 +1042,7 @@ void MainWindow::buildUi() {
         sideCol->addWidget(foot);
     }
     pages_ = new QStackedWidget();
+    pages_->setObjectName(QStringLiteral("workspacePages"));
     // Opaque: Breeze's tools-area separator is painted onto the QMainWindow at the very top of
     // the content, and a transparent page stack lets that 1px header-colored line show through
     // (the opaque sidebar pane covers its share, so the line looked misaligned).
@@ -1048,7 +1058,7 @@ void MainWindow::buildUi() {
         // the Apps page refreshes itself on every visit (there is no Refresh button)
         if (page.toInt() == appsPageIndex_) refreshAppsPage();
         // whether the link serves and who is paired change outside the workspace too
-        if (page.toInt() == phonePageIndex_ && phonePage_) phonePage_->refresh();
+        if (page.toInt() == phonePageIndex_ && phonePage_ && !offlineShot()) phonePage_->refresh();
         // the device may have been started or stopped since this page was last looked at
         if (page.toInt() == devicePageIndex_) refreshDataDirLock();
         // so does the Runners page — and while it stays open, a timer re-probes the statuses
@@ -1245,11 +1255,11 @@ void MainWindow::buildUi() {
         integrationsTree_->setMinimumHeight(160);
         rebuildIntegrationsList();
         v->addWidget(integrationsTree_);
-        // Flat, icon-led action bar: bulk window-mode ops on the left, app transfer on the right.
-        auto *btns = new QWidget();
-        auto *bl = new QHBoxLayout(btns);
-        bl->setContentsMargins(0, 2, 0, 0);
-        bl->setSpacing(4);
+        // Keep the table-wide settings together, with the root mode under its column. The app
+        // actions get their own row so their icons and full captions don't widen the page.
+        auto *modes = new QHBoxLayout();
+        modes->setContentsMargins(0, 2, 0, 0);
+        modes->setSpacing(4);
         const auto barBtn = [](const QIcon &icon, const QString &text, const QString &tip) {
             auto *b = new QToolButton();
             b->setIcon(icon);
@@ -1309,18 +1319,15 @@ void MainWindow::buildUi() {
                                    [this] { onAppearanceCommand(QStringLiteral("disable")); });
         appearanceBtn->setMenu(appearanceMenu);
         runButtons_ << appearanceBtn;
-        bl->addWidget(allBtn);
-        bl->addWidget(noneBtn);
-        bl->addSpacing(10);
-        bl->addWidget(updateBtn);
-        bl->addWidget(appearanceBtn);
-        bl->addSpacing(10);
+        modes->addWidget(allBtn);
+        modes->addWidget(noneBtn);
+        modes->addStretch(1);
         // Root-hiding MODE, in the bar rather than the table: unlike the denylist beside it, this
         // is one value for the whole profile — off/shamiko/denylist/full describes how Magisk
         // hides, not which app it hides from — so it has no per-row meaning and cannot be a
         // column. It sits here because it is the master switch for the column: with mode=off the
         // denylist persists but does nothing, which is what the greyed toggles say.
-        bl->addWidget(new QLabel(QStringLiteral("Hide root:")));
+        modes->addWidget(new QLabel(QStringLiteral("Hide root:")));
         rootHidingCombo_ = new QComboBox();
         for (const QString &m : {QStringLiteral("off"), QStringLiteral("shamiko"),
                                  QStringLiteral("denylist"), QStringLiteral("full")})
@@ -1334,10 +1341,15 @@ void MainWindow::buildUi() {
         connect(rootHidingCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this] { QMetaObject::invokeMethod(this, &MainWindow::rebuildIntegrationsList,
                                                    Qt::QueuedConnection); });
-        bl->addWidget(rootHidingCombo_);
-        bl->addStretch(1);
-        bl->addWidget(transferBtn);
-        v->addWidget(btns);
+        modes->addWidget(rootHidingCombo_);
+        v->addLayout(modes);
+        auto *actions = new QHBoxLayout();
+        actions->setSpacing(4);
+        actions->addWidget(updateBtn);
+        actions->addWidget(appearanceBtn);
+        actions->addStretch(1);
+        actions->addWidget(transferBtn);
+        v->addLayout(actions);
 
         // Denylisted packages the table has no row for (see rebuildIntegrationsList).
         denylistOrphanLabel_ = hintLabel(QString());
@@ -1846,7 +1858,7 @@ void MainWindow::buildUi() {
             "Venus off."));
         // Fill the probed entries off-thread: one sh scan, but the Device page must not stall on
         // profile switches.
-        {
+        if (!offlineShot()) {
             QPointer<QComboBox> combo(gpuDriverCombo_);
             auto *scan = QThread::create([combo] {
                 RealSpawner sp;
@@ -2617,7 +2629,7 @@ void MainWindow::buildUi() {
                                          QStringLiteral("Prune"));
         pruneBtn->setToolTip(QStringLiteral(
             "Reclaim orphaned docker layers left by deleted/rebuilt images (rmi only untags; "
-            "the layers linger until pruned). The count/size to its right is what pruning frees."));
+            "the layers linger until pruned). The count/size below it is what pruning frees."));
         prunableLabel_ = new QLabel();  // "N orphaned · ~X" — populated by onRefreshArchives
         prunableLabel_->setStyleSheet("color:#777;");
         auto *cleanBtn = new QPushButton(themeIcon({"edit-clear-all", "edit-clear"}),
@@ -2639,8 +2651,6 @@ void MainWindow::buildUi() {
         bl->addWidget(promoteBtn);
         bl->addWidget(pushBtn);
         bl->addWidget(fetchBtn);
-        bl->addWidget(pruneBtn);
-        bl->addWidget(prunableLabel_);
         bl->addStretch(1);
         v->addWidget(btns);
 
@@ -2650,14 +2660,13 @@ void MainWindow::buildUi() {
         // its layers appear in this list like any image, and Delete removes an unused one.
         // `remora play-install` still makes a standalone Play image from the command line.
 
-        // A SECOND row for the reclaim-disk controls, not the button bar above: six archive actions
-        // plus three size readouts and their two Clean buttons overran the page width and scrolled
-        // sideways. They are also a different kind of thing — the bar acts on the selected archive,
-        // this row acts on what the build pipeline left lying around.
-        auto *diskRow = new QWidget();
-        auto *dl = new QHBoxLayout(diskRow);
+        // Prune acts on the whole library, not the selection. Keep it with the Clean buttons,
+        // with each readout under its action: once the scan fills in the numbers they can
+        // overrun either button row if they have to fit beside the buttons.
+        auto *dl = new QGridLayout();
         dl->setContentsMargins(0, 2, 0, 0);
-        dl->setSpacing(4);
+        dl->setHorizontalSpacing(12);
+        dl->setVerticalSpacing(2);
         // Relocated from the Source build card: the compiled AOSP tree is often 100+ GB and is by
         // far the biggest thing Remora leaves on disk, so it belongs with the other size readouts
         // rather than at the bottom of a build-configuration form.
@@ -2670,13 +2679,13 @@ void MainWindow::buildUi() {
             "itself is kept; the next source build recompiles from scratch."));
         connect(cleanOutBtn, &QPushButton::clicked, this, &MainWindow::onCleanSourceOutput);
         sourceButtons_ << cleanOutBtn;
-        dl->addWidget(sourceOutSizeLabel_);
-        dl->addWidget(cleanOutBtn);
-        dl->addSpacing(12);
-        dl->addWidget(buildDirSizeLabel_);
-        dl->addWidget(cleanBtn);
-        dl->addStretch(1);
-        v->addWidget(diskRow);
+        dl->addWidget(cleanOutBtn, 0, 0);
+        dl->addWidget(cleanBtn, 0, 1);
+        dl->addWidget(pruneBtn, 0, 2);
+        dl->addWidget(sourceOutSizeLabel_, 1, 0, Qt::AlignHCenter);
+        dl->addWidget(buildDirSizeLabel_, 1, 1, Qt::AlignHCenter);
+        dl->addWidget(prunableLabel_, 1, 2, Qt::AlignHCenter);
+        v->addLayout(dl);
         col->addWidget(box, 1);  // the archives tree gets the spare page height
     }
 
@@ -2999,6 +3008,7 @@ void MainWindow::populateKbdIdentities() {
     kbdIdentityCombo_->addItem(QStringLiteral("Auto — first real keyboard"), QString());
     kbdIdentityCombo_->addItem(QStringLiteral("Generic — no Gboard toolbar"),
                                QStringLiteral("none"));
+    if (offlineShot()) return;
     // The list is THIS machine's /proc/bus/input/devices, and a Windows client has no /proc: say
     // so in the list itself rather than leave two entries that look like all there is. Auto still
     // works — it picks on the docker host at deploy (bd remora-7oih.2).
@@ -3057,6 +3067,7 @@ static std::optional<QStringList> splitJoinedNames(const QString &joined, const 
 void MainWindow::populateSharedInputs() {
     if (!sharedInputsList_) return;
     sharedInputsList_->clear();
+    if (offlineShot()) return;
     // Same source as the keyboard picker, and the same reason it is empty on Windows. The row is
     // not checkable, so it can never be saved as a device name (bd remora-7oih.2).
     if (kLocalOs == LocalOs::Windows) {
@@ -3918,7 +3929,7 @@ void MainWindow::refreshImageGating() {
         const bool lineagePending =
             !hevcRc.unregisteredImage.isEmpty() &&
             !recordedImageRoot(imageHostKey(hevcRc), hevcRc.unregisteredImage);
-        if (lineagePending) askImageRoot(hevcRc);
+        if (lineagePending && !offlineShot()) askImageRoot(hevcRc);
         const bool hevcCapable = lineagePending || imageCarriesC2Va(hevcRc.capabilityTag());
         // h265 rides the -hwc2 image's VAAPI encoder; av1 has NO hardware encoder in any
         // Remora image (the software AV1 encoder dies instantly at full resolution) — the
@@ -4443,8 +4454,26 @@ static QString imageLabel(const QString &settings, const QString &tag) {
     return n.isEmpty() ? tag : n + QStringLiteral("  ·  ") + tag;
 }
 
+void MainWindow::showArchiveSizes(qint64 buildDirSize, qint64 srcOutSize, int orphaned,
+                                  qint64 bytes) {
+    if (prunableLabel_)
+        prunableLabel_->setText(orphaned == 0 ? QStringLiteral("no orphaned layers")
+                                             : QStringLiteral("%1 orphaned · ~%2")
+                                                   .arg(orphaned).arg(humanSize(bytes)));
+    if (buildDirSizeLabel_)
+        buildDirSizeLabel_->setText(
+            QStringLiteral("context: %1")
+                .arg(buildDirSize < 0 ? QStringLiteral("—")
+                     : buildDirSize == 0 ? QStringLiteral("empty")
+                                         : humanSize(buildDirSize)));
+    if (sourceOutSizeLabel_)
+        sourceOutSizeLabel_->setText(
+            QStringLiteral("build output: %1")
+                .arg(srcOutSize < 0 ? QStringLiteral("(none)") : humanSize(srcOutSize)));
+}
+
 void MainWindow::onRefreshArchives() {
-    if (!archivesTree_ || archiveScanBusy_) return;
+    if (!archivesTree_ || archiveScanBusy_ || offlineShot()) return;
     archiveScanBusy_ = true;
     const QString dir = archivesDir();
     const QString settings = path_;
@@ -4722,23 +4751,7 @@ void MainWindow::onRefreshArchives() {
             [this, gen, buildDirSize, srcOutSize, prunable] {
                 if (gen != archiveScanGen_) return;
                 sourceOutSizeBytes_ = srcOutSize;  // the build preflight reads this, not a du
-                if (prunableLabel_)
-                    prunableLabel_->setText(
-                        prunable.count == 0
-                            ? QStringLiteral("no orphaned layers")
-                            : QStringLiteral("%1 orphaned · ~%2")
-                                  .arg(prunable.count)
-                                  .arg(humanSize(prunable.bytes)));
-                if (buildDirSizeLabel_)
-                    buildDirSizeLabel_->setText(
-                        QStringLiteral("context: %1")
-                            .arg(buildDirSize < 0 ? QStringLiteral("—")
-                                 : buildDirSize == 0 ? QStringLiteral("empty")
-                                                     : humanSize(buildDirSize)));
-                if (sourceOutSizeLabel_)
-                    sourceOutSizeLabel_->setText(
-                        QStringLiteral("build output: %1")
-                            .arg(srcOutSize < 0 ? QStringLiteral("(none)") : humanSize(srcOutSize)));
+                showArchiveSizes(buildDirSize, srcOutSize, prunable.count, prunable.bytes);
             },
             Qt::QueuedConnection);
     });
@@ -5311,6 +5324,7 @@ void MainWindow::reclaimDir(const QString &host, const QString &dir, const QStri
 // Populate the Source-ref dropdown from the selected repo's branches/tags (git ls-remote on the
 // source host, async — AOSP manifests have thousands of tags, capped to the newest ~200).
 void MainWindow::onRefreshSourceRefs() {
+    if (offlineShot()) return;
     const QString repo = sourceRepoStr();
     if (repo.isEmpty() || repo == lastRefRepo_) return;
     lastRefRepo_ = repo;
@@ -6719,7 +6733,7 @@ void MainWindow::markDeploymentsBusy(const QString &profile, const QString &verb
 // Async status sweep (docker ps per deployment host), updating the chips IN PLACE — no row
 // rebuild, so it is safe to run on a timer while the user is mid-edit in a host field.
 void MainWindow::probeRunStatuses() {
-    if (!runTree_) return;
+    if (!runTree_ || offlineShot()) return;
     const QList<Deployment> deps = loadDeployments(path_);
     const QString settingsPath = path_;
     auto *thread = QThread::create([this, deps, settingsPath] {

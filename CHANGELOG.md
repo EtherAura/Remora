@@ -20,6 +20,14 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Short recordings with sound now keep the picture even if you close the mirror
+  before the sound starts.
+- The Image and Apps pages no longer scroll sideways at the default window size.
+- Remora now sets the socket permissions Android apps need even when it reuses a running
+  NVIDIA Venus render server. If it cannot create the socket directory, remove a stale
+  socket or set permissions, it reports the error instead of saying the server is ready.
+- A mirror window that loses its connection while starting up no longer keeps
+  the device from going to auto-sleep.
 - On hosts that don't report maximum CPU frequencies, Android now sees the host's CPU groups
   instead of an empty list. If Remora can't refresh the list, it keeps any previous copy and
   warns you without stopping deployment.

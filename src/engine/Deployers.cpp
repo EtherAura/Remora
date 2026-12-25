@@ -1372,7 +1372,6 @@ private:
                 "venus is on but a prerequisite is missing — build the render server and install "
                 "the guest libs under ~/.local/share/remora/venus (see "
                 "vendor/host-prereqs/venus-nvidia/README.md), or set venus=false");
-        sp_.run({"mkdir", "-p", *rc.venusSocketDir}, {}, log);
         if (const auto bad = writeVenusBuildProp(ctx, log)) return *bad;
         // The server itself is brought up by the shared helper, because the deploy chain is not the
         // only path that needs it — see ensureVenusServer().
