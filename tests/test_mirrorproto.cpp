@@ -1,5 +1,6 @@
 #include <QtTest>
 
+#include <QDateTime>
 #include <QLockFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
@@ -786,6 +787,49 @@ private slots:
         QCOMPARE(ack->sequence, Q_UINT64_C(5));
         QVERIFY(!p.next().has_value());
         QVERIFY(!p.error());
+    }
+
+    void lostRegistrationRejectsLateStart() {
+        using State = remora::MirrorSessionState;
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror-registry-XXXXXX")));
+        QVERIFY(dir.isValid());
+        const auto readBack = [&dir] { return remora::readMirrorRegistry(dir.path()); };
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        remora::MirrorEntry self;
+        self.pid = QCoreApplication::applicationPid();
+        self.serial = QStringLiteral("device");
+        self.startedMs = nowMs - 60000;
+        self.session = State::Pending;
+
+        {
+            remora::MirrorRegistration reg(self, dir.path());
+            QVERIFY2(reg.ok(), qPrintable(reg.error()));
+            QCOMPARE(readBack().value(0).session, State::Pending);
+            reg.setSession(State::Lost);
+            QCOMPARE(readBack().value(0).session, State::Lost);
+
+            reg.setSession(State::Live);  // started(true) after controlLost
+            const auto entries = readBack();
+            QCOMPARE(entries.size(), 1);
+            QCOMPARE(entries.first().session, State::Lost);
+            QCOMPARE(remora::selfReportedHusks(entries, nowMs, 30000).value(0).pid, self.pid);
+
+            for (State s : {State::Pending, State::Unknown, State::Lost}) {
+                reg.setSession(s);
+                QCOMPARE(readBack().value(0).session, State::Lost);
+            }
+        }
+        QVERIFY(readBack().isEmpty());
+        {
+            remora::MirrorRegistration fresh(self, dir.path());
+            QVERIFY2(fresh.ok(), qPrintable(fresh.error()));
+            fresh.setSession(State::Live);
+            QCOMPARE(readBack().value(0).session, State::Live);
+            fresh.setSession(State::Lost);
+            QCOMPARE(readBack().value(0).session, State::Lost);
+        }
+        QVERIFY(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).isEmpty());
+        QVERIFY(readBack().isEmpty());
     }
 
     void mirrorForwardCandidates() {
