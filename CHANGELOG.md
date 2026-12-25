@@ -14,7 +14,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   and reports little available memory. If the value is above 100 and no sysctl configuration file
   sets it, the report says how to restore the Linux default: run
   `sudo sysctl vm.watermark_scale_factor=10` on the docker host, or reboot it. A later container
-  start can raise it again.
+  start can raise it again. A file that sets the value with a wildcard, such as
+  `vm.watermark_* = 125`, counts too, but a file that sysctl skips because another one of the same
+  name replaces it does not.
 
 ### Fixed
 

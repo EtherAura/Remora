@@ -1114,10 +1114,12 @@ static void writeUnder(const QString &root, const QString &path, const QByteArra
 }
 // Run watermarkProbeScript(root) the way a remote host does: its shell parses what ssh hands it and
 // starts /bin/sh on the script. `firstInPath` holds stand-ins for the tools the script calls.
+// It runs in `root`, so a test decides what a relative path could find.
 static ProcResult runWatermarkScript(const QString &root, const QString &firstInPath = {}) {
     const QString host = QStringLiteral("host.invalid");
     const QStringList argv = Spawner::sshArgv(host, watermarkProbeScript(root));
     QProcess sh;
+    sh.setWorkingDirectory(root);
     if (!firstInPath.isEmpty()) {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("PATH"),
@@ -6205,6 +6207,26 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         text("no value", "vm.watermark_scale_factor =\n10\n", false);
         text("no equals sign", "vm.watermark_scale_factor 125\n", false);
         text("empty file", "", false);
+        text("not UTF-8", "# \xe9t\xe9\n" + line.trimmed() + " # \xe9t\xe9\n", true);
+
+        text("wildcard", "vm.watermark_* = 125\n", true);
+        text("wildcard, slash", "vm/watermark_*=125\n", true);
+        text("wildcard, all of vm", "vm.* = 1\n", true);
+        text("wildcard, all of vm, slash", "vm/* = 1\n", true);
+        text("wildcard, leading dash", "-vm.watermark_* = 125\n", true);
+        text("wildcard, first part", "*.watermark_scale_factor = 125\n", true);
+        text("wildcard, both parts", "*/*=1", true);
+        text("wildcard, one character", "v?.watermark?scale_factor = 125\n", true);
+        text("wildcard, brackets", "vm.[u-w]atermark_scale_facto[!a-q] = 125\n", true);
+        text("wildcard, tabs, CRLF", "vm.swap*=1\r\n \tvm/water*\t=\t125\r\n", true);
+        text("wildcard, star alone", "* = 1\n", false);
+        text("wildcard, no separator", "vm*watermark_scale_factor = 125\n", false);
+        text("wildcard, three parts", "vm.*.x = 1\nvm.*.* = 1\n*/*/* = 1\n", false);
+        text("wildcard, other vm keys", "vm.swap* = 1\nvm.watermark_?=1\n", false);
+        text("wildcard, other directory", "net.* = 1\n?.* = 1\n", false);
+        text("wildcard, commented out", "#vm.* = 1\n # vm/*=1\n; vm.* = 1\n;vm.*=1\n", false);
+        text("wildcard, no value", "vm.watermark_* =\n10\nvm.*=\r\n", false);
+        text("wildcard, no equals sign", "vm.watermark_* 125\n-vm.*\n", false);
     }
 
     void watermarkScriptFindsTheFileThatSetsIt() {
@@ -6215,12 +6237,82 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QTemporaryDir tmp;
         const QString root = tmp.filePath(QStringLiteral("docker host's $HOME"));
         writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("vm/other"), "");  // what vm/* is, taken as a path
         if (!file.isEmpty()) writeUnder(root, file, text);
         const ProcResult r = runWatermarkScript(root);
         QCOMPARE(r.rc, 0);
         const auto p = parseWatermarkProbe(r.out);
         QVERIFY2(p.has_value(), qPrintable(r.out));
         QCOMPARE(p->value, 961);
+        QCOMPARE(p->setByFile, std::optional(sets));
+    }
+
+    // A file replaces those of its name in every later directory, which sysctl then does not read.
+    // `link` makes `early` a link to that instead of a file, and "dir" a directory.
+    void watermarkScriptSkipsReplacedFiles_data() {
+        QTest::addColumn<QString>("early");
+        QTest::addColumn<QByteArray>("text");
+        QTest::addColumn<QString>("link");
+        QTest::addColumn<QString>("late");
+        QTest::addColumn<bool>("sets");
+        const QString x = QStringLiteral("etc/sysctl.d/50-x.conf");
+        const QString lateX = QStringLiteral("usr/lib/sysctl.d/50-x.conf");
+        const QByteArray other = "vm.swappiness = 10\n";
+        const auto row = [](const char *name, const QString &early, const QByteArray &text,
+                            const QString &link, const QString &late, bool sets) {
+            QTest::newRow(name) << early << text << link << late << sets;
+        };
+        row("without the key", x, other, {}, lateX, false);
+        row("empty", x, "", {}, lateX, false);
+        row("link to /dev/null", x, "", QStringLiteral("/dev/null"), lateX, false);
+        row("link to a file", x, "", QStringLiteral("../../vm/other"), lateX, false);
+        row("between later directories", QStringLiteral("run/sysctl.d/50-x.conf"), other, {},
+            QStringLiteral("lib/sysctl.d/50-x.conf"), false);
+        row("odd name", QStringLiteral("etc/sysctl.d/5 *[a]\n\\x.conf"), other, {},
+            QStringLiteral("usr/lib/sysctl.d/5 *[a]\n\\x.conf"), false);
+
+        row("another name", QStringLiteral("etc/sysctl.d/60-y.conf"), other, {}, lateX, true);
+        row("longer name", QStringLiteral("etc/sysctl.d/50-x.conf.conf"), other, {}, lateX, true);
+        row("name with a prefix", QStringLiteral("etc/sysctl.d/a 50-x.conf"), other, {}, lateX,
+            true);
+        row("name with a newline", QStringLiteral("etc/sysctl.d/a\n50-x.conf\nb.conf"), other, {},
+            lateX, true);
+        row("name that is a wildcard", QStringLiteral("etc/sysctl.d/*.conf"), other, {}, lateX,
+            true);
+        row("dangling link", x, "", QStringLiteral("gone"), lateX, true);
+        row("directory", x, "", QStringLiteral("dir"), lateX, true);
+        row("sysctl.conf", QStringLiteral("etc/sysctl.conf"), other, {},
+            QStringLiteral("usr/lib/sysctl.d/sysctl.conf"), true);
+        row("the one that counts sets it", x, "vm.watermark_scale_factor = 125\n", {}, {}, true);
+    }
+
+    void watermarkScriptSkipsReplacedFiles() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, early);
+        QFETCH(QByteArray, text);
+        QFETCH(QString, link);
+        QFETCH(QString, late);
+        QFETCH(bool, sets);
+        QTemporaryDir tmp;
+        const QString root = tmp.path();
+        writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("vm/other"), "vm.swappiness = 10\n");
+        if (late.isEmpty())
+            writeUnder(root, QStringLiteral("usr/lib/sysctl.d/50-x.conf"), "vm.swappiness = 10\n");
+        else
+            writeUnder(root, late, "vm.watermark_scale_factor = 125\n");
+        if (link.isEmpty()) {
+            writeUnder(root, early, text);
+        } else if (link == QLatin1String("dir")) {
+            QVERIFY(QDir(root).mkpath(early));
+        } else {
+            QVERIFY(QDir(root).mkpath(QFileInfo(early).path()));
+            QVERIFY(QFile::link(link, root + QLatin1Char('/') + early));
+        }
+        const ProcResult r = runWatermarkScript(root);
+        QCOMPARE(r.rc, 0);
+        const auto p = parseWatermarkProbe(r.out);
+        QVERIFY2(p.has_value(), qPrintable(r.out));
         QCOMPARE(p->setByFile, std::optional(sets));
     }
 
@@ -6274,16 +6366,16 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QCOMPARE(parseWatermarkProbe(runWatermarkScript(root).out)->setByFile,
                  std::optional(false));
 
-        // A grep that cannot read the file, whoever runs this suite: root reads any file.
-        writeExec(bin.filePath("grep"), "#!/bin/sh\nexit 2\n");
+        // A sed that cannot read the file, whoever runs this suite: root reads any file.
+        writeExec(bin.filePath("sed"), "#!/bin/sh\nexit 2\n");
         auto p = parseWatermarkProbe(runWatermarkScript(root, bin.path()).out);
         QVERIFY(p.has_value());
         QCOMPARE(p->value, 961);
         QVERIFY(!p->setByFile.has_value());
 
         // One unreadable file does not hide another that sets the key, before or after it.
-        writeExec(bin.filePath("grep"),
-                  "#!/bin/sh\ncase \"$*\" in *50-sets.conf) exit 0 ;; *) exit 2 ;; esac\n");
+        writeExec(bin.filePath("sed"), "#!/bin/sh\ncase \"$*\" in *50-sets.conf) "
+                                       "echo vm/watermark_scale_factor ;; *) exit 2 ;; esac\n");
         writeUnder(root, QStringLiteral("etc/sysctl.d/50-sets.conf"), "");
         p = parseWatermarkProbe(runWatermarkScript(root, bin.path()).out);
         QVERIFY(p.has_value());
@@ -6297,6 +6389,41 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QVERIFY(QFile::setPermissions(dir, perms));
         QVERIFY(p.has_value());
         QCOMPARE(p->setByFile, readable ? std::optional(false) : std::nullopt);
+    }
+
+    // sysctl never reads the later file of the same name, so what an unreadable one says stays
+    // unknown whatever the later one sets.
+    void watermarkScriptUnreadableFileStillReplaces() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp, bin;
+        const QString root = tmp.path(), early = root + "/etc/sysctl.d/50-x.conf";
+        const auto setByFile = [&](const QString &firstInPath) {
+            const auto p = parseWatermarkProbe(runWatermarkScript(root, firstInPath).out);
+            return p ? p->setByFile : std::optional(false);  // no reply is not unknown either
+        };
+        writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("etc/sysctl.d/50-x.conf"), "vm.swappiness = 10\n");
+        writeUnder(root, QStringLiteral("usr/lib/sysctl.d/50-x.conf"), "vm.watermark_* = 125\n");
+        QCOMPARE(setByFile({}), std::optional(false));
+
+        // The real sed for every file but the early one, which fails at once or half way through.
+        for (const QByteArray read : {"", "echo vm/swappiness; "}) {
+            writeExec(bin.filePath("sed"),
+                      "#!/bin/sh\ncase \"$*\" in */etc/sysctl.d/50-x.conf) " + read +
+                          "exit 2 ;; esac\nPATH=${PATH#*:}; exec sed \"$@\"\n");
+            QCOMPARE(setByFile(bin.path()), std::nullopt);
+        }
+
+        const auto perms = QFile::permissions(early);
+        QVERIFY(QFile::setPermissions(early, QFileDevice::Permissions()));
+        const bool readable = QFileInfo(early).isReadable();  // still true for root
+        const auto unreadable = setByFile({});
+        QVERIFY(QFile::setPermissions(early, perms));
+        QCOMPARE(unreadable, readable ? std::optional(false) : std::nullopt);
+
+        // A file of another name still counts.
+        writeUnder(root, QStringLiteral("usr/lib/sysctl.d/60-y.conf"), "vm.watermark_* = 125\n");
+        QCOMPARE(setByFile(bin.path()), std::optional(true));
     }
 
     // The auto-sleep idle signal: every local client on the target — mirror, splash, PIP, app and

@@ -679,22 +679,32 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
 }
 
 // The value comes from /proc rather than from `sysctl -n`, which is outside a plain user's PATH on
-// some hosts. `look` counts a line sysctl would apply: either separator, spaces around the =, a
-// leading -, and a value; a commented-out line starts with # or ; and cannot match. Its -f test
-// passes over what is missing and what is not a file (a link to /dev/null is how one is switched
-// off). What is there but unreadable may set the key, so it makes the answer unknown, not no.
+// some hosts. In `look`, sed prints the two-part key of each line that has a value, with a / between
+// the parts: either separator, spaces around the = and a leading - are fine, and a commented-out
+// line starts with # or ; and cannot match. sysctl takes a key as a glob, so the shell matches it as
+// one; its only / has to match the only one in the name, so no * crosses it. set -f keeps a key from
+// turning into file names, and LC_ALL=C lets sed read any bytes. What is there but unreadable may
+// set the key, so it makes the answer unknown, not no.
+// sysctl reads only the first file of a name, in the order of the directories below. `seen` holds
+// the names found so far, between slashes, which no name contains. A link to /dev/null (-c) is how
+// a file is switched off, so it counts; a directory or a dangling link does not.
 QString watermarkProbeScript(const QString &root) {
     return QStringLiteral(
                "r=%1; v=$(cat \"$r/proc/sys/vm/watermark_scale_factor\" 2>/dev/null) || exit 1; "
                "s=no; unsure() { [ \"$s\" = yes ] || s=unknown; }; "
-               "look() { [ -f \"$1\" ] || return 0; grep -Eq '^[[:space:]]*-?[[:space:]]*"
-               "vm[./]watermark_scale_factor[[:space:]]*=[[:space:]]*[0-9]' \"$1\" 2>/dev/null; "
-               "case $? in 0) s=yes ;; 1) ;; *) unsure ;; esac; }; "
-               "look \"$r/etc/sysctl.conf\"; "
+               "look() { [ -f \"$1\" ] || return 0; "
+               "k=$(LC_ALL=C sed -n 's|^[[:space:]]*-\\{0,1\\}[[:space:]]*||; "
+               "s|^\\([^[:space:]=./]*\\)[./]\\([^[:space:]=./]*\\)[[:space:]]*=[[:space:]]*[0-9].*"
+               "|\\1/\\2|p' \"$1\" 2>/dev/null) || unsure; "
+               "set -f; for k in $k; do "
+               "case vm/watermark_scale_factor in $k) s=yes ;; esac; done; set +f; }; "
+               "look \"$r/etc/sysctl.conf\"; seen=/; "
                "for d in etc run usr/local/lib usr/lib lib; do d=\"$r/$d/sysctl.d\"; "
                "[ -d \"$d\" ] || continue; "
-               "if [ -r \"$d\" ] && [ -x \"$d\" ]; then "
-               "for f in \"$d\"/*.conf; do look \"$f\"; done; else unsure; fi; done; "
+               "if [ -r \"$d\" ] && [ -x \"$d\" ]; then for f in \"$d\"/*.conf; do "
+               "[ -f \"$f\" ] || [ -c \"$f\" ] || continue; n=${f##*/}; "
+               "case $seen in *\"/$n/\"*) continue ;; esac; "
+               "seen=$seen$n/; look \"$f\"; done; else unsure; fi; done; "
                "printf 'vm.watermark_scale_factor=%s\\nset_by_file=%s\\n' \"$v\" \"$s\"")
         .arg(shellQuote(root));
 }
