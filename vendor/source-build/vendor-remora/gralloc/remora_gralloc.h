@@ -10,11 +10,14 @@
 // could only ever fail; every allocation here is shared memory, including one tagged
 // GRALLOC_USAGE_HW_FB, which SurfaceFlinger then composites through the composer HAL as usual.
 //
-// THE HANDLE LAYOUT IS AN ABI, NOT AN IMPLEMENTATION DETAIL. The composer receives buffers
-// allocated here, and a prebuilt composer has no source to rebuild against the header. Anything it
-// reads out of the handle — the fd, the size, the offset — must sit exactly where the previous
-// allocator put it, so this struct keeps the inherited field order, types and magic verbatim.
-// Rewriting the code is safe; rewriting the layout is not. Do not reorder these fields.
+// THE HANDLE LAYOUT IS AN ABI, NOT AN IMPLEMENTATION DETAIL. One process allocates a buffer and
+// others map it from the handle they receive: they read the fd, the size, the offset and the pid
+// out of it, the ints arrive exactly as the allocating process wrote them (see
+// gralloc_register_buffer in mapper.cpp), and validate() refuses a handle whose counts or magic
+// differ. The layout was first kept for a prebuilt composer with no source to rebuild against this
+// header. That composer has left the image and Remora's own reads no field of the handle, but this
+// struct still keeps the inherited field order, types and magic verbatim. Rewriting the code is
+// safe; rewriting the layout is not. Do not reorder these fields.
 
 #pragma once
 

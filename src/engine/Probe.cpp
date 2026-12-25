@@ -302,7 +302,7 @@ QString checkinSnapshotNote(const QString &instance, const PlayCertification &li
     return QStringLiteral("saved, DIFFERS from the device (%1)").arg(*snap);
 }
 
-// Write the snapshot back onto the device and make GSF adopt it.
+// Write the snapshot back and clear the cached copies for the next start.
 //
 // ORDER MATTERS AND IS NOT NEGOTIABLE: force-stop FIRST. A live GMS holds the identity in memory and
 // rewrites these files from it, so a restore performed against a running GMS can be silently undone —
@@ -329,19 +329,23 @@ CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QStrin
     // No single quotes: the remote path wraps the whole script in them.
     const QString script =
         QStringLiteral(
+            "fail() { echo \"$1\"; exit 1; }; "
             "G=/data/data/com.google.android.gms; S=/data/data/com.google.android.gsf; "
-            "U=$(stat -c %u $G 2>/dev/null); "
-            "if [ -z \"$U\" ]; then echo NO_GMS; exit 0; fi; "
-            "am force-stop com.google.android.gms >/dev/null 2>&1; "
-            "am force-stop com.google.android.gsf >/dev/null 2>&1; "
-            "mkdir -p /data/misc_ce/0/checkin; "
-            "printf %s %1 > /data/misc_ce/0/checkin/checkin_id_token || { echo WRITE_FAILED; exit 0; }; "
-            "chown $U:$U /data/misc_ce/0/checkin/checkin_id_token; "
-            "chmod 600 /data/misc_ce/0/checkin/checkin_id_token; "
+            "if [ ! -e \"$G\" ]; then echo NO_GMS; exit 0; fi; "
+            "[ -d \"$G\" ] && [ ! -L \"$G\" ] || fail UID; "
+            "U=$(stat -c %u \"$G\" 2>/dev/null) || fail UID; "
+            "case \"$U\" in \"\"|*[!0-9]*) fail UID ;; esac; "
+            "am force-stop com.google.android.gms >/dev/null 2>&1 || fail STOP_GMS; "
+            "am force-stop com.google.android.gsf >/dev/null 2>&1 || fail STOP_GSF; "
+            "D=/data/misc_ce/0/checkin; T=$D/checkin_id_token; "
+            "[ ! -L \"$D\" ] && mkdir -p \"$D\" || fail MKDIR; "
+            "[ ! -L \"$T\" ] && printf %s %1 > \"$T\" || fail WRITE; "
+            "chown \"$U:$U\" \"$T\" || fail CHOWN; "
+            "chmod 600 \"$T\" || fail CHMOD; "
             "rm -f $G/files/checkin_id_token $G/files/security_token $G/shared_prefs/Checkin.xml "
             "$G/shared_prefs/constellation_prefs.xml $G/databases/gservices.db "
             "$G/databases/gservices.db-journal $S/files/security_token "
-            "$S/shared_prefs/CheckinService.xml; "
+            "$S/shared_prefs/CheckinService.xml || fail CACHES; "
             "echo OK")
             .arg(*snap);
     const auto onDevice = [&](const QString &s) {
@@ -351,17 +355,29 @@ CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QStrin
                                                     .arg(containerName, s)),
                       {}, {});
     };
-    const QString out = onDevice(script).out;
-    if (out.contains(QLatin1String("NO_GMS"))) {
+    const ProcResult reply = onDevice(script);
+    QString marker = reply.out;
+    if (marker.endsWith(QLatin1Char('\n'))) marker.chop(1);
+    if (reply.rc == 0 && marker == QLatin1String("OK")) {
+        res.ok = true;
+        res.detail = QStringLiteral("GMS and GSF stopped, identity written and cached copies cleared");
+    } else if (reply.rc == 0 && marker == QLatin1String("NO_GMS")) {
         res.detail = QStringLiteral("GMS is not installed on this device — nothing to restore onto");
-        return res;
+    } else {
+        // A lost connection can leave the write complete but the remaining steps unconfirmed.
+        static const QMap<QString, QString> steps{
+            {"UID", QStringLiteral("read the owner of the GMS data directory")},
+            {"STOP_GMS", QStringLiteral("stop Google Play services (GMS)")},
+            {"STOP_GSF", QStringLiteral("stop Google Services Framework (GSF)")},
+            {"MKDIR", QStringLiteral("prepare the check-in directory")},
+            {"WRITE", QStringLiteral("write the identity file")},
+            {"CHOWN", QStringLiteral("set the identity file owner")},
+            {"CHMOD", QStringLiteral("set the identity file permissions")},
+            {"CACHES", QStringLiteral("clear the cached copies of the identity")}};
+        const QString step = reply.rc == 1 ? steps.value(marker) : QString();
+        res.detail = step.isEmpty() ? QStringLiteral("could not confirm the identity restore")
+                                    : QStringLiteral("could not %1").arg(step);
     }
-    if (!out.contains(QLatin1String("OK"))) {
-        res.detail = QStringLiteral("could not write the identity file (device not booted?)");
-        return res;
-    }
-    res.ok = true;
-    res.detail = QStringLiteral("identity written; GMS restarted to adopt it");
     return res;
 }
 

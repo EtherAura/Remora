@@ -882,8 +882,8 @@ struct CheckinRestore {
     QString detail;  // always set — the reason when it did not happen, the outcome when it did
     QString pair;    // the snapshot that was (or would have been) written
 };
-// Write the snapshot back and make GSF adopt it. Force-stops GMS FIRST: a live GMS rewrites the
-// identity files from memory, so a restore against a running one can be silently undone.
+// Stop GMS and GSF before writing the snapshot and clearing cached copies. A live GMS can
+// rewrite the identity files from memory and silently undo a restore.
 CheckinRestore restoreCheckinIdentity(Spawner &sp, Backend backend, const QString &containerName,
                                       const QString &sshHost, const QString &instance);
 

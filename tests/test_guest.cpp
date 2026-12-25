@@ -150,6 +150,7 @@ public:
     // scripted
     std::function<ProcResult(int timeoutMs)> probe = [](int) { return kDockerUp; };
     QList<bool> alive;          // detachedAlive answers in order, the last repeating (none: alive)
+    bool qemuSpawns = true;     // false: the program could not be run at all
     bool qemuOpensMonitor = true;
     QString console = kBootedConsole;
     QString consoleAfterRetry;  // what the console holds once a second QEMU started (null: same)
@@ -234,6 +235,7 @@ public:
     Detached spawnDetached(const QStringList &argv, const QMap<QString, QString> &) override {
         calls << QStringLiteral("DETACH ") + argv.join(QLatin1Char(' '));
         if (argv.value(0) != kQemu) return Detached{9000 + int(calls.size()), {}};
+        if (!qemuSpawns) return {};
         qemuStarts << argv;
         // What QEMU leaves on disk: the guest's serial console, and its own stderr.
         writeConsole();
@@ -1341,6 +1343,232 @@ private slots:
                  QStringList{kTcgRemark + kCpuOffReason});
     }
 
+    // A start that stopped before QEMU left the accelerator of the start before it in state.json.
+    // The report is about the start that failed, and names that one's.
+    void diagnoseAfterAnEarlyStopForgetsTheTcgStartBefore_data() {
+        QTest::addColumn<QString>("accel");
+        QTest::newRow("auto") << QStringLiteral("auto");
+        QTest::newRow("empty") << QString();
+        QTest::newRow("whpx") << QStringLiteral("whpx");
+    }
+    void diagnoseAfterAnEarlyStopForgetsTheTcgStartBefore() {
+        QFETCH(QString, accel);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        reserveBlock();
+        const StepResult tcg =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("tcg")), {});
+        QVERIFY2(tcg.ok, qPrintable(tcg.detail + QLatin1Char('\n') + tcg.stderrTail));
+        QVERIFY(GuestVm(sp).stop({}).ok);
+
+        sp.hasSsh = false;
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(accel), {}).ok);
+        QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("OpenSSH Client present"));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(QStringLiteral("FAILED: ")));
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("whpx (last start)")});
+        QCOMPARE(GuestVm(sp).status().accel, QStringLiteral("tcg"));  // still state.json's
+    }
+
+    // The other way round: the whpx start before it does not make a tcg start need the hypervisor.
+    void diagnoseAfterATcgStartWithoutGuestFilesStillKnowsIt() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::On, HostFact::On};
+        reserveBlock();
+        const StepResult whpx =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(whpx.ok, qPrintable(whpx.detail + QLatin1Char('\n') + whpx.stderrTail));
+        QVERIFY(GuestVm(sp).stop({}).ok);
+        QCOMPARE(stateJson().value(QStringLiteral("accel")).toString(), QStringLiteral("whpx"));
+
+        sp.virt = {HostFact::Off, HostFact::Off};
+        QTemporaryDir empty;
+        QVERIFY(empty.isValid());
+        qputenv("REMORA_GUEST_IMAGE_DIR", empty.path().toLocal8Bit());
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("tcg")), {}).ok);
+        QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("guest files present"));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(kTcgRemark));
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("tcg (last start)")});
+    }
+
+    // A start that gets through takes the record with it, and state.json speaks again.
+    void diagnoseAfterASuccessfulStartReadsTheStateAgain() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        reserveBlock();
+        sp.hasSsh = false;
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
+        QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("whpx"));
+
+        sp.hasSsh = true;
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("tcg")), {});
+        QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
+        QVERIFY(failureJson().isEmpty());
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(kTcgRemark));
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("tcg (last start)")});
+    }
+
+    // The record as something else left it, after a tcg start. Without an accelerator it is an
+    // earlier version's, or damaged, and state.json is all there is to go by.
+    void diagnoseReadsTheRecordedAccelerator_data() {
+        QTest::addColumn<QString>("record");
+        QTest::addColumn<QString>("says");
+        QTest::addColumn<QString>("accelerator");
+        const QString failed = QStringLiteral("FAILED: ");
+        const QString tcg = QStringLiteral("tcg (last start)");
+        const QString whpx = QStringLiteral("whpx (last start)");
+        QTest::newRow("none, at SSH")
+            << QStringLiteral("{\"step\": \"SSH reachable\", \"reason\": \"x\"}") << kTcgRemark << tcg;
+        QTest::newRow("none, at the platform")
+            << QStringLiteral("{\"step\": \"Hypervisor Platform on\", \"reason\": \"x\"}") << failed
+            << tcg;
+        QTest::newRow("none, at the CPU")
+            << QStringLiteral("{\"step\": \"CPU virtualization on\", \"reason\": \"x\"}") << failed
+            << tcg;
+        QTest::newRow("empty") << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": \"\"}")
+                               << kTcgRemark << tcg;
+        QTest::newRow("only a line break")
+            << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": \"\\n\"}") << kTcgRemark << tcg;
+        QTest::newRow("not a string") << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": 7}")
+                                      << kTcgRemark << tcg;
+        QTest::newRow("without a step") << QStringLiteral("{\"accel\": \"whpx\"}") << kTcgRemark << tcg;
+        QTest::newRow("not json") << QStringLiteral("whpx") << kTcgRemark << tcg;
+        QTest::newRow("whpx") << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": \"whpx\"}")
+                              << failed << whpx;
+        QTest::newRow("a line too many")
+            << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": \"whpx\\nimage: x\"}") << failed
+            << whpx;
+        QTest::newRow("a longer name")
+            << QStringLiteral("{\"step\": \"SSH reachable\", \"accel\": \"tcg-other\"}") << failed
+            << QStringLiteral("tcg-other (last start)");
+    }
+    void diagnoseReadsTheRecordedAccelerator() {
+        QFETCH(QString, record);
+        QFETCH(QString, says);
+        QFETCH(QString, accelerator);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        reserveBlock(4242, QStringLiteral("tcg"));
+        writeFile(GuestVm::stateDir() + QStringLiteral("/last-start-failure.json"), record);
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(says));
+        QCOMPARE(acceleratorLines(), QStringList{accelerator});
+    }
+
+    // Whichever step an auto start stops at, on whichever attempt, it is recorded as whpx.
+    void everyFailedStepRecordsTheAccelerator_data() {
+        QTest::addColumn<QString>("step");
+        QTest::addColumn<int>("qemuStarts");
+        QTest::newRow("OpenSSH") << QStringLiteral("OpenSSH Client present") << 0;
+        QTest::newRow("platform") << QStringLiteral("Hypervisor Platform on") << 0;
+        QTest::newRow("CPU") << QStringLiteral("CPU virtualization on") << 0;
+        QTest::newRow("files") << QStringLiteral("guest files present") << 0;
+        QTest::newRow("provision") << QStringLiteral("guest disks and keys ready") << 0;
+        QTest::newRow("QEMU not spawned") << QStringLiteral("QEMU started") << 0;
+        // These two are tried again with QEMU's own interrupt controller.
+        QTest::newRow("QEMU exited") << QStringLiteral("QEMU started") << 2;
+        QTest::newRow("SSH") << QStringLiteral("SSH reachable") << 2;
+        QTest::newRow("Docker") << QStringLiteral("Docker reachable") << 1;
+    }
+    void everyFailedStepRecordsTheAccelerator() {
+        QFETCH(QString, step);
+        QFETCH(int, qemuStarts);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        reserveBlock(4242, QStringLiteral("tcg"));
+        QTemporaryDir empty;
+        QVERIFY(empty.isValid());
+        if (step == QLatin1String("OpenSSH Client present")) sp.hasSsh = false;
+        if (step == QLatin1String("Hypervisor Platform on")) sp.virt.platform = HostFact::Off;
+        if (step == QLatin1String("CPU virtualization on")) sp.virt.cpu = HostFact::Off;
+        if (step == QLatin1String("guest files present"))
+            qputenv("REMORA_GUEST_IMAGE_DIR", empty.path().toLocal8Bit());
+        if (step == QLatin1String("guest disks and keys ready"))
+            sp.hangsProvision = [](const QStringList &) { return true; };
+        if (step == QLatin1String("QEMU started")) {
+            sp.qemuSpawns = qemuStarts > 0;
+            sp.qemuOpensMonitor = false;
+            sp.alive = {false};
+        }
+        if (step == QLatin1String("SSH reachable")) sp.probe = [](int) { return kRefused; };
+        if (step == QLatin1String("Docker reachable")) sp.probe = [](int) { return kNoDaemon; };
+
+        QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
+        QCOMPARE(sp.qemuStarts.size(), qemuStarts);
+        QCOMPARE(failureJson().value(QStringLiteral("step")).toString(), step);
+        QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("whpx"));
+        sp.virt = {HostFact::Off, HostFact::Off};
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(QStringLiteral("FAILED: ")));
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("whpx (last start)")});
+    }
+    // auto is KVM anywhere but on Windows.
+    void failedStartElsewhereRecordsKvm() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Unix;
+        reserveBlock(4242, QStringLiteral("tcg"));
+        sp.qemuSpawns = false;
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
+        QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("kvm"));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("kvm (last start)")});
+    }
+
+    // A guest that runs already keeps the accelerator it was started with, whatever the profile
+    // asks for by now.
+    void failureInARunningGuestRecordsThatGuestsAccelerator_data() {
+        QTest::addColumn<bool>("hasSsh");
+        QTest::addColumn<QString>("step");
+        QTest::newRow("no answer") << true << QStringLiteral("SSH reachable");
+        QTest::newRow("no OpenSSH") << false << QStringLiteral("OpenSSH Client present");
+    }
+    void failureInARunningGuestRecordsThatGuestsAccelerator() {
+        QFETCH(bool, hasSsh);
+        QFETCH(QString, step);
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        sp.virt = {HostFact::Off, HostFact::Off};
+        seedRunningGuest(sp, 7331, QStringLiteral("tcg"));
+        sp.hasSsh = hasSsh;
+        sp.probe = [](int) { return kRefused; };
+        QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QCOMPARE(failureJson().value(QStringLiteral("step")).toString(), step);
+        QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("tcg"));
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(hypervisorLines(), bothOff(kTcgRemark));
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("tcg (last start)")});
+    }
+
+    // QEMU's output is from the last start that ran it. What it says of whpx is not said of a
+    // later tcg start that never got that far.
+    void qemuOutputIsNotHeldAgainstAnotherAccelerator() {
+        GuestSpawner sp;
+        sp.os = LocalOs::Windows;
+        reserveBlock();
+        sp.qemuOpensMonitor = false;
+        sp.alive = {false};
+        sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: No accelerator found!\n");
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("whpx")), {}).ok);
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(acceleratorLines(),
+                 QStringList{QStringLiteral("whpx (last start); QEMU's output says it could not "
+                                            "use the accelerator")});
+
+        sp.hasSsh = false;
+        QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("tcg")), {}).ok);
+        QVERIFY(GuestVm(sp).writeDiagnostics().ok);
+        QCOMPARE(acceleratorLines(), QStringList{QStringLiteral("tcg (last start)")});
+        QVERIFY(diagnoseText().contains(QStringLiteral("No accelerator found!")));  // still shown
+    }
+
     // An install without the guest's files (or with something else under their names) fails at
     // that step, names the missing file, and starts nothing.
     void missingGuestFilesNameTheStep_data() {
@@ -1864,6 +2092,20 @@ private:
         for (const QString &l : diagnoseText().split(QLatin1Char('\n')))
             if (l.startsWith(step + QStringLiteral(": "))) said << l.mid(step.size() + 2);
         return said;
+    }
+    static QStringList acceleratorLines() { return diagnoseLines(QStringLiteral("accelerator")); }
+    // What it says of the two hypervisor checks, and what that is when both are off.
+    static QStringList hypervisorLines() {
+        return diagnoseLines(QStringLiteral("Hypervisor Platform on")) +
+               diagnoseLines(QStringLiteral("CPU virtualization on"));
+    }
+    static QStringList bothOff(const QString &says) {
+        return {says + platformOffReason(true), says + kCpuOffReason};
+    }
+    static QJsonObject failureJson() {
+        QFile f(GuestVm::stateDir() + QStringLiteral("/last-start-failure.json"));
+        return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object()
+                                           : QJsonObject();
     }
     static void writeFile(const QString &path, const QString &body) {
         QFile f(path);

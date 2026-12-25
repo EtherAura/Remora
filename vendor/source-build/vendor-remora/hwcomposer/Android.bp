@@ -3,8 +3,8 @@
 // an install path is a kati error, not a warning.
 //
 // hw_get_module turns ro.hardware.hwcomposer into hwcomposer.<value>.so, so this name and the
-// property gpu_config.sh sets are one contract. The selection is a runtime property — that is what
-// makes swapping composers a container restart instead of a rebuild.
+// property gpu_config.sh sets are one contract. This is the only composer in the image, so there is
+// nothing to swap to: a value other than "remora" names a library that is not installed.
 cc_library_shared {
     name: "hwcomposer.remora",
     vendor: true,

@@ -9,13 +9,13 @@
 // the client target and its acquire fence. The HAL advertises a display, paces it with vsync,
 // and reports when the composed frame is ready.
 //
-// The normal primary path requests a composed client target, including when a host encoder
-// publishes it. Software-rendered containers and mirror-only VirGL profiles can skip drawing
+// The normal primary path requests a composed client target, including when it is published to a
+// host encoder. Software-rendered containers and mirror-only VirGL profiles can skip drawing
 // device layers on the headless primary since their virtual displays draw them.
 //
-// PHASE 1 IS BEHAVIOURAL PARITY. Frame export (owning the point where the composed client target
-// lands, so pick_display in remora-frame-encoder.c can stop guessing which publisher is the
-// screen) is phase 2 and is deliberately NOT started here — see the bead.
+// PHASE 1 WAS BEHAVIOURAL PARITY with the prebuilt. Phase 2 added frame export: the composed client
+// target lands here, so present() publishes it to the host encoder when export is on, and the
+// encoder no longer has to guess which publisher is the screen. frame_export.h says when it is on.
 //
 // THE DEFAULT, IN BOTH GPU MODES. gpu_config.sh sets ro.hardware.hwcomposer to "remora" unless
 // ro.boot.remora_hwc names something else, and any other name finds no library. SurfaceFlinger is
@@ -166,8 +166,8 @@ public:
     }
 
     // The client target's acquire fence is the one fence that matters here: it signals when the
-    // GPU has finished composing the frame we are being handed. The prebuilt waits on it too
-    // ("hwcomposer waited on fence %d for %d ms" is its own log line). We take ownership of the fd.
+    // GPU has finished composing the frame we are being handed. The prebuilt waited on it too
+    // ("hwcomposer waited on fence %d for %d ms" was its log line). We take ownership of the fd.
     // The HANDLE is kept too, for frame export (bd remora-emoe phase 2). Only borrowed for the
     // duration of present(): SurfaceFlinger owns it, and the export path dups the dma_buf fd it
     // needs rather than retaining the handle past the call.
@@ -348,7 +348,7 @@ int32_t destroyLayer(hwc2_device_t *dev, hwc2_display_t display, hwc2_layer_t la
     return self(dev)->display.destroyLayer(layer) ? HWC2_ERROR_NONE : HWC2_ERROR_BAD_LAYER;
 }
 
-// No virtual display support, exactly as the prebuilt: it advertises one display and nothing else.
+// No virtual display support, exactly as the prebuilt: it advertised one display and nothing else.
 int32_t createVirtualDisplay(hwc2_device_t *, uint32_t, uint32_t, int32_t *, hwc2_display_t *) {
     return HWC2_ERROR_NO_RESOURCES;
 }
@@ -412,7 +412,7 @@ int32_t getDisplayAttribute(hwc2_device_t *dev, hwc2_display_t display, hwc2_con
         case HWC2_ATTRIBUTE_DPI_X:
         case HWC2_ATTRIBUTE_DPI_Y: *outValue = d.density() * 1000; return HWC2_ERROR_NONE;
         default:
-            // The prebuilt logs "unknown display attribute %u" here and so do we — it is a normal
+            // The prebuilt logged "unknown display attribute %u" here and so do we — it is a normal
             // probe for attributes a newer framework knows about, not an error.
             ALOGV("unknown display attribute %d", attribute);
             *outValue = -1;
@@ -769,7 +769,7 @@ hw_module_methods_t kModuleMethods = {.open = openDevice};
 
 }  // namespace
 
-// The one exported symbol, exactly as the prebuilt exports exactly one. hw_get_module resolves
+// The one exported symbol, exactly as the prebuilt exported exactly one. hw_get_module resolves
 // this library from ro.hardware.hwcomposer (gpu_config.sh sets it), so the installed name
 // hwcomposer.remora.so and that property must agree.
 hw_module_t HAL_MODULE_INFO_SYM = {

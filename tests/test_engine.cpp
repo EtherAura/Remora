@@ -162,6 +162,7 @@ public:
     int checkinScanRc = 0;
     QStringList checkinScanArgv;
     QString checkinRestoreOut = QStringLiteral("OK\n");
+    int checkinRestoreRc = 0;
     QStringList bootStates{"1"};
     // A container that stopped while booting: what `docker inspect` reports for its state and
     // exit code ("exited 129"). Empty = it is running, and `docker exec` reaches it.
@@ -378,7 +379,8 @@ public:
             return R(0, QString::number(guestCreateDeviceAsserts) + "\n");
         // The checkin identity pair (bd remora-4ei.84). Restore first: both scripts name the
         // misc_ce path, and only the restore force-stops GMS.
-        if (cmd.contains("am force-stop com.google.android.gms")) return R(0, checkinRestoreOut);
+        if (cmd.contains("am force-stop com.google.android.gms"))
+            return R(checkinRestoreRc, checkinRestoreOut);
         if (cmd.contains("misc_ce/0/checkin/checkin_id_token")) {
             checkinScanArgv = argv;
             return R(checkinScanRc, checkinScanOut);
@@ -3964,6 +3966,253 @@ exit "$CPU_RC"
         QVERIFY(!bad.ok);
         QVERIFY(bad.detail.contains(QStringLiteral("GMS")));
         QFile::remove(checkinSnapshotPath(inst));
+    }
+
+    void restoreRequiresSuccessfulSteps_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<QString>("fault");
+        QTest::addColumn<QByteArray>("calls");
+        for (const Backend b : deployTargets()) {
+            const auto row = [b](const char *fault, const char *calls) {
+                QTest::addRow("%s-%s", b == Backend::Bare ? "bare" : "ssh", fault)
+                    << b << QString::fromLatin1(fault) << QByteArray(calls);
+            };
+            row("no-gms", "");
+            row("gms-file", "");
+            row("gms-link", "");
+            row("stat", "stat");
+            row("empty-uid", "stat");
+            row("bad-uid", "stat");
+            row("gms", "stat gms");
+            row("gsf", "stat gms gsf");
+            row("dir-link", "stat gms gsf");
+            row("dir-file", "stat gms gsf mkdir");
+            row("mkdir", "stat gms gsf mkdir");
+            row("write", "stat gms gsf mkdir");
+            row("token-link", "stat gms gsf mkdir");
+            row("chown", "stat gms gsf mkdir 111:222 chown");
+            row("chmod", "stat gms gsf mkdir 111:222 chown chmod");
+            row("rm", "stat gms gsf mkdir 111:222 chown chmod rm");
+            row("missing-cache", "stat gms gsf mkdir 111:222 chown chmod rm");
+            row("success", "stat gms gsf mkdir 111:222 chown chmod rm");
+        }
+    }
+
+    void restoreRequiresSuccessfulSteps() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(Backend, backend);
+        QFETCH(QString, fault);
+        QFETCH(QByteArray, calls);
+        QTemporaryDir device;
+        QVERIFY(device.isValid());
+        const QDir root(device.path());
+        const QString gms = QStringLiteral("data/com.google.android.gms");
+        const QString gsf = QStringLiteral("data/com.google.android.gsf");
+        const QStringList caches = {
+            gms + "/files/checkin_id_token", gms + "/files/security_token",
+            gms + "/shared_prefs/Checkin.xml", gms + "/shared_prefs/constellation_prefs.xml",
+            gms + "/databases/gservices.db", gms + "/databases/gservices.db-journal",
+            gsf + "/files/security_token", gsf + "/shared_prefs/CheckinService.xml"};
+        QVERIFY(root.mkpath("data"));
+        if (fault == "gms-file") {
+            writeEmpty(root.filePath(gms));
+        } else if (fault == "gms-link") {
+            QVERIFY(root.mkdir("other"));
+            QVERIFY(QFile::link(root.filePath("other"), root.filePath(gms)));
+        } else if (fault != "no-gms") {
+            for (const QString &cache : caches) {
+                QVERIFY(root.mkpath(QFileInfo(cache).path()));
+                writeEmpty(root.filePath(cache));
+            }
+            if (fault == "missing-cache") QVERIFY(QFile::remove(root.filePath(caches.last())));
+        }
+
+        const QString dir = QStringLiteral("misc_ce/0/checkin");
+        const QString token = dir + QStringLiteral("/checkin_id_token");
+        QFile identity(root.filePath(token));
+        if (fault == "dir-file" || fault == "dir-link") {
+            QVERIFY(root.mkpath(QFileInfo(dir).path()));
+            if (fault == "dir-file") {
+                writeEmpty(root.filePath(dir));
+            } else {
+                QVERIFY(root.mkdir("other"));
+                QVERIFY(QFile::link(root.filePath("other"), root.filePath(dir)));
+            }
+        } else if (fault == "gsf" || fault == "token-link" || fault == "success") {
+            QVERIFY(root.mkpath(dir));
+            QFile old(fault == "token-link" ? root.filePath("original") : identity.fileName());
+            QVERIFY(old.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+            QCOMPARE(old.write("old"), 3);
+            old.close();
+            if (fault == "token-link") QVERIFY(old.link(identity.fileName()));
+        } else if (fault == "write") {
+            QVERIFY(root.mkpath(token));  // the real printf redirection will fail
+        }
+
+        // Observe the token before each stop and at chown, leaving the actual write to sh.
+        QVERIFY(root.mkdir("bin"));
+        writeEmpty(root.filePath("calls"));
+        const QByteArray stub = R"sh(#!/bin/sh
+step=${0##*/}
+case "$step" in
+    stat)
+        [ "$1 $2" = "-c %u" ] && [ "$3" = ./data/com.google.android.gms ] && [ -e "$3" ] || exit 1
+        echo stat >>calls
+        case "$FAULT" in
+            empty-uid) exit 0 ;;
+            bad-uid) printf "123\n456\n"; exit 0 ;;
+        esac
+        echo 123
+        [ "$FAULT" != stat ]
+        exit $? ;;
+    am)
+        case "$*" in
+            "force-stop com.google.android.gms") step=gms ;;
+            "force-stop com.google.android.gsf") step=gsf ;;
+            *) exit 2 ;;
+        esac
+        if [ -f "$TOKEN" ]; then
+            value=$(/bin/cat "$TOKEN")
+            [ "$value" = old ] || echo early >>calls
+        fi ;;
+    chown)
+        [ "$1" = 123:123 ] && [ "$2" = "$TOKEN" ] || exit 2
+        /bin/cat "$2" >>calls || exit 2
+        echo >>calls ;;
+    chmod) [ "$1" = 600 ] && [ "$2" = "$TOKEN" ] || exit 2 ;;
+    rm) [ "$1" = -f ] && [ "$#" = 9 ] || exit 2 ;;
+esac
+echo "$step" >>calls
+[ "$FAULT" != "$step" ] || exit 1
+case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
+)sh";
+        for (const char *cmd : {"stat", "am", "mkdir", "chown", "chmod", "rm"})
+            writeExec(root.filePath(QStringLiteral("bin/") + cmd), stub);
+        writeExec(root.filePath("bin/docker"),
+                  "#!/bin/sh\n"
+                  "[ \"$#\" = 5 ] && [ \"$1 $2 $3 $4\" = \"exec c sh -c\" ] || exit 2\n"
+                  "exec /bin/sh -c \"$5\"\n");
+
+        struct RestoreSpawner : FakeSpawner {
+            QProcess shell;
+            QStringList command;
+            ProcResult reply;
+
+            ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const LineSink &) override {
+                command = argv;
+                // Parse the ssh wrapper too. The working directory stands in for /data.
+                QString script = argv.first() == "ssh"
+                    ? argv.mid(argv.size() - 3).join(QLatin1Char(' ')) : argv.last();
+                script.replace(QStringLiteral("/data/"), QStringLiteral("./"));
+                shell.start(QStringLiteral("/bin/sh"), {"-c", script});
+                const bool finished = shell.waitForFinished(5000);
+                const int rc = finished && shell.exitStatus() == QProcess::NormalExit
+                                   ? shell.exitCode() : -1;
+                reply = {rc, QString::fromUtf8(shell.readAllStandardOutput()),
+                         QString::fromUtf8(shell.readAllStandardError())};
+                return reply;
+            }
+        } sp;
+        QProcessEnvironment env;
+        env.insert("PATH", root.filePath("bin"));
+        env.insert("HOME", device.path());
+        env.insert("FAULT", fault);
+        env.insert("TOKEN", "./" + token);
+        sp.shell.setProcessEnvironment(env);
+        sp.shell.setWorkingDirectory(device.path());
+        const QString inst = QStringLiteral("Restore fixture");
+        const auto cleanup = qScopeGuard([&] { QFile::remove(checkinSnapshotPath(inst)); });
+        QVERIFY(saveCheckinSnapshot(inst, QStringLiteral("111:222")));
+        const CheckinRestore r = restoreCheckinIdentity(
+            sp, backend, QStringLiteral("c"), *withGuest().backend.sshHost, inst);
+        QVERIFY(r.attempted);
+        if (backend == Backend::Bare) {
+            QCOMPARE(sp.command.mid(0, 5), (QStringList{"docker", "exec", "c", "sh", "-c"}));
+            QVERIFY(!sp.command.last().contains(QLatin1Char('\'')));
+        } else {
+            QCOMPARE(sp.command.first(), QStringLiteral("ssh"));
+        }
+        const bool success = fault == "success" || fault == "missing-cache";
+        QCOMPARE(r.ok, success);
+        QVERIFY2(sp.reply.rc >= 0, qPrintable(sp.reply.stderrTail));
+        QFile log(root.filePath("calls"));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QCOMPARE(log.readAll().simplified(), calls);
+        if (success) {
+            QCOMPARE(sp.reply.rc, 0);
+            QCOMPARE(sp.reply.out, QStringLiteral("OK\n"));
+            QVERIFY(r.detail.contains("stopped"));
+            QVERIFY(r.detail.contains("written"));
+            QVERIFY(r.detail.contains("cleared"));
+            QVERIFY(!r.detail.contains("restart", Qt::CaseInsensitive));
+        } else if (fault == "no-gms") {
+            QCOMPARE(sp.reply.rc, 0);
+            QCOMPARE(sp.reply.out, QStringLiteral("NO_GMS\n"));
+            QVERIFY(r.detail.contains("GMS is not installed"));
+        } else {
+            QVERIFY(sp.reply.rc != 0);
+            QVERIFY(!sp.reply.out.contains("OK"));
+            QVERIFY(!r.detail.contains("not installed"));
+            if (fault == "chown") QVERIFY(r.detail.contains("owner"));
+            if (fault == "chmod") QVERIFY(r.detail.contains("permissions"));
+            if (fault == "rm") QVERIFY(r.detail.contains("cached"));
+        }
+        if (calls.contains("111:222") || fault == "gsf" || fault == "token-link") {
+            QVERIFY(identity.open(QIODevice::ReadOnly));
+            QCOMPARE(identity.readAll(), calls.contains("111:222") ? "111:222" : "old");
+        } else if (fault == "write") {
+            QVERIFY(QFileInfo(identity).isDir());
+        } else if (fault == "dir-file" || fault == "dir-link") {
+            QVERIFY(!identity.exists());
+            QVERIFY(!root.exists("other/checkin_id_token"));
+        } else {
+            QVERIFY(!identity.exists());
+            QVERIFY(!root.exists("misc_ce"));
+        }
+        if (!calls.isEmpty()) {
+            for (const QString &cache : caches)
+                QCOMPARE(root.exists(cache), !success);
+        }
+    }
+
+    void restoreRequiresExactReply_data() {
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("output");
+        QTest::addColumn<bool>("ok");
+        QTest::newRow("disconnect") << 255 << QStringLiteral("OK\n") << false;
+        QTest::newRow("timeout") << 124 << QStringLiteral("OK\n") << false;
+        QTest::newRow("failed") << 1 << QStringLiteral("OK\n") << false;
+        QTest::newRow("lost-no-gms") << 255 << QStringLiteral("NO_GMS\n") << false;
+        QTest::newRow("empty") << 0 << QString() << false;
+        QTest::newRow("partial") << 0 << QStringLiteral("O") << false;
+        QTest::newRow("negative") << 0 << QStringLiteral("NOT OK\n") << false;
+        QTest::newRow("suffix") << 0 << QStringLiteral("OKAY\n") << false;
+        QTest::newRow("extra-line") << 0 << QStringLiteral("OK\nNO_GMS\n") << false;
+        QTest::newRow("blank-line") << 0 << QStringLiteral("OK\n\n") << false;
+        QTest::newRow("spaces") << 0 << QStringLiteral(" OK \n") << false;
+        QTest::newRow("ok") << 0 << QStringLiteral("OK") << true;
+        QTest::newRow("ok-newline") << 0 << QStringLiteral("OK\n") << true;
+    }
+
+    void restoreRequiresExactReply() {
+        QFETCH(int, rc);
+        QFETCH(QString, output);
+        QFETCH(bool, ok);
+        const QString inst = QStringLiteral("Restore reply");
+        const auto cleanup = qScopeGuard([&] { QFile::remove(checkinSnapshotPath(inst)); });
+        QVERIFY(saveCheckinSnapshot(inst, QStringLiteral("111:222")));
+        for (const Backend b : {Backend::Bare, Backend::Remote}) {
+            FakeSpawner sp;
+            sp.checkinRestoreRc = rc;
+            sp.checkinRestoreOut = output;
+            const CheckinRestore r = restoreCheckinIdentity(
+                sp, b, QStringLiteral("c"), *withGuest().backend.sshHost, inst);
+            QVERIFY(r.attempted);
+            QCOMPARE(r.ok, ok);
+            QVERIFY(!r.detail.isEmpty());
+            QVERIFY(!r.detail.contains("not installed"));
+        }
     }
 
     // …and the flag the refusal above keys on has to actually come off the file. This is the link

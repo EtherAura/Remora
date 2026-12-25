@@ -224,14 +224,21 @@ QString firstLine(const QString &text) {
     return text.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
 }
 
-void recordStartFailure(const QString &step, const QString &why) {
+struct StartFailure {
+    QString step;
+    QString reason;
+    QString accel;  // what that start ran or would have run on; empty in an earlier version's record
+};
+
+void recordStartFailure(const StartFailure &failure) {
     if (!QDir().mkpath(GuestVm::stateDir())) return;
     const QString out = path(kFailureFile);
     // QSaveFile writes through a symlink to its target: a link here goes, and is never followed.
     if (QFileInfo(out).isSymLink() && !QFile::remove(out)) return;
     QJsonObject o;
-    o.insert(QStringLiteral("step"), step);
-    o.insert(QStringLiteral("reason"), firstLine(why));
+    o.insert(QStringLiteral("step"), failure.step);
+    o.insert(QStringLiteral("reason"), firstLine(failure.reason));
+    o.insert(QStringLiteral("accel"), failure.accel);
     QSaveFile f(out);
     const QByteArray json = QJsonDocument(o).toJson();
     if (f.open(QIODevice::WriteOnly) && f.write(json) == json.size()) f.commit();
@@ -242,8 +249,8 @@ void clearStartFailure() {
     if (QFileInfo::exists(out) || QFileInfo(out).isSymLink()) QFile::remove(out);
 }
 
-// {step, reason}, both empty when there is no record, or none that names a step.
-QPair<QString, QString> readStartFailure() {
+// All empty when there is no record, or none that names a step.
+StartFailure readStartFailure() {
     const QString in = path(kFailureFile);
     if (!QFileInfo(in).isFile() || QFileInfo(in).isSymLink()) return {};
     QFile f(in);
@@ -251,13 +258,8 @@ QPair<QString, QString> readStartFailure() {
     const QJsonObject o = QJsonDocument::fromJson(f.read(64 * 1024)).object();
     const QString step = firstLine(o.value(QStringLiteral("step")).toString());
     if (step.isEmpty()) return {};
-    return {step, firstLine(o.value(QStringLiteral("reason")).toString())};
-}
-
-StepResult failedAt(const QString &step, const QString &why, const QString &tail = {}) {
-    recordStartFailure(step, why);
-    return StepResult::fail(
-        QStringLiteral("guest start failed at step \"%1\": %2").arg(step, why), tail);
+    return {step, firstLine(o.value(QStringLiteral("reason")).toString()),
+            firstLine(o.value(QStringLiteral("accel")).toString())};
 }
 
 // Whether a readiness probe got as far as a shell in the guest: ssh's own failures are 255, a
@@ -397,9 +399,9 @@ GuestVm::Status GuestVm::status() const {
     st.pid = st.running ? s.pid : 0;
     st.sshPort = s.sshPort;
     st.accel = s.accel;
-    const auto failure = readStartFailure();
-    st.failedStep = failure.first;
-    st.failureReason = failure.second;
+    const StartFailure failure = readStartFailure();
+    st.failedStep = failure.step;
+    st.failureReason = failure.reason;
     return st;
 }
 
@@ -475,6 +477,19 @@ QString guestStatusText(const GuestVm::Status &st, const QString &imageDir, cons
 }
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, Retry retry) {
+    State s = readState();
+    const bool running = qmp(s.qmpPort, nullptr, 1000);
+    // Known before the first step, because any of them can fail and state.json only learns it once
+    // QEMU was spawned. A guest that runs already keeps its own, whatever is asked for now.
+    QString accel = running ? s.accel : rc.guestAccel;
+    if (!running && (accel.isEmpty() || accel == QLatin1String("auto")))
+        accel = sp_.localOs() == LocalOs::Windows ? QStringLiteral("whpx") : QStringLiteral("kvm");
+    const auto failedAt = [&accel](const QString &step, const QString &why,
+                                   const QString &tail = {}) {
+        recordStartFailure({step, why, accel});
+        return StepResult::fail(
+            QStringLiteral("guest start failed at step \"%1\": %2").arg(step, why), tail);
+    };
     if (sp_.localOs() == LocalOs::Windows) {
         if (sp_.findExecutable(QStringLiteral("ssh")).isEmpty())
             return failedAt(kStepOpenSsh, QStringLiteral(
@@ -482,20 +497,15 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                 "Client in Windows Settings > Optional features, then reopen Remora."));
         stepDone(log, kStepOpenSsh);
     }
-    State s = readState();
     Detached qemuProcess{s.pid, s.qemuLog};
     // Set by the start below, and only for WHPX's own interrupt controller: how long that guest
     // has to answer SSH before QEMU's is tried instead.
     QDeadlineTimer hypervisorIrqchip(QDeadlineTimer::Forever);
     bool onHypervisorIrqchip = false;
-    if (qmp(s.qmpPort, nullptr, 1000)) {
+    if (running) {
         registerEndpoint(s);
         stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
     } else {
-        QString accel = rc.guestAccel;
-        if (accel.isEmpty() || accel == QLatin1String("auto"))
-            accel = sp_.localOs() == LocalOs::Windows ? QStringLiteral("whpx")
-                                                      : QStringLiteral("kvm");
         // Asked before anything is made: QEMU would only say it later, and in its own words.
         if (sp_.localOs() == LocalOs::Windows && accel == QLatin1String("whpx")) {
             const VirtualizationState v = sp_.virtualization();
@@ -907,6 +917,10 @@ StepResult GuestVm::writeDiagnostics() {
     const QString img = imageDir();
     const State s = readState();
     const Status st = status();
+    // The start the report is about is the last one that failed, if that is on record: it may have
+    // stopped before its accelerator reached state.json, which then has the start before it.
+    const StartFailure failure = readStartFailure();
+    const QString lastAccel = failure.accel.isEmpty() ? s.accel : failure.accel;
     QStringList t;
     const QString version = QCoreApplication::applicationVersion();
     t << QStringLiteral("Remora guest diagnostics")
@@ -926,10 +940,10 @@ StepResult GuestVm::writeDiagnostics() {
         const QString ssh = sp_.findExecutable(QStringLiteral("ssh"));
         check(kStepOpenSsh, ssh.isEmpty() ? QStringLiteral("FAILED: no ssh on PATH")
                                           : QStringLiteral("ok (%1)").arg(native(ssh)));
-        // A start that stopped at one of these two checks never recorded its accelerator: what is
-        // recorded is then the start before it, and explains nothing.
-        const bool notNeeded = s.accel == QLatin1String("tcg") && st.failedStep != kStepPlatform &&
-                               st.failedStep != kStepCpuVirt;
+        // A start that stopped at one of these two checks needed them, whatever state.json says: an
+        // earlier version's record has no accelerator to tell.
+        const bool notNeeded = lastAccel == QLatin1String("tcg") && failure.step != kStepPlatform &&
+                               failure.step != kStepCpuVirt;
         const QString offSays =
             notNeeded ? QStringLiteral("off, but the last start used guest_accel=tcg, which does "
                                        "not need it. ")
@@ -979,9 +993,11 @@ StepResult GuestVm::writeDiagnostics() {
     }
     const bool haveQemuLog = !s.qemuLog.isEmpty() && QFileInfo(s.qemuLog).isFile();
     const QString qemuTail = haveQemuLog ? sp_.readTail(s.qemuLog, 40) : QString();
-    QString accel = s.accel.isEmpty() ? QStringLiteral("none recorded (never started)")
-                                      : QStringLiteral("%1 (last start)").arg(s.accel);
-    if (whpxUnavailable(qemuTail) || qemuTail.contains(QLatin1String("failed to initialize kvm")))
+    QString accel = lastAccel.isEmpty() ? QStringLiteral("none recorded (never started)")
+                                        : QStringLiteral("%1 (last start)").arg(lastAccel);
+    // QEMU's output is from the start in state.json, and says nothing of another accelerator.
+    if (lastAccel == s.accel &&
+        (whpxUnavailable(qemuTail) || qemuTail.contains(QLatin1String("failed to initialize kvm"))))
         accel += QStringLiteral("; QEMU's output says it could not use the accelerator");
     check(QStringLiteral("accelerator"), accel);
     check(QStringLiteral("image"), st.shipped ? st.image : QStringLiteral("not installed"));

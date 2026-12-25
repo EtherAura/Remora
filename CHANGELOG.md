@@ -9,6 +9,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- When you restore a saved Google check-in identity, Remora now tells you if any step fails.
+  It leaves the identity untouched if it cannot stop Google Play services.
 - Remora now reports failed or interrupted screenshots and keeps any earlier image
   at the same path intact.
 - If Remora cannot read Android notifications during startup, it now shows Play Protect
@@ -40,7 +42,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - On Windows, when the Windows Hypervisor Platform is off but the processor's virtualization is
   known to be on, Remora no longer sends you to the PC's firmware settings. After a start with
   `guest_accel=tcg`, `remora guest diagnose` says that start did not need whichever of the two
-  is off, instead of listing it as failed.
+  is off, instead of listing it as failed. If the last start failed, the report now goes by the
+  accelerator of that start, even when it stopped before QEMU ran.
 - Remora no longer reports that Android could not apply the wallpaper or accent, and no longer
   keeps retrying, when Android already has that accent colour stored in upper case.
 - If you moved a monitor or chose another primary one after a phone session with this computer's
