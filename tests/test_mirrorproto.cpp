@@ -12,6 +12,8 @@
 #include "core/MirrorInput.h"
 #include "core/MirrorProto.h"
 #include "core/SplashFormats.h"
+#include "engine/Engine.h"
+#include "engine/Link.h"
 #include "engine/MirrorRegistry.h"
 #include "mirror/AudioPlayer.h"
 #include "mirror/Decoder.h"
@@ -67,6 +69,28 @@ static bool canClaimTunnel(quint16 port) {
     competitor.setStaleLockTime(0);
     return competitor.tryLock(0);
 }
+
+struct ForwardListSpawner : remora::Spawner {
+    remora::ProcResult reply;
+    QList<QStringList> calls;
+    int timeoutMs = 0;
+
+    remora::ProcResult runTimed(const QStringList &argv, int ms, const remora::LineSink &) override {
+        calls << argv;
+        timeoutMs = ms;
+        return reply;
+    }
+    remora::ProcResult run(const QStringList &argv, const QMap<QString, QString> &,
+                           const remora::LineSink &) override {
+        calls << argv;
+        return {};
+    }
+    remora::Detached spawnDetached(const QStringList &argv, const QMap<QString, QString> &) override {
+        calls << argv;
+        return {};
+    }
+    bool detachedAlive(const remora::Detached &) override { return false; }
+};
 
 using E = StreamDemuxer::Event;
 
@@ -779,6 +803,44 @@ private slots:
         QCOMPARE(mirrorForwardPorts(list, QStringLiteral("emulator-5554")),
                  (QList<quint16>{27186}));
         QCOMPARE(mirrorForwardPorts(QString(), QStringLiteral("x")), (QList<quint16>{}));
+    }
+
+    void linkCachedPortReassigned_data() {
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("listing");
+        QTest::addColumn<bool>("reuse");
+
+        const QString exact = QStringLiteral("A tcp:27184 localabstract:remora_agent\n");
+        const QString replacement = QStringLiteral("B tcp:27184 localabstract:remora_agent\n");
+        const QString moved = QStringLiteral("A tcp:27185 localabstract:remora_agent\n");
+        QTest::newRow("exact") << 0 << exact << true;
+        QTest::newRow("among-others")
+            << 0 << moved + QStringLiteral("A\ttcp:27184\tlocalabstract:remora_agent\r\n") << true;
+        QTest::newRow("empty") << 0 << QString() << false;
+        QTest::newRow("other-serial") << 0 << replacement << false;
+        QTest::newRow("other-port") << 0 << moved << false;
+        QTest::newRow("reassigned") << 0 << moved + replacement << false;
+        QTest::newRow("longer-serial")
+            << 0 << QStringLiteral("A2 tcp:27184 localabstract:remora_agent\n") << false;
+        QTest::newRow("longer-socket")
+            << 0 << QStringLiteral("A tcp:27184 localabstract:remora_agent_2\n") << false;
+        QTest::newRow("partial") << 0 << QStringLiteral("A tcp:27184") << false;
+        QTest::newRow("split-row")
+            << 0 << QStringLiteral("A tcp:27184\nlocalabstract:remora_agent\n") << false;
+        QTest::newRow("failed") << 1 << exact << false;
+        // RealSpawner keeps stdout on timeout and reports it with rc 124.
+        QTest::newRow("timeout") << 124 << exact << false;
+    }
+
+    void linkCachedPortReassigned() {
+        QFETCH(int, rc);
+        QFETCH(QString, listing);
+        QFETCH(bool, reuse);
+        ForwardListSpawner sp;
+        sp.reply = {rc, listing, {}};
+        QCOMPARE(remora::link::cachedForwardMatches(sp, QStringLiteral("A"), 27184), reuse);
+        QVERIFY(sp.timeoutMs > 0 && sp.timeoutMs <= 5000);
+        QCOMPARE(sp.calls, (QList<QStringList>{{"adb", "forward", "--list"}}));
     }
 
     void forwardClaimBeforePublish_data() {

@@ -20,6 +20,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- After Android or adb restarts, a phone opening a profile through the link no longer
+  connects to another profile that took over the same port.
 - Opening two app windows at once could send one to the wrong profile. If both choose
   the same port, the second window now tries another instead of taking it over.
 - When setting up guest graphics locally or remotely, Remora now stops on a
@@ -103,6 +105,12 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   computer, and the phone is told that `parec` could not be started.
 - Auto-sleep now works even if a mirror window stays open after losing its connection
   to the device.
+- If creating the keys or disks of Remora's Linux guest fails, for example because the disk is full,
+  Remora now removes the unfinished file, so the next start makes it again. Before, the next start
+  could take that file as finished and fail for a reason that did not name the cause. A data disk or
+  key that was already there is never removed.
+- The phone now shows this computer's apps with the icons of the desktop's own icon theme when that
+  theme came with a Plasma global theme. Before, it could show Breeze icons instead.
 
 ## [2026.12.7] - 2026-12-23
 

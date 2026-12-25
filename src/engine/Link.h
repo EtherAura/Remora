@@ -17,6 +17,10 @@ class QLockFile;
 class QSslServer;
 class QSslSocket;
 
+namespace remora {
+class Spawner;
+}
+
 // The link service (docs/PHONE_APP.md §2, docs/LINK_PROTOCOL.md): a paired phone's one
 // way into this computer. It listens for TLS on every interface, pins both certificates by
 // fingerprint, answers pair / sources / connect, and splices a connected connection to the source
@@ -54,6 +58,10 @@ std::optional<QString> beginPairing(quint16 port, QString *error,
 QList<Device> pairedDevices();
 bool forgetDevice(const QString &name);
 
+// The lock can outlive adb's listener after a restart. Check the destination before reusing
+// or removing a cached forward.
+bool cachedForwardMatches(Spawner &sp, const QString &target, quint16 port);
+
 // What the server needs from the rest of Remora, injected so it stays testable without a
 // remorarc or a device: the sources a paired phone may open right now, and a profile's adb target
 // with the device answering (empty with *error otherwise).
@@ -86,15 +94,15 @@ private:
     void onRequestData(QSslSocket *sock);
     void handle(QSslSocket *sock, const Request &req, const QByteArray &rest);
     void connectSource(QSslSocket *sock, const QString &sourceId, const QByteArray &rest);
-    std::optional<quint16> forwardFor(const QString &target, QString *error);
+    std::optional<quint16> forwardFor(const QString &target, bool *cached, QString *error);
     void refuse(QSslSocket *sock, const QString &why);
 
     SourceProvider sources_;
     QSslServer *server_ = nullptr;
     QSslConfiguration tls_;
     QHash<QSslSocket *, QByteArray> pending_;  // connections still sending their request
-    // One adb forward per instance target, held — with the mirror's tunnel lock, so its sweep of
-    // leaked forwards leaves these alone — until the service stops.
+    // One adb forward per instance target, with the mirror's tunnel lock so its sweep of
+    // leaked forwards leaves these alone.
     struct Forward {
         quint16 port = 0;
         std::shared_ptr<QLockFile> lock;

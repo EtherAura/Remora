@@ -174,6 +174,7 @@ public:
     int provisionRc = 124;
     QList<int> provisionTimeouts;  // the deadline each provisioning command was given
     int untimedProvision = 0;      // provisioning commands run with no deadline at all
+    QStringList halfMade;          // the half-written files hangsProvision really left
 
     static bool isProvision(const QStringList &argv) {
         return argv.value(0) == QLatin1String("ssh-keygen") || argv.value(0) == kQemuImg;
@@ -214,9 +215,16 @@ public:
                     calls << argv.join(QLatin1Char(' '));
                     // What a tool killed part-way leaves: its output, half written.
                     const QString state = GuestVm::stateDir();
+                    const auto leave = [this](const QString &p) {
+                        write(p, "partial");
+                        if (QFileInfo::exists(p)) halfMade << p;
+                    };
                     for (const QString &a : argv) {
                         const QString p = QDir::fromNativeSeparators(a);
-                        if (p.startsWith(state)) write(p, "partial");
+                        if (!p.startsWith(state)) continue;
+                        leave(p);
+                        if (argv.value(0) == QLatin1String("ssh-keygen"))
+                            leave(p + QStringLiteral(".pub"));
                     }
                     return ProcResult{provisionRc, {}, QStringLiteral("fake provisioning failure")};
                 }
@@ -1896,6 +1904,126 @@ private slots:
         QCOMPARE(st.failedStep, QStringLiteral("guest disks and keys ready"));
         QCOMPARE(st.failureReason, QStringLiteral("qemu-img could not create the data disk"));
     }
+    // Whatever the failure (a full disk, a tool that was killed), the half-written output goes, so
+    // the next start makes it again rather than taking it as made.
+    void failedProvisioningLeavesNothingHalfMade_data() {
+        QTest::addColumn<QString>("tool");
+        QTest::addColumn<QString>("argMarker");
+        QTest::addColumn<int>("rc");
+        QTest::addColumn<QString>("reason");
+        QTest::addColumn<QStringList>("outputs");
+        QTest::newRow("client key") << QStringLiteral("ssh-keygen") << QStringLiteral("remora-client")
+                                    << 1 << QStringLiteral("ssh-keygen could not make client")
+                                    << QStringList{QStringLiteral("client"),
+                                                   QStringLiteral("client.pub")};
+        QTest::newRow("host key") << QStringLiteral("ssh-keygen") << QStringLiteral("remora-guest")
+                                  << 1
+                                  << QStringLiteral("ssh-keygen could not make ssh_host_ed25519_key")
+                                  << QStringList{QStringLiteral("ssh_host_ed25519_key"),
+                                                 QStringLiteral("ssh_host_ed25519_key.pub")};
+        QTest::newRow("system overlay") << kQemuImg << QStringLiteral("-b") << 1
+                                        << QStringLiteral("qemu-img could not create the system overlay")
+                                        << QStringList{QStringLiteral("system-overlay.qcow2")};
+        QTest::newRow("data disk") << kQemuImg << QStringLiteral("256G") << 1
+                                   << QStringLiteral("qemu-img could not create the data disk")
+                                   << QStringList{QStringLiteral("data.qcow2")};
+        QTest::newRow("data disk, killed") << kQemuImg << QStringLiteral("256G") << 9
+                                           << QStringLiteral("qemu-img could not create the data disk")
+                                           << QStringList{QStringLiteral("data.qcow2")};
+    }
+    void failedProvisioningLeavesNothingHalfMade() {
+        QFETCH(QString, tool);
+        QFETCH(QString, argMarker);
+        QFETCH(int, rc);
+        QFETCH(QString, reason);
+        QFETCH(QStringList, outputs);
+        GuestSpawner sp;
+        reserveBlock();
+        sp.hangsProvision = [&](const QStringList &argv) {
+            return argv.value(0) == tool && argv.contains(argMarker);
+        };
+        sp.provisionRc = rc;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"guest disks and keys "
+                                          "ready\": ") + reason);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QStringList paths;
+        for (const QString &f : outputs) paths << GuestVm::stateDir() + QLatin1Char('/') + f;
+        QCOMPARE(sp.halfMade, paths);  // they were there to remove
+        for (const QString &p : paths) QVERIFY2(!QFileInfo::exists(p), qPrintable(p));
+
+        sp.hangsProvision = {};
+        const StepResult again = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(again.ok, qPrintable(again.detail));
+        for (const QString &p : paths) {
+            QVERIFY2(QFileInfo::exists(p), qPrintable(p));
+            QVERIFY2(readFile(p) != "partial", qPrintable(p));
+        }
+    }
+    // Only what this start tried to make goes: the data disk, which holds the user's Android data,
+    // and the keys that were there before stay as they are, through the failure and the next start.
+    void failedProvisioningKeepsWhatWasThere() {
+        GuestSpawner sp;
+        reserveBlock();
+        const QStringList kept{QStringLiteral("data.qcow2"), QStringLiteral("client"),
+                               QStringLiteral("client.pub"), QStringLiteral("ssh_host_ed25519_key"),
+                               QStringLiteral("ssh_host_ed25519_key.pub")};
+        const auto body = [](const QString &f) { return QStringLiteral("ssh-ed25519 kept-") + f; };
+        for (const QString &f : kept) writeFile(GuestVm::stateDir() + QLatin1Char('/') + f, body(f));
+        sp.hangsProvision = [](const QStringList &) { return true; };
+        sp.provisionRc = 1;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.endsWith(QStringLiteral("qemu-img could not create the system overlay")),
+                 qPrintable(r.detail));
+        const QString overlay = GuestVm::stateDir() + QStringLiteral("/system-overlay.qcow2");
+        QCOMPARE(sp.halfMade, QStringList{overlay});
+        QVERIFY(!QFileInfo::exists(overlay));
+        for (const QString &f : kept)
+            QCOMPARE(readFile(GuestVm::stateDir() + QLatin1Char('/') + f), body(f).toUtf8());
+
+        sp.hangsProvision = {};
+        const StepResult again = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(again.ok, qPrintable(again.detail));
+        for (const QString &f : kept)
+            QCOMPARE(readFile(GuestVm::stateDir() + QLatin1Char('/') + f), body(f).toUtf8());
+    }
+    // A data disk kept on another drive through a link looks missing while that drive is not
+    // mounted. The failure must not cost the user the link, or the next start would make a new,
+    // empty data disk in its place.
+    void failedProvisioningKeepsALinkToTheDataDisk() {
+        SKIP_ON_WINDOWS("QFile::link makes a shortcut file on Windows, not a symbolic link");
+        GuestSpawner sp;
+        reserveBlock();
+        QTemporaryDir drive;
+        QVERIFY(drive.isValid());
+        const QString mount = drive.filePath(QStringLiteral("mount"));
+        const QString target = mount + QStringLiteral("/data.qcow2");
+        const QString link = GuestVm::stateDir() + QStringLiteral("/data.qcow2");
+        QVERIFY(QFile::link(target, link));
+        sp.hangsProvision = [](const QStringList &argv) {
+            return argv.value(0) == kQemuImg && argv.contains(QStringLiteral("256G"));
+        };
+        sp.provisionRc = 1;
+        QVERIFY(!GuestVm(sp, 30000).ensureRunning(guestConfig(), {}).ok);
+        QVERIFY(sp.halfMade.isEmpty());  // nowhere to write it
+        QVERIFY(QFileInfo(link).isSymLink());
+
+        // The drive is there and has no disk yet: what was half made on it goes, the link stays.
+        QVERIFY(QDir().mkpath(mount));
+        QVERIFY(!GuestVm(sp, 30000).ensureRunning(guestConfig(), {}).ok);
+        QCOMPARE(sp.halfMade, QStringList{link});
+        QVERIFY(!QFileInfo::exists(target));
+        QVERIFY(QFileInfo(link).isSymLink());
+
+        // The user's disk is back: the start uses it as it is.
+        writeFile(target, QStringLiteral("the user's data"));
+        const StepResult again = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(again.ok, qPrintable(again.detail));
+        QVERIFY(QFileInfo(link).isSymLink());
+        QCOMPARE(readFile(target), QByteArray("the user's data"));
+    }
     // A start that gets through forgets the failure before it; one that fails again replaces it.
     void successfulStartClearsTheRecordedFailure() {
         {
@@ -2110,6 +2238,10 @@ private:
     static void writeFile(const QString &path, const QString &body) {
         QFile f(path);
         if (f.open(QIODevice::WriteOnly)) f.write(body.toUtf8());
+    }
+    static QByteArray readFile(const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
     }
 };
 

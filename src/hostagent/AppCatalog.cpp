@@ -70,11 +70,17 @@ QByteArray appIconPng(const QString &id, int size, QString *error) {
 }
 
 void useDeskIconTheme() {
-    const QString kdeglobals =
-        QStandardPaths::locate(QStandardPaths::GenericConfigLocation, QStringLiteral("kdeglobals"));
-    const QString theme = QSettings(kdeglobals, QSettings::IniFormat)
-                              .value(QStringLiteral("Icons/Theme"), QStringLiteral("breeze"))
-                              .toString();
+    // Every one, the user's first, as KDE does: Plasma keeps a global theme's icons in a later one.
+    const QStringList files = QStandardPaths::locateAll(QStandardPaths::GenericConfigLocation,
+                                                        QStringLiteral("kdeglobals"));
+    QString theme;
+    for (const QString &kdeglobals : files) {
+        theme = QSettings(kdeglobals, QSettings::IniFormat)
+                    .value(QStringLiteral("Icons/Theme"))
+                    .toString();
+        if (!theme.isEmpty()) break;
+    }
+    if (theme.isEmpty()) theme = QStringLiteral("breeze");
     // The offscreen platform's theme names no icon directories either; these are the XDG ones a
     // desk's own platform theme would give.
     QStringList paths;

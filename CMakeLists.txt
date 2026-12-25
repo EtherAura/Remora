@@ -531,6 +531,10 @@ target_link_libraries(test_hostagent PRIVATE remora_core Qt6::Test)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(test_hostagent PRIVATE src/hostagent/DeskLayout.cpp)
     target_compile_definitions(test_hostagent PRIVATE REMORA_TEST_DESK_LAYOUT)
+    # The desk's icon theme, read from kdeglobals files the test writes.
+    target_sources(test_hostagent PRIVATE src/hostagent/AppCatalog.cpp)
+    target_link_libraries(test_hostagent PRIVATE Qt6::Gui)
+    target_compile_definitions(test_hostagent PRIVATE REMORA_TEST_APP_CATALOG)
     # The session's sound, against a stand-in pactl. It is encoded with Opus, so only where that is.
     pkg_check_modules(REMORA_TEST_OPUS QUIET IMPORTED_TARGET opus)
     if(REMORA_TEST_OPUS_FOUND)

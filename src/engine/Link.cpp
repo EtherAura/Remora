@@ -31,6 +31,7 @@
 #include <openssl/x509.h>
 
 #include "core/MirrorProto.h"
+#include "engine/Engine.h"
 #include "engine/MirrorRegistry.h"
 
 namespace remora::link {
@@ -380,11 +381,18 @@ void spliceAmendingRequest(QIODevice *phone, QIODevice *agent, QObject *owner, Q
 
 // --- server ------------------------------------------------------------------------------------
 
+bool cachedForwardMatches(Spawner &sp, const QString &target, quint16 port) {
+    const auto list = sp.runTimed(mirror::adbForwardListArgv(QStringLiteral("adb")), 3000);
+    return list.rc == 0 && mirror::mirrorForwardPorts(list.out, target).contains(port);
+}
+
 LinkServer::LinkServer(SourceProvider sources, QObject *parent)
     : QObject(parent), sources_(std::move(sources)) {}
 
 LinkServer::~LinkServer() {
+    RealSpawner sp;
     for (auto it = forwards_.cbegin(); it != forwards_.cend(); ++it) {
+        if (!cachedForwardMatches(sp, it.key(), it->port)) continue;
         QProcess p;
         const QStringList argv = mirror::adbAgentTunnelArgv(QStringLiteral("adb"), it.key(),
                                                             it->port, true);
@@ -536,11 +544,11 @@ void LinkServer::connectSource(QSslSocket *sock, const QString &sourceId, const 
         const QString adb = sources_.adbTarget(*profile, &error);
         if (adb.isEmpty()) return refuse(sock, error);
         auto *tcp = new QTcpSocket(sock);
-        // A guest restart drops adb's listener even when the profile comes back on the
-        // same address. Rebuild a dead cached forward once, before sending any data.
+        // A cached listener can disappear after the check. Rebuild it once before sending data.
         // Windows may report a timeout instead of refusing the loopback connection.
-        for (bool cached = forwards_.contains(adb); ; cached = false) {
-            const auto port = forwardFor(adb, &error);
+        for (;;) {
+            bool cached;
+            const auto port = forwardFor(adb, &cached, &error);
             if (!port) return refuse(sock, error);
             tcp->connectToHost(QHostAddress::LocalHost, *port);
             if (tcp->waitForConnected(cached ? 500 : 3000)) break;
@@ -571,8 +579,14 @@ void LinkServer::connectSource(QSslSocket *sock, const QString &sourceId, const 
     splice(sock, target, sock);
 }
 
-std::optional<quint16> LinkServer::forwardFor(const QString &target, QString *error) {
-    if (const auto it = forwards_.constFind(target); it != forwards_.constEnd()) return it->port;
+std::optional<quint16> LinkServer::forwardFor(const QString &target, bool *cached, QString *error) {
+    *cached = false;
+    if (auto it = forwards_.find(target); it != forwards_.end()) {
+        RealSpawner sp;
+        *cached = cachedForwardMatches(sp, target, it->port);
+        if (*cached) return it->port;
+        forwards_.erase(it);  // release the lock without touching another profile's listener
+    }
     for (quint16 p = mirror::kTunnelPortFirst; p <= mirror::kTunnelPortLast; ++p) {
         auto lock = std::make_shared<QLockFile>(mirrorTunnelLockPath(p));
         lock->setStaleLockTime(0);

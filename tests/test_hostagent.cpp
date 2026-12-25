@@ -28,6 +28,11 @@
 
 #include "hostagent/SessionAudio.h"
 #endif
+#ifdef REMORA_TEST_APP_CATALOG
+#include <QIcon>
+
+#include "hostagent/AppCatalog.h"
+#endif
 
 using namespace remora;
 
@@ -132,7 +137,7 @@ bool openSession(StandInKScreen &kscreenDoctor, hostagent::DeskLayout &desk) {
 }
 #endif
 
-#ifdef REMORA_TEST_SESSION_AUDIO
+#if defined(REMORA_TEST_SESSION_AUDIO) || defined(REMORA_TEST_APP_CATALOG)
 // Puts an environment variable back when the scope ends; one that was unset is unset again.
 auto restoresVariable(const char *name) {
     return qScopeGuard([name, wasSet = qEnvironmentVariableIsSet(name), value = qgetenv(name)] {
@@ -142,7 +147,9 @@ auto restoresVariable(const char *name) {
             qunsetenv(name);
     });
 }
+#endif
 
+#ifdef REMORA_TEST_SESSION_AUDIO
 // A stand-in pactl that announces a new stream, number 41, for each line written to its
 // `subscribe`: in English in the C locale, translated in any other. As with the kscreen-doctor
 // above it is the only program on PATH, so a real sound server is never asked for anything.
@@ -870,6 +877,61 @@ private slots:
         QCOMPARE(settled.count(), 1);
         QCOMPARE(kscreenDoctor.looks() - snapshotLooks, 21);
         QCOMPARE(kscreenDoctor.applied(), applied);
+    }
+#endif
+
+#ifdef REMORA_TEST_APP_CATALOG
+    void takesTheFirstIconThemeNamed_data() {
+        // The user's kdeglobals, then the later directories' in order; a null one is not there.
+        QTest::addColumn<QByteArrayList>("files");
+        QTest::addColumn<QString>("theme");
+        const QByteArray none, noIcons = "[General]\nColorScheme=BreezeDark\n",
+                               empty = "[Icons]\nTheme=\n", oxygen = "[Icons]\nTheme=oxygen\n",
+                               dark = "[Icons]\nTheme=breeze-dark\n";
+        const QString breeze = QStringLiteral("breeze"), breezeDark = QStringLiteral("breeze-dark");
+        QTest::newRow("user-names-none") << QByteArrayList{noIcons, dark} << breezeDark;
+        QTest::newRow("both-name-one") << QByteArrayList{oxygen, dark} << QStringLiteral("oxygen");
+        QTest::newRow("user-names-an-empty-one") << QByteArrayList{empty, dark} << breezeDark;
+        QTest::newRow("no-files") << QByteArrayList{} << breeze;
+        QTest::newRow("no-file-names-one") << QByteArrayList{empty, noIcons} << breeze;
+        QTest::newRow("only-the-third-names-one")
+            << QByteArrayList{none, noIcons, dark} << breezeDark;
+    }
+
+    // Plasma keeps the icon theme of a global theme in a later kdeglobals than the user's own.
+    void takesTheFirstIconThemeNamed() {
+        QFETCH(QByteArrayList, files);
+        QFETCH(QString, theme);
+        const auto restoreHome = restoresVariable("XDG_CONFIG_HOME");
+        const auto restoreDirs = restoresVariable("XDG_CONFIG_DIRS");
+        const auto restoreIcons = qScopeGuard(
+            [name = QIcon::themeName(), fallback = QIcon::fallbackThemeName(),
+             paths = QIcon::themeSearchPaths(), fallbackPaths = QIcon::fallbackSearchPaths()] {
+                QIcon::setThemeSearchPaths(paths);
+                QIcon::setFallbackSearchPaths(fallbackPaths);
+                QIcon::setThemeName(name);
+                QIcon::setFallbackThemeName(fallback);
+            });
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QStringList dirs;
+        for (int i = 0; i < 3; ++i) {
+            dirs << root.filePath(QString::number(i));
+            QVERIFY(QDir().mkpath(dirs.last()));
+            const QByteArray content = files.value(i);
+            if (content.isNull()) continue;
+            QFile f(dirs.last() + QStringLiteral("/kdeglobals"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(content), content.size());
+        }
+        qputenv("XDG_CONFIG_HOME", dirs.takeFirst().toLocal8Bit());
+        qputenv("XDG_CONFIG_DIRS", dirs.join(QLatin1Char(':')).toLocal8Bit());
+
+        // Not the name an earlier row left behind.
+        QIcon::setThemeName(QStringLiteral("left-over"));
+        QCOMPARE(QIcon::themeName(), QStringLiteral("left-over"));
+        hostagent::useDeskIconTheme();
+        QCOMPARE(QIcon::themeName(), theme);
     }
 #endif
 
