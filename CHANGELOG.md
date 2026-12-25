@@ -20,6 +20,7 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Auto-sleep no longer pauses a device in use after its IP address or port changes.
 - After a failed or interrupted start, `remora status` no longer says the device is down
   when a Docker or SSH error prevents it from checking.
 - Connect no longer hangs if Docker or SSH stalls while Remora checks for a previous

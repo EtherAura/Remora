@@ -25,10 +25,15 @@ AutoSleepTick runAutoSleepTick(SelfImageWatch &self, AutoSleepState &st, const A
         st.episode.reset();
         return AutoSleepTick::Disabled;
     }
-    // Cached once found; macvlan auto-IP re-resolves after a miss.
-    if (st.target.isEmpty()) st.target = ops.resolveTarget();
-    if (st.target.isEmpty()) return AutoSleepTick::NoTarget;  // container gone; retry next tick
-    if (ops.mirrorClients(st.target) > 0) {
+    // A redeploy can change the address or port. A missed lookup says nothing about the
+    // last target's idle stretch, so leave it intact.
+    const QString target = ops.resolveTarget();
+    if (target.isEmpty()) return AutoSleepTick::NoTarget;
+    if (target != st.target) {
+        st.target = target;
+        st.episode.reset();
+    }
+    if (ops.mirrorClients(target) > 0) {
         st.episode.reset();
         return AutoSleepTick::ClientAttached;
     }
@@ -36,7 +41,7 @@ AutoSleepTick runAutoSleepTick(SelfImageWatch &self, AutoSleepState &st, const A
     ops.say(QStringLiteral("no client for %1s — freezing '%2'")
                 .arg(QString::number(st.episode.idleSec), ops.instance));
     ops.freeze();
-    st.episode.markAttempted();  // even on failure; a client reset re-arms
+    st.episode.markAttempted();  // even on failure
     return AutoSleepTick::Froze;
 }
 

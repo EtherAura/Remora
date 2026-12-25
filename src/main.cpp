@@ -905,6 +905,7 @@ static int cmdAutoSleep(const QStringList &a) {
                                "is not restarted automatically\n";
 #endif
     constexpr int kPollSec = 30;
+    constexpr int kTargetTimeoutMs = 10000;  // a stalled Docker or SSH must not stop future polls
     // Re-read by ops.autoSleepMinutes on every tick and used by the rest of that tick.
     RemoraConfig cfg;
     AutoSleepOps ops;
@@ -913,7 +914,10 @@ static int cmdAutoSleep(const QStringList &a) {
         cfg = loadInstance(path, inst);
         return cfg.advanced.autoSleepMinutes;
     };
-    ops.resolveTarget = [&] { return resolveAdbTarget(sp, makeContext(cfg, inferBackend(cfg))); };
+    ops.resolveTarget = [&] {
+        return resolveAdbTarget(sp, makeContext(cfg, inferBackend(cfg)), nullptr, {},
+                                kTargetTimeoutMs);
+    };
     ops.mirrorClients = [&](const QString &target) { return countMirrorClients(sp, target); };
     ops.freeze = [&] {
         return sleepRun(inferBackend(cfg), cfg, sink, sp, std::nullopt, inst);

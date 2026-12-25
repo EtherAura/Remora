@@ -4,6 +4,7 @@
 #include <QtTest>
 
 #include <cmath>
+#include <memory>
 
 #include "core/CapturePath.h"
 #include "core/DesktopEntries.h"
@@ -143,13 +144,16 @@ auto restoresVariable(const char *name) {
 // A stand-in pactl that announces a new stream, number 41, for each line written to its
 // `subscribe`: in English in the C locale, translated in any other. As with the kscreen-doctor
 // above it is the only program on PATH, so a real sound server is never asked for anything.
+// Every call is logged as one line, whatever comes of it.
 class StandInPactl {
 public:
-    bool install() {
+    // Shell for what load-module does, once it is logged.
+    bool install(const QByteArray &onLoad = "echo 7001") {
         const QByteArray script = R"(#!/bin/sh
 dir=${0%/*}
+printf '%s\n' "$*" >> "$dir/calls"
 case "$*" in
-load-module\ *) echo 7001 ;;
+load-module\ *) )" + onLoad + R"( ;;
 '-f json list sink-inputs')
     while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$dir/streams.json" ;;
 move-sink-input\ *)
@@ -168,13 +172,17 @@ subscribe)
 *) exit 1 ;;
 esac
 )";
-        const QString program = dir_.filePath(QStringLiteral("pactl"));
-        if (!dir_.isValid() || !write(program, script) ||
-            !QFile::setPermissions(program, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
-                                                QFileDevice::ExeOwner))
+        if (!dir_.isValid() || !write(program(), script) ||
+            !QFile::setPermissions(program(), QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                  QFileDevice::ExeOwner))
             return false;
         qputenv("PATH", dir_.path().toLocal8Bit());
-        return QStandardPaths::findExecutable(QStringLiteral("pactl")) == program;
+        return QStandardPaths::findExecutable(QStringLiteral("pactl")) == program();
+    }
+    // Before any call this leaves an empty directory, still the only one on PATH.
+    bool remove() {
+        return QFile::remove(program()) &&
+               QStandardPaths::findExecutable(QStringLiteral("pactl")).isEmpty();
     }
     // What `list sink-inputs` prints from now on.
     bool lists(const QByteArray &json) {
@@ -189,8 +197,24 @@ esac
     QStringList moves() const { return logged(QStringLiteral("moves")); }
     // The server each `subscribe` was pointed at.
     QStringList servers() const { return logged(QStringLiteral("servers")); }
+    // The arguments of every call so far, oldest first. Empty lines count: one is what an argument
+    // that ends in a newline leaves behind.
+    QStringList calls() const {
+        QFile f(dir_.filePath(QStringLiteral("calls")));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+        lines.removeLast();  // what follows the last line's end
+        return lines;
+    }
+    // The same without `subscribe`, which runs beside the others and logs in its own time.
+    QStringList callsButSubscribe() const {
+        QStringList lines = calls();
+        lines.removeAll(QStringLiteral("subscribe"));
+        return lines;
+    }
 
 private:
+    QString program() const { return dir_.filePath(QStringLiteral("pactl")); }
     QStringList logged(const QString &name) const {
         QFile f(dir_.filePath(name));
         if (!f.open(QIODevice::ReadOnly)) return {};
@@ -202,6 +226,13 @@ private:
     }
     QTemporaryDir dir_;
 };
+
+// The call that loads the sink of this process's session 7.
+QString loadOfSession7() {
+    return QStringLiteral("load-module module-null-sink sink_name=remora-phone-%1-7 "
+                          "sink_properties=device.description=Remora-phone-7")
+        .arg(QCoreApplication::applicationPid());
+}
 
 // A stream of process `pid`, as `list sink-inputs` prints it; headed for `target` if one is given.
 QByteArray streamOf(qint64 pid, int index, const QString &target = {}) {
@@ -858,6 +889,58 @@ private slots:
         audio.setProcesses({self});
         audio.setProcesses({self});
         QCOMPARE(pactl.moves(), QStringList(3, move));
+    }
+
+    // The sink goes with the session: left loaded, it would stay on the desk and keep the app's
+    // sound.
+    void unloadsItsSinkWhenTheSessionEnds() {
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install());
+
+        auto audio = std::make_unique<hostagent::SessionAudio>(7, 128000);
+        QString error;
+        QVERIFY2(audio->openSink(&error), qPrintable(error));
+        const auto processes = audio->findChildren<QProcess *>();
+        QCOMPARE(processes.size(), 1);
+        QTRY_COMPARE(processes.first()->state(), QProcess::Running);
+        QCOMPARE(processes.first()->arguments(), QStringList{QStringLiteral("subscribe")});
+        QCOMPARE(pactl.callsButSubscribe(), QStringList{loadOfSession7()});
+
+        audio.reset();
+        QCOMPARE(pactl.callsButSubscribe(),
+                 (QStringList{loadOfSession7(), QStringLiteral("unload-module 7001")}));
+    }
+
+    void leavesNothingWhenTheSinkDoesNotLoad_data() {
+        QTest::addColumn<QByteArray>("onLoad");
+        QTest::addColumn<bool>("installed");
+        QTest::newRow("refused") << QByteArray("exit 1") << true;
+        QTest::newRow("refused-after-an-index") << QByteArray("echo 7001; exit 1") << true;
+        QTest::newRow("no-pactl") << QByteArray("exit 1") << false;
+    }
+
+    // Without a sink there is nothing to listen for, to move a stream to or to unload; an index
+    // printed by a load that failed may be another module's.
+    void leavesNothingWhenTheSinkDoesNotLoad() {
+        QFETCH(QByteArray, onLoad);
+        QFETCH(bool, installed);
+        const auto restorePath = restoresVariable("PATH");
+        StandInPactl pactl;
+        QVERIFY(pactl.install(onLoad));
+        if (!installed) QVERIFY(pactl.remove());
+
+        auto audio = std::make_unique<hostagent::SessionAudio>(7, 128000);
+        QString error;
+        QVERIFY(!audio->openSink(&error));
+        QVERIFY(!error.isEmpty());
+        // Asked of the object and not only of the log below, which a `subscribe` that was just
+        // started may not have reached yet.
+        QCOMPARE(audio->findChildren<QProcess *>().size(), 0);
+
+        audio->setProcesses({int(QCoreApplication::applicationPid())});
+        audio.reset();
+        QCOMPARE(pactl.calls(), installed ? QStringList{loadOfSession7()} : QStringList{});
     }
 #endif
 

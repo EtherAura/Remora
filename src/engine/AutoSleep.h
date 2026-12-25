@@ -12,9 +12,9 @@ namespace remora {
 // whether this episode's one freeze has been attempted. runAutoSleepTick drives it once per poll.
 struct AutoSleepEpisode {
     int idleSec = 0;
-    bool slept = false;  // one freeze per idle episode — a returning client re-arms
+    bool slept = false;  // one freeze attempt per idle episode
 
-    // Auto-sleep disabled, or a client is attached: the episode starts over.
+    // Disabling auto-sleep, changing targets or attaching a client starts the episode over.
     void reset() {
         idleSec = 0;
         slept = false;
@@ -37,7 +37,7 @@ struct AutoSleepEpisode {
 // restart) begins from the default, so its idle count starts over.
 struct AutoSleepState {
     AutoSleepEpisode episode;
-    QString target;       // the adb target once found; empty = resolve it on the next tick
+    QString target;       // last known adb target, retained across missed lookups
     int selfExecErr = 0;  // the exec failure last reported, so each one is said once
 };
 
@@ -45,7 +45,7 @@ struct AutoSleepOps {
     QString instance;  // the profile's name, for the log
     // The profile's auto_sleep_minutes, re-read every tick; unset or <= 0 is off.
     std::function<std::optional<int>()> autoSleepMinutes;
-    std::function<QString()> resolveTarget;  // empty when there is no container
+    std::function<QString()> resolveTarget;  // every enabled tick; empty if unknown
     std::function<int(const QString &target)> mirrorClients;
     std::function<bool()> freeze;              // reports its own failure
     std::function<void(const QString &)> say;  // the watcher's log

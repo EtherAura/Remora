@@ -1470,14 +1470,14 @@ static QString inspectedIpv4(const ProcResult &reply) {
     return addr;
 }
 
-QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const LineSink &log) {
+QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err, const LineSink &log,
+                         int timeoutMs) {
     if (!ctx.rc.target.isEmpty()) return ctx.rc.target;
-    const ProcResult ip = sp.run(
-        dockerHostArgv(ctx.guest,
-                       QStringLiteral("docker inspect -f '{{range .NetworkSettings.Networks}}"
-                                      "{{.IPAddress}}{{end}}' %1")
-                           .arg(ctx.rc.containerName)),
-        {}, log);
+    const QStringList argv = dockerHostArgv(
+        ctx.guest, QStringLiteral("docker inspect -f '{{range .NetworkSettings.Networks}}"
+                                  "{{.IPAddress}}{{end}}' %1")
+                       .arg(ctx.rc.containerName));
+    const ProcResult ip = timeoutMs > 0 ? sp.runTimed(argv, timeoutMs, log) : sp.run(argv, {}, log);
     const QString addr = inspectedIpv4(ip);
     if (addr.isEmpty()) {
         if (err)

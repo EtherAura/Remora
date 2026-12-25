@@ -393,9 +393,9 @@ bool containerDevicesStale(const QStringList &devices, const ResolvedConfig &rc)
 // The live adb target for a context. A pinned macvlan IP and every bridge target resolve
 // statically (rc.target); only macvlan-with-auto-IP costs a round trip — one docker-inspect on the
 // docker host for the address IPAM assigned at provision. Empty return = discovery failed (err
-// says why). Shared by doConnect, appMenuSync and the shell/logcat/prop CLI passthroughs.
+// says why). A positive timeoutMs bounds that round trip; by default there is no deadline.
 QString resolveAdbTarget(Spawner &sp, const RunContext &ctx, QString *err = nullptr,
-                         const LineSink &log = {});
+                         const LineSink &log = {}, int timeoutMs = 0);
 
 // Local mirror clients currently attached to a target — mirror, splash, PIP, app windows and
 // desktop sessions alike, by the registry (Spawner::mirrors). The auto-sleep idle signal:

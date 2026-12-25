@@ -5129,6 +5129,17 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
             QVERIFY(sp.calls.first().startsWith(backend == Backend::Bare ? "sh -c " : "ssh "));
         }
         if (target.isEmpty()) QVERIFY(err.contains(QStringLiteral("macvlan IP")));
+        QVERIFY(sp.timedCallsMs.isEmpty());
+
+        // Auto-sleep bounds the same inspect, local or remote. Even a complete address
+        // printed before a timeout (rc 124) must still be a miss.
+        FakeSpawner watcher;
+        watcher.addressInspectResult = reply;
+        constexpr int timeoutMs = 10000;
+        QCOMPARE(resolveAdbTarget(watcher, ctx, nullptr, {}, timeoutMs),
+                 fallback ? ctx.rc.target : target);
+        QCOMPARE(watcher.calls, sp.calls);
+        QCOMPARE(watcher.timedCallsMs, QList<int>(sp.calls.size(), timeoutMs));
         sp.calls.clear();
 
         // Only the fourth get-state succeeds, on the direct address or the next localhost try.
@@ -15874,6 +15885,81 @@ esac
         QVERIFY(!ep.idle(30, 5));
     }
 
+    void autoSleepFollowsChangedTarget_data() {
+        QTest::addColumn<QString>("a");
+        QTest::addColumn<QString>("b");
+        QTest::newRow("address") << QStringLiteral("192.0.2.7:5556")
+                                 << QStringLiteral("192.0.2.8:5556");
+        QTest::newRow("published port") << QStringLiteral("192.0.2.7:5555")
+                                        << QStringLiteral("192.0.2.7:55550");
+    }
+    void autoSleepFollowsChangedTarget() {
+        QFETCH(QString, a);
+        QFETCH(QString, b);
+        SelfImageWatch self;
+        AutoSleepState st;
+        FakeSpawner sp;
+        AutoSleepEpisode atCount;
+        QStringList counted, attempts;
+        AutoSleepOps ops;
+        ops.autoSleepMinutes = [] { return 1; };
+        ops.mirrorClients = [&](const QString &target) {
+            counted << target;
+            atCount = st.episode;
+            return countMirrorClients(sp, target);
+        };
+        ops.freeze = [&] {
+            attempts << st.target;
+            return st.target != a;  // the attempt on A fails
+        };
+        ops.say = [](const QString &) {};
+        const auto tick = [&](const QString &answer, AutoSleepTick expected, int idleSec) {
+            const QString last = st.target;
+            ops.resolveTarget = [answer] { return answer; };
+            counted.clear();
+            QCOMPARE(runAutoSleepTick(self, st, ops, 30), expected);
+            QCOMPARE(st.target, answer.isEmpty() ? last : answer);
+            QCOMPARE(counted, answer.isEmpty() ? QStringList{} : QStringList{answer});
+            QCOMPARE(st.episode.idleSec, idleSec);
+        };
+
+        // At A's one-minute threshold the window is on B.
+        tick(a, AutoSleepTick::Waiting, 30);
+        sp.mirrorSnapshots = {{mirrorAt(111, b, QStringLiteral("B"))}};
+        tick(b, AutoSleepTick::ClientAttached, 0);
+        QCOMPARE(atCount.idleSec, 0);
+        QVERIFY(attempts.isEmpty());
+
+        // B neither inherits A's idle time nor stays awake for a window left on A.
+        tick(a, AutoSleepTick::Waiting, 30);
+        sp.mirrorSnapshots = {{mirrorAt(222, a, QStringLiteral("A"))}};
+        tick(b, AutoSleepTick::Waiting, 30);
+        tick(b, AutoSleepTick::Froze, 60);
+        QCOMPARE(attempts, QStringList{b});
+        tick(a, AutoSleepTick::ClientAttached, 0);  // still follows a client after an attempt
+        QVERIFY(!atCount.slept);
+        sp.mirrorSnapshots.clear();
+
+        // A miss preserves both a partial minute and a failed attempt on the same target.
+        tick(a, AutoSleepTick::Waiting, 30);
+        tick({}, AutoSleepTick::NoTarget, 30);
+        tick(a, AutoSleepTick::Froze, 60);
+        tick(a, AutoSleepTick::Waiting, 90);
+        tick({}, AutoSleepTick::NoTarget, 90);
+        QVERIFY(st.episode.slept);
+        tick(a, AutoSleepTick::Waiting, 120);
+        QCOMPARE(attempts, (QStringList{b, a}));
+
+        // Recovery to B instead re-arms the freeze before counting B's clients.
+        tick({}, AutoSleepTick::NoTarget, 120);
+        tick(b, AutoSleepTick::Waiting, 30);
+        QCOMPARE(atCount.idleSec, 0);
+        QVERIFY(!atCount.slept);
+        tick(b, AutoSleepTick::Froze, 60);
+        tick(b, AutoSleepTick::Waiting, 90);
+        QCOMPARE(attempts, (QStringList{b, a, b}));
+    }
+
 #ifdef Q_OS_LINUX
     // The blocking case: the running binary was renamed to a backup BEFORE the watcher started,
     // and the replacement is already at the original path. The executing-image link names the
@@ -16288,21 +16374,25 @@ esac
         FakeIdleHost host;
         AutoSleepState st;
         const QString refused = QStringLiteral("could not start the replaced");
+        const QStringList poll{"profile", "resolve", "clients"};
 
         log.nextErr = EACCES;
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
-        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
+        QCOMPARE(host.take(), poll);
         QCOMPARE(host.said.filter(refused).size(), 1);
         QVERIFY(host.said.value(0).contains(inst));
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Froze);
-        QCOMPARE(host.take(), (QStringList{"profile", "clients", "freeze"}));
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients", "freeze"}));
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), poll);
         QCOMPARE(host.said.filter(refused).size(), 1);
         QCOMPARE(log.calls.size(), 3);  // tried at every tick
 
         log.nextErr = ENOEXEC;  // a different reason is worth a line of its own
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), poll);
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), poll);
         QCOMPARE(host.said.filter(refused).size(), 2);
         QCOMPARE(log.calls.size(), 5);
 
@@ -16311,14 +16401,15 @@ esac
         QVERIFY(QFile::rename(bak, inst));
         QVERIFY(pointSelfLink(link, inst));
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), poll);
         QCOMPARE(log.calls.size(), 5);
         QCOMPARE(st.selfExecErr, 0);
         QVERIFY(QFile::rename(inst, bak));
         QVERIFY(QFile::rename(next, inst));
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Waiting);
+        QCOMPARE(host.take(), poll);
         QCOMPARE(host.said.filter(refused).size(), 3);
 
-        host.take();
         log.nextErr = 0;  // the repair: the same, unchanged file is started
         QCOMPARE(runAutoSleepTick(self, st, host.ops(), 30), AutoSleepTick::Restarted);
         QVERIFY(host.take().isEmpty());
@@ -16373,19 +16464,19 @@ esac
             QCOMPARE(st.episode.idleSec, 0);
         }
 
-        // Found: kept from then on, and the freeze comes at the threshold.
+        // The same target on consecutive lookups: freeze at the threshold.
         host.found = target;
         QCOMPARE(tick(), AutoSleepTick::Waiting);
         QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
         QVERIFY(host.said.isEmpty());
         QCOMPARE(tick(), AutoSleepTick::Froze);
-        QCOMPARE(host.take(), (QStringList{"profile", "clients", "freeze"}));
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients", "freeze"}));
         QCOMPARE(host.said, (QStringList{"no client for 60s — freezing 'My phone'"}));
 
         // Never twice in one idle stretch.
         for (int i = 0; i < 3; ++i) {
             QCOMPARE(tick(), AutoSleepTick::Waiting);
-            QCOMPARE(host.take(), (QStringList{"profile", "clients"}));
+            QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients"}));
         }
 
         // A client re-arms it.
@@ -16405,7 +16496,11 @@ esac
         QCOMPARE(host.said.size(), 2);
 
         for (const QString &asked : std::as_const(host.countedOn)) QCOMPARE(asked, target);
-        QCOMPARE(host.take().count(QStringLiteral("resolve")), 0);
+        QCOMPARE(host.take(), (QStringList{"profile", "resolve", "clients",
+                                           "profile", "resolve", "clients",
+                                           "profile",
+                                           "profile", "resolve", "clients",
+                                           "profile", "resolve", "clients", "freeze"}));
         QVERIFY(log.calls.isEmpty());
     }
 
