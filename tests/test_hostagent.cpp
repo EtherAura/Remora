@@ -67,6 +67,10 @@ class StandInKScreen {
 public:
     static constexpr auto kPrintLayout =
         R"(while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$dir/layout.json")";
+    // An apply that takes: what listsOnceApplied() was given is listed from then on.
+    static constexpr auto kTakeLayout =
+        R"(while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done)"
+        R"( < "$dir/next.json" > "$dir/layout.json")";
 
     // Shell for what -j does, and for what an apply does once it is logged.
     bool install(const QByteArray &onQuery = kPrintLayout, const QByteArray &onApply = "exit 0") {
@@ -85,6 +89,9 @@ public:
                QStandardPaths::findExecutable(QStringLiteral("kscreen-doctor")).isEmpty();
     }
     bool lists(const QByteArray &json) { return write(dir_.filePath(QStringLiteral("layout.json")), json); }
+    bool listsOnceApplied(const QByteArray &json) {
+        return write(dir_.filePath(QStringLiteral("next.json")), json);
+    }
     // Every apply so far, oldest first.
     QStringList applied() const {
         QFile f(dir_.filePath(QStringLiteral("applied")));
@@ -350,6 +357,58 @@ private slots:
     }
 
 #ifdef REMORA_TEST_DESK_LAYOUT
+    // KWin lists the new output a moment after the session asks for it: nothing is applied or
+    // reported until then, and settled only comes from a look that shows the repair took. The
+    // session places its input by that look.
+    void repairWaitsForTheOutputAndAppliesOnce() {
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        const QString ours = QStringLiteral("Virtual-remora-1");
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install(StandInKScreen::kPrintLayout, StandInKScreen::kTakeLayout));
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        hostagent::DeskLayout desk;
+        QString error;
+        QVERIFY2(desk.snapshot(&error), qPrintable(error));
+        QCOMPARE(desk.primaryOutput(), QStringLiteral("HDMI-A-1"));
+        QVERIFY(!desk.geometryOf(ours));
+
+        QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+        // An apply this early, even one with no arguments, has no layout to take and fails.
+        desk.repair({{ours, 2.625}});
+        QCOMPARE(settled.count(), 0);
+        QCOMPARE(kscreenDoctor.applied(), QStringList{});
+
+        QVERIFY(kscreenDoctor.listsOnceApplied(kscreen(true, 4314, 3, 2, 2.625)));
+        QVERIFY(kscreenDoctor.lists(kscreen(true)));
+        settled.wait();
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(settled.first(), (QVariantList{true, QString()}));
+        QCOMPARE(kscreenDoctor.applied(),
+                 QStringList{QStringLiteral("output.DP-1.priority.2 "
+                                            "output.Virtual-remora-1.position.4314,0 "
+                                            "output.Virtual-remora-1.priority.3 "
+                                            "output.Virtual-remora-1.scale.2.625")});
+        QCOMPARE(desk.geometryOf(ours).value_or(QRect()), QRect(4314, 0, 412, 915));
+    }
+
+    // KWin put the output where it was last time: settled before repair returns, nothing applied.
+    void repairOfASettledDeskAppliesNothing() {
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        hostagent::DeskLayout desk;
+        QString error;
+        QVERIFY2(desk.snapshot(&error), qPrintable(error));
+
+        QVERIFY(kscreenDoctor.lists(kscreen(true, 4314, 3, 2, 2.625)));
+        QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+        desk.repair({{QStringLiteral("Virtual-remora-1"), 2.625}});
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(settled.first(), (QVariantList{true, QString()}));
+        QCOMPARE(kscreenDoctor.applied(), QStringList{});
+    }
+
     // The session ends with the desk in place, the user moves a monitor, and the agent stops: the
     // monitor stays where the user put it.
     void restoreForgetsADeskThatIsBack() {
@@ -466,6 +525,87 @@ private slots:
         // The stand-in still lists the monitor as moved, so a snapshot left over would show here.
         desk.restore();
         QCOMPARE(kscreenDoctor.applied(), QStringList{kMoveBack});
+    }
+
+    void snapshotSaysWhyItFailed_data() {
+        QTest::addColumn<QByteArray>("onQuery");
+        QTest::addColumn<bool>("installed");
+        QTest::addColumn<QString>("reason");
+        const QByteArray print = StandInKScreen::kPrintLayout;
+        QTest::newRow("killed") << QByteArray("kill -KILL $$") << true
+                                << QStringLiteral("it crashed");
+        QTest::newRow("killed-after-a-message")
+            << QByteArray("echo 'no backend' >&2\nkill -KILL $$") << true
+            << QStringLiteral("it crashed");
+        QTest::newRow("exits-3") << QByteArray("exit 3") << true << QStringLiteral("exit code 3");
+        QTest::newRow("exits-3-with-a-blank-message")
+            << QByteArray("echo ' ' >&2\nexit 3") << true << QStringLiteral("exit code 3");
+        QTest::newRow("exits-3-with-a-message") << QByteArray("echo 'no backend' >&2\nexit 3")
+                                                << true << QStringLiteral("no backend");
+        QTest::newRow("exits-3-with-a-layout")
+            << print + "\nexit 3" << true << QStringLiteral("exit code 3");
+        QTest::newRow("prints-nothing")
+            << QByteArray("exit 0") << true << QStringLiteral("it printed nothing");
+        QTest::newRow("not-installed") << print << false << QStringLiteral("not installed");
+    }
+
+    // The phone shows this text when its session is refused, so it always carries a reason.
+    void snapshotSaysWhyItFailed() {
+        QFETCH(QByteArray, onQuery);
+        QFETCH(bool, installed);
+        QFETCH(QString, reason);
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install(onQuery));
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        QVERIFY(installed || kscreenDoctor.remove());
+        hostagent::DeskLayout desk;
+        QString error;
+        QVERIFY(!desk.snapshot(&error));
+        QCOMPARE(error, QStringLiteral("kscreen-doctor -j failed: ") + reason);
+    }
+
+    void repairSaysWhyTheApplyFailed_data() {
+        QTest::addColumn<QByteArray>("onQuery");
+        QTest::addColumn<QByteArray>("onApply");
+        QTest::addColumn<QString>("reason");
+        const QByteArray print = StandInKScreen::kPrintLayout;
+        QTest::newRow("exits-3") << print << QByteArray("exit 3") << QStringLiteral("exit code 3");
+        QTest::newRow("exits-3-with-a-message") << print << QByteArray("echo 'no backend' >&2\nexit 3")
+                                                << QStringLiteral("no backend");
+        QTest::newRow("killed") << print << QByteArray("kill -KILL $$")
+                                << QStringLiteral("it crashed");
+        // Answers -j, and cannot be started again after that.
+        QTest::newRow("not-installed")
+            << print + "\nprintf '#!%s/none\\n' \"$dir\" > \"$0\"; exit 0" << QByteArray("exit 0")
+            << QStringLiteral("not installed");
+    }
+
+    void repairSaysWhyTheApplyFailed() {
+        QFETCH(QByteArray, onQuery);
+        QFETCH(QByteArray, onApply);
+        QFETCH(QString, reason);
+        const auto restorePath = qScopeGuard([path = qgetenv("PATH")] { qputenv("PATH", path); });
+        StandInKScreen kscreenDoctor;
+        QVERIFY(kscreenDoctor.install());
+        QVERIFY(kscreenDoctor.lists(kscreen(false)));
+        hostagent::DeskLayout desk;
+        QString error;
+        QVERIFY2(desk.snapshot(&error), qPrintable(error));
+
+        QVERIFY(kscreenDoctor.install(onQuery, onApply));
+        QVERIFY(kscreenDoctor.lists(kscreen(true)));
+        QSignalSpy settled(&desk, &hostagent::DeskLayout::settled);
+        desk.repair({{QStringLiteral("Virtual-remora-1"), 2.625}});
+        QCOMPARE(settled.count(), 1);
+        QCOMPARE(settled.first(),
+                 (QVariantList{false, QStringLiteral("kscreen-doctor output.DP-1.priority.2 "
+                                                     "output.Virtual-remora-1.position.4314,0 "
+                                                     "output.Virtual-remora-1.priority.3 "
+                                                     "output.Virtual-remora-1.scale.2.625 "
+                                                     "failed: ") + reason}));
+        // The failure ended the polling: no second report follows.
+        QVERIFY(!settled.wait(300));
     }
 #endif
 

@@ -31,6 +31,31 @@ Android 16 / 17 · Docker · Linux x86_64 · FreeBSD 15 amd64 · Windows (previe
 
 </div>
 
+## Windows preview
+
+**Linux is the supported platform; Windows is a preview.** Details: [Windows](docs/user/Windows.md).
+
+- **Needs:** 64-bit Windows 10 or 11, CPU virtualization enabled in the PC's firmware settings, the
+  Windows Hypervisor Platform (the installer turns it on if it is off, then asks for a restart),
+  the OpenSSH Client from Windows' optional features, and 6 GB of memory for Remora's Linux guest
+  while it runs. No WSL ([What the PC needs](docs/user/Windows.md#what-the-pc-needs)).
+- **Installer:** it is not code-signed, so Windows shows "Windows protected your PC" the first time.
+  Choose **More info**, then **Run anyway** ([Installing](docs/user/Windows.md#installing)).
+- **Works today, in virtual machines:** the published installer was run on clean Windows 10 and
+  Windows 11 virtual machines. From there Remora started its own Linux guest, downloaded the
+  ready-made Android 17 image, booted it, opened an Android app and connected the mirror window.
+
+Does not work yet, or is not proven:
+
+- Android 17 stopped during boot in an early Windows test, and the cause was never found. It has since booted in the Windows 10 and 11 virtual machines, but is not confirmed on a range of physical PCs. <!-- remora-kg46 -->
+- The Linux guest can still fail to start on some PCs. Remora then says at which step. <!-- remora-fnpv -->
+- Android draws and encodes video in software, so it is slower than on a Linux PC with a GPU. <!-- remora-1978 -->
+- Steady 1080p at 60 frames a second is not confirmed across PCs; one test PC holds 60 in a *Full* phone session. <!-- remora-1978.6 -->
+
+**If the start fails,** run `.\remora.exe guest diagnose` in PowerShell from the Remora install
+directory. Attach the file it writes, `%LOCALAPPDATA%\remora\guest\diagnose.txt`, to a
+[new issue](https://github.com/EtherAura/Remora/issues/new/choose).
+
 ## Quick start
 
 1. [Install Remora](docs/user/Installation.md) on Linux, FreeBSD 15 amd64, or Windows 10 or 11.

@@ -61,6 +61,10 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - Remora now stops before deployment if `proxy_type` is blank or unsupported, such as `Static` or
   `pac`. Before, the device started without the proxy and nothing said so. Use `proxy_type=static`
   with `proxy_host`, or `proxy_type=none`, or remove the key for Android's default.
+- When a phone session with this computer's apps was refused because `kscreen-doctor` could not
+  read the monitor layout, the phone could show an empty message, or one that broke off before the
+  reason. It now always says why: `kscreen-doctor` is not installed, gave no answer within
+  5 seconds, crashed, printed nothing, or stopped with an error message or exit code.
 
 ## [2026.12.7] - 2026-12-23
 

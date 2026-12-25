@@ -11,6 +11,17 @@ constexpr int kPollMs = 100;
 // lists within a few hundred milliseconds.
 constexpr int kMaxTries = 20;
 const QString kKScreenDoctor = QStringLiteral("kscreen-doctor");
+
+// Why a kscreen-doctor that was waited for failed. Never empty: the phone shows it as the reason
+// its session was refused.
+QString failureReason(QProcess &p) {
+    if (p.error() == QProcess::FailedToStart) return QStringLiteral("not installed");
+    // Still running, so the wait timed out; its exit status and code mean nothing yet.
+    if (p.state() != QProcess::NotRunning) return QStringLiteral("no answer within 5 seconds");
+    if (p.exitStatus() != QProcess::NormalExit) return QStringLiteral("it crashed");
+    const QString said = QString::fromLocal8Bit(p.readAllStandardError()).trimmed();
+    return said.isEmpty() ? QStringLiteral("exit code %1").arg(p.exitCode()) : said;
+}
 }  // namespace
 
 DeskLayout::DeskLayout(QObject *parent) : QObject(parent), poll_(new QTimer(this)) {
@@ -22,13 +33,12 @@ QByteArray DeskLayout::query(QString *error) {
     QProcess p;
     p.start(kKScreenDoctor, {QStringLiteral("-j")});
     if (!p.waitForFinished(5000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-        *error = QStringLiteral("kscreen-doctor -j failed: %1")
-                     .arg(p.error() == QProcess::FailedToStart
-                              ? QStringLiteral("not installed")
-                              : QString::fromLocal8Bit(p.readAllStandardError()).trimmed());
+        *error = QStringLiteral("kscreen-doctor -j failed: %1").arg(failureReason(p));
         return {};
     }
-    return p.readAllStandardOutput();
+    const QByteArray json = p.readAllStandardOutput();
+    if (json.isEmpty()) *error = QStringLiteral("kscreen-doctor -j failed: it printed nothing");
+    return json;
 }
 
 bool DeskLayout::apply(const QStringList &args, QString *error) {
@@ -36,8 +46,7 @@ bool DeskLayout::apply(const QStringList &args, QString *error) {
     p.start(kKScreenDoctor, args);
     if (!p.waitForFinished(5000) || p.exitCode() != 0) {
         *error = QStringLiteral("kscreen-doctor %1 failed: %2")
-                     .arg(args.join(QLatin1Char(' ')),
-                          QString::fromLocal8Bit(p.readAllStandardError()).trimmed());
+                     .arg(args.join(QLatin1Char(' ')), failureReason(p));
         return false;
     }
     return true;
