@@ -20,6 +20,9 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- On hosts that don't report maximum CPU frequencies, Android now sees the host's CPU groups
+  instead of an empty list. If Remora can't refresh the list, it keeps any previous copy and
+  warns you without stopping deployment.
 - Opening two windows at once after a crash could prevent one of them from connecting.
   Remora now cleans up old connections without closing a new one.
 - After Android or adb restarts, a phone opening a profile through the link no longer

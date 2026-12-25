@@ -2482,6 +2482,316 @@ esac
         QVERIFY(hasCall(sp, "/sys/devices/system/cpu/cpufreq:ro"));
     }
 
+    void cpufreqFallbackKeepsPolicies_data() {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<QString>("reason");
+        const auto row = [](const char *name, const char *error) {
+            QTest::newRow(name) << QString::fromLatin1(name) << QString::fromLatin1(error);
+        };
+        row("local", "");
+        row("remote", "");
+        row("offline-only", "");
+        row("empty-home", "HOME");
+        row("empty-output", "invalid output");
+        row("output-file", "cannot create");
+        row("output-link", "cannot create");
+        row("policy-link", "refusing link");
+        row("missing-source", "no cpufreq");
+        row("no-policies", "no policies");
+        row("longer-name", "no policies");
+        row("source-file", "missing policy directory");
+        row("source-link", "missing policy directory");
+        row("missing-members", "missing");
+        row("empty-members", "empty");
+        row("partial-copy", "cannot copy");
+        row("missing-copy", "missing copy");
+        row("empty-copy", "empty");
+        row("short-copy", "incomplete");
+        row("cluster-empty-max", "invalid");
+        row("cluster-multiline-max", "invalid");
+        row("cluster-offline-max", "");
+        row("cluster-missing", "missing");
+        row("cluster-unreadable", "cannot read");
+        row("cluster-blank", "empty");
+        row("cluster-invalid", "invalid");
+        row("cluster-multiline", "invalid");
+        row("cluster-late-error", "");
+        row("cluster-skip-unreadable", "");
+        row("cluster-skip-blank", "");
+        row("cluster-skip-invalid", "");
+        row("cluster-skip-multiline", "");
+        row("cluster-read-error", "cannot read");
+        row("cluster-sort-error", "cannot sort");
+        row("cluster-empty-sort", "no usable policies");
+        row("empty-stage", "invalid staging directory");
+        row("live-as-stage", "invalid staging directory");
+        row("missing-move", "cannot install");
+    }
+
+    void cpufreqFallbackKeepsPolicies() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QString, scenario);
+        QFETCH(QString, reason);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString home = tmp.filePath("cache's %2 [1] $HOME\nfolder");
+        const QString out = home + "/view";
+        const QString src = tmp.filePath("sysfs");
+        // An existing bind source. The first policy is changing and the second would be
+        // pruned: a failed attempt must preserve the bytes of BOTH, not just the directories.
+        writeUnder(out, "policy0/related_cpus", "0 1\n");
+        writeUnder(out, "policy0/scaling_governor", "old\n");
+        writeUnder(out, "policy20/related_cpus", "20\n");
+        QString target = out;
+        if (scenario == "remote") target = "~/view";
+        if (scenario == "empty-home") target = "~" + out;
+        if (scenario == "empty-output") target.clear();
+        if (scenario == "output-link") {
+            target = home + "/link";
+            QVERIFY(QFile::link(out, target));
+        } else if (scenario == "output-file") {
+            target = home + "/file";
+            writeUnder(home, "file", "untouched");
+        } else if (scenario == "policy-link") {
+            QVERIFY(QFile::link(out + "/policy0", out + "/policy2"));
+        }
+        const auto before = exportEntries(out);
+        const auto parent = exportEntries(home);
+#ifdef Q_OS_UNIX
+        struct stat initial {};
+        QVERIFY(::stat(QFile::encodeName(out).constData(), &initial) == 0);
+#endif
+        const auto checkBind = [&](const QStringList &policies) {
+#ifdef Q_OS_UNIX
+            struct stat now {};
+            QVERIFY(::stat(QFile::encodeName(out).constData(), &now) == 0);
+            QCOMPARE(now.st_ino, initial.st_ino);
+#endif
+            QCOMPARE(exportEntries(home), parent);
+            QCOMPARE(exportEntries(out), policies);  // includes any leaked hidden staging directory
+        };
+
+        QVERIFY(QDir().mkdir(src));
+        if (scenario == "missing-source") {
+            QVERIFY(QDir().rmdir(src));
+        } else if (scenario == "longer-name") {
+            writeUnder(src, "policy0-extra/related_cpus", "0\n");
+        } else if (scenario != "no-policies") {
+            writeUnder(src, "policy0/related_cpus", "0 8\n");
+            writeUnder(src, "policy0/scaling_governor", "new\n");
+            writeUnder(src, "policy0/stats/time_in_state", "900000 3\n");
+            writeUnder(src, "policy0/cpuinfo_cur_freq", "900000\n");
+            QVERIFY(QFile::setPermissions(src + "/policy0/cpuinfo_cur_freq", {}));
+            if (scenario == "source-file") {
+                writeUnder(src, "policy2", "not a policy");
+            } else if (scenario == "source-link") {
+                QVERIFY(QFile::link(src + "/policy0", src + "/policy2"));
+            } else {
+                writeUnder(src, "policy2/scaling_governor", "readable\n");
+                if (scenario != "missing-members" && scenario != "cluster-late-error")
+                    writeUnder(src, "policy2/related_cpus",
+                               scenario == "empty-members" ? "" : "2 10\n");
+            }
+        }
+        const auto addSlowPolicy = [&] {
+            writeUnder(src, "policy4/cpuinfo_max_freq", "900000\n");
+            writeUnder(src, "policy4/cpuinfo_min_freq", "400000\n");
+            writeUnder(src, "policy4/related_cpus", "12 4 12\n");
+        };
+        if (scenario.startsWith("cluster-")) {
+            writeUnder(src, "policy0/cpuinfo_max_freq", "3000000\n");
+            if (scenario == "cluster-empty-max") writeEmpty(src + "/policy0/cpuinfo_max_freq");
+            if (scenario == "cluster-multiline-max")
+                writeUnder(src, "policy0/cpuinfo_max_freq", "3000\n000\n");
+            if (scenario == "cluster-missing")
+                QVERIFY(QFile::remove(src + "/policy0/related_cpus"));
+            if (scenario.endsWith("-blank")) writeUnder(src, "policy0/related_cpus", " \t\n");
+            if (scenario.endsWith("-invalid")) writeUnder(src, "policy0/related_cpus", "0x\n");
+            if (scenario.endsWith("-multiline")) writeUnder(src, "policy0/related_cpus", "0\n8\n");
+            if (scenario == "cluster-late-error")
+                writeUnder(src, "policy2/cpuinfo_max_freq", "900000\n");
+            if (scenario.startsWith("cluster-skip-")) {
+                // A bad first policy must not donate CPUs or the minimum to a later one.
+                writeUnder(src, "policy0/cpuinfo_min_freq", "100000\n");
+                writeUnder(src, "policy2/cpuinfo_max_freq", "3000000\n");
+                writeUnder(src, "policy2/cpuinfo_min_freq", "800000\n");
+            }
+            if (scenario == "cluster-offline-max") {
+                writeUnder(src, "policy0/cpuinfo_min_freq", "800000\n");
+                addSlowPolicy();
+            }
+        }
+        if (scenario == "cluster-offline-max" || scenario == "offline-only") {
+            // The file passes -r even when the policy is offline. Don't trust partial output.
+            writeUnder(src, "policy2/cpuinfo_max_freq", "1800000\n");
+            QVERIFY(QFile::setPermissions(src + "/policy2/cpuinfo_max_freq",
+                                          QFile::ReadOwner | QFile::ReadGroup | QFile::ReadOther));
+            writeExec(tmp.filePath("cat"),
+                      "#!/bin/sh\n"
+                      "case \"$1\" in */policy2/cpuinfo_max_freq) echo 1800000; exit 1 ;; esac\n"
+                      "PATH=/bin:/usr/bin; exec cat \"$@\"\n");
+        }
+        if (scenario.endsWith("-unreadable"))
+            writeExec(tmp.filePath("cat"),
+                      "#!/bin/sh\n"
+                      "case \"$1\" in */policy0/related_cpus) echo '0 8'; exit 1 ;; esac\n"
+                      "PATH=/bin:/usr/bin; exec cat \"$@\"\n");
+        // Fail after copying policy0 and even the second policy's membership. No reliance on
+        // permissions to force the error: the copy of a *readable* attribute must be checked.
+        if (scenario.endsWith("-copy"))
+            writeExec(tmp.filePath("cp"),
+                      "#!/bin/sh\n"
+                      "case \"$SCENARIO:$2\" in\n"
+                      "  partial-copy:*/policy2/scaling_governor) echo part > \"$3\"; exit 1 ;;\n"
+                      "  missing-copy:*/policy2/scaling_governor) exit 0 ;;\n"
+                      "  empty-copy:*/policy2/related_cpus) : > \"$3\"; exit 0 ;;\n"
+                      "  short-copy:*/policy2/related_cpus) echo 2 > \"$3\"; exit 0 ;;\n"
+                      "esac\n"
+                      "PATH=/bin:/usr/bin; exec cp \"$@\"\n");
+        if (scenario == "cluster-read-error")
+            writeExec(tmp.filePath("cat"), "#!/bin/sh\necho 3000000; exit 1\n");
+        if (scenario == "cluster-sort-error")
+            writeExec(tmp.filePath("sort"), "#!/bin/sh\necho 3000000; exit 124\n");
+        if (scenario == "cluster-empty-sort") writeExec(tmp.filePath("sort"), "#!/bin/sh\nexit 0\n");
+        if (scenario == "empty-stage") writeExec(tmp.filePath("mktemp"), "#!/bin/sh\nexit 0\n");
+        if (scenario == "live-as-stage")
+            writeExec(tmp.filePath("mktemp"), "#!/bin/sh\nprintf '%s\\n' \"$HOME/view\"\n");
+        if (scenario == "missing-move") writeExec(tmp.filePath("mv"), "#!/bin/sh\nexit 0\n");
+
+        const QString sysfs = QStringLiteral("/sys/devices/system/cpu/cpufreq");
+        QString script = buildCpufreqTopologyCmd(target);
+        QCOMPARE(script.count(sysfs), 1);
+        script.replace(sysfs, shellQuote(src));
+        QVERIFY(!script.contains(sysfs));
+        QVERIFY(script.contains(shellQuote(src)));
+        if (scenario == "remote") {
+            const auto argv = Spawner::sshArgv(*withGuest().backend.sshHost, script);
+            script = argv.mid(argv.size() - 3).join(' ');  // the login shell's command, no ssh
+        }
+        const QMap<QString, QString> env{{"PATH", tmp.path() + ":/bin:/usr/bin"},
+                                         {"HOME", scenario == "empty-home" ? QStringLiteral("") : home},
+                                         {"SCENARIO", scenario}};
+        const auto run = [&] { return RealSpawner().run({"/bin/sh", "-c", script}, env, {}); };
+        if (!reason.isEmpty()) {
+            const auto r = run();
+            QVERIFY(r.rc != 0);
+            QVERIFY2(r.stderrTail.contains(reason), qPrintable(r.stderrTail));
+            if (scenario.startsWith("cluster-"))
+                QCOMPARE(r.stderrTail.contains("copying host policies"),
+                         scenario == "cluster-read-error");
+            checkBind(before);
+            QCOMPARE(exportEntries(out + "/policy0"),
+                     (QStringList{"related_cpus", "scaling_governor"}));
+            QCOMPARE(statusFileText(out + "/policy0/related_cpus"), "0 1\n");
+            QCOMPARE(statusFileText(out + "/policy0/scaling_governor"), "old\n");
+            QCOMPARE(exportEntries(out + "/policy20"), QStringList{"related_cpus"});
+            QCOMPARE(statusFileText(out + "/policy20/related_cpus"), "20\n");
+            if (scenario == "output-file") QCOMPARE(statusFileText(target), "untouched");
+            return;
+        }
+
+        const auto cluster = [&](const QString &name, const QString &cpus, const QString &max,
+                                 const QString &min) {
+            const QString dir = out + "/" + name;
+            QCOMPARE(exportEntries(dir),
+                     (QStringList{"affected_cpus", "cpuinfo_max_freq", "cpuinfo_min_freq",
+                                  "related_cpus", "scaling_max_freq", "scaling_min_freq"}));
+            for (const char *file : {"related_cpus", "affected_cpus"})
+                QCOMPARE(statusFileText(dir + "/" + file), cpus);
+            for (const char *prefix : {"/cpuinfo", "/scaling"}) {
+                QCOMPARE(statusFileText(dir + prefix + "_max_freq"), max);
+                QCOMPARE(statusFileText(dir + prefix + "_min_freq"), min);
+            }
+        };
+        if (scenario == "offline-only") {
+            const auto r = run();
+            QVERIFY2(r.rc == 0, qPrintable(r.stderrTail));
+            QVERIFY(r.stderrTail.contains("copying host policies"));
+            checkBind({"policy0", "policy2"});
+            QCOMPARE(statusFileText(out + "/policy0/related_cpus"), "0 8\n");
+            QCOMPARE(statusFileText(out + "/policy2/related_cpus"), "2 10\n");
+            QCOMPARE(statusFileText(out + "/policy2/scaling_governor"), "readable\n");
+            return;
+        }
+        if (scenario.startsWith("cluster-")) {
+            const auto r = run();
+            QVERIFY2(r.rc == 0, qPrintable(r.stderrTail));
+            if (scenario == "cluster-offline-max") {
+                checkBind({"policy0", "policy4"});
+                cluster("policy0", "0 8\n", "3000000\n", "800000\n");
+                cluster("policy4", "4 12\n", "900000\n", "400000\n");
+            } else if (scenario == "cluster-late-error") {
+                checkBind({"policy0"});
+                cluster("policy0", "0 8\n", "3000000\n", "0\n");
+            } else {
+                checkBind({"policy2"});
+                cluster("policy2", "2 10\n", "3000000\n", "800000\n");
+            }
+            return;
+        }
+
+        // Read-only sysfs attributes must not prevent a second copy, or clustering over it.
+        const QString related = src + "/policy0/related_cpus";
+        for (const QByteArray members : {"0 8\n", "0 9\n"}) {
+            QVERIFY(QFile::remove(related));
+            writeUnder(src, "policy0/related_cpus", members);
+            QVERIFY(QFile::setPermissions(related,
+                                          QFile::ReadOwner | QFile::ReadGroup | QFile::ReadOther));
+            const auto r = run();
+            QVERIFY2(r.rc == 0, qPrintable(r.stderrTail));
+            checkBind({"policy0", "policy2"});
+            QCOMPARE(statusFileText(out + "/policy0/related_cpus"), QString::fromLatin1(members));
+            QCOMPARE(statusFileText(out + "/policy2/related_cpus"), "2 10\n");
+            QCOMPARE(statusFileText(out + "/policy0/scaling_governor"), "new\n");
+            QCOMPARE(statusFileText(out + "/policy0/stats/time_in_state"), "900000 3\n");
+            QCOMPARE(statusFileText(out + "/policy2/scaling_governor"), "readable\n");
+            QCOMPARE(QFileInfo::exists(out + "/policy0/cpuinfo_cur_freq"),
+                     QFileInfo(src + "/policy0/cpuinfo_cur_freq").isReadable());
+        }
+        writeUnder(src, "policy0/cpuinfo_max_freq", "3000000\n");
+        writeUnder(src, "policy0/cpuinfo_min_freq", "800000\n");
+        writeUnder(src, "policy0/affected_cpus", "0\n");
+        writeUnder(src, "policy2/cpuinfo_max_freq", "3000000\n");
+        addSlowPolicy();
+        writeUnder(src, "policy6/related_cpus", "6\n");  // no maximum: not a cluster
+        const auto clustered = run();
+        QVERIFY2(clustered.rc == 0, qPrintable(clustered.stderrTail));
+        checkBind({"policy0", "policy4"});
+        cluster("policy0", "0 2 9 10\n", "3000000\n", "800000\n");
+        cluster("policy4", "4 12\n", "900000\n", "400000\n");
+    }
+
+    void cpufreqFailureWarnsButDoesNotStopDeployment() {
+        for (const Backend b : deployTargets()) {
+            FakeSpawner sp;
+            const auto ctx = makeContext(withGuest(), b);
+            QVERIFY(!ctx.rc.cpufreqDir.isEmpty());
+            const QString script = buildCpufreqTopologyCmd(ctx.rc.cpufreqDir);
+            const QStringList argv = b == Backend::Bare ? QStringList{"sh", "-c", script}
+                                                        : Spawner::sshArgv(ctx.guest, script);
+            sp.provisionReplies[argv] = b == Backend::Bare ? ProcResult{1, {}, "no policies"}
+                                                            : ProcResult{124, "partial", {}};
+            struct : RecordingSink {
+                QStringList warnings;
+                void line(const QString &step, const QString &stream, const QString &text) override {
+                    if (step == "host-prereqs" && stream == "stderr" && text.contains("cpufreq"))
+                        warnings << text;
+                }
+            } sink;
+            QVERIFY(runChain(makeDeployer(b, sp, 24, 0)->steps(ctx), sink));
+            QCOMPARE(sink.of("host-prereqs"), StepState::Ok);
+            QCOMPARE(sink.of("provision"), StepState::Ok);
+            QVERIFY(hasCall(sp, "/sys/devices/system/cpu/cpufreq:ro"));
+            QCOMPARE(sink.warnings.size(), 1);
+            const QString warning = sink.warnings.first();
+            QVERIFY(warning.contains("could not build a phone-like cpufreq view"));
+            QVERIFY(warning.contains("already includes the bind"));
+            QVERIFY(warning.contains("guest may see the last good view"));
+            QVERIFY(warning.contains("empty view"));
+            QVERIFY(!warning.contains("host's own"));
+        }
+    }
+
     // OFF must be total: no directory, no generation, no bind. The knob exists for measuring the
     // host's own cpufreq from inside the guest, which a trimmed view cannot answer.
     void cpufreqTopologyOffGeneratesNothing() {

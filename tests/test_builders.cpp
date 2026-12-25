@@ -1512,14 +1512,19 @@ private slots:
 
     // The generator is shell that runs on the DOCKER host, so it is golden-tested like every
     // other command this file builds. Pins the contract rather than the text: cluster by max
-    // frequency, name by lowest CPU, write into a sibling and move into place.
+    // frequency, name by lowest CPU, stage both paths before touching the bound policies.
     void cpufreqTopologyCommandIsSafeToRerun() {
         const QString cmd = buildCpufreqTopologyCmd(QStringLiteral("/c/cpufreq-x"));
         QVERIFY(cmd.contains(QStringLiteral("/sys/devices/system/cpu/cpufreq")));  // the source
         QVERIFY(cmd.contains(QStringLiteral("out=/c/cpufreq-x")));                 // the target
+        QVERIFY(buildCpufreqTopologyCmd(QStringLiteral("~/.cache/cpufreq-x"))
+                    .contains(QStringLiteral("out=~/.cache/cpufreq-x")));  // remote sh expands ~
         // clustered by max frequency, deduplicated and ordered fastest-first
         QVERIFY(cmd.contains(QStringLiteral("cpuinfo_max_freq")));
         QVERIFY(cmd.contains(QStringLiteral("sort -run")));
+        QVERIFY(cmd.contains(QStringLiteral("sort -nu \"$tmp/$f.cpus\"")));
+        QVERIFY(cmd.contains(QStringLiteral("lo=$1")));
+        QVERIFY(cmd.contains(QStringLiteral("d=\"$tmp/policy$lo\"")));
         // THE DIRECTORY'S INODE MUST SURVIVE. A bind mount resolves to the inode, not the path,
         // so replacing the directory (sibling + mv) leaves a RUNNING container bound to the one
         // moved aside — and removing that empties its view to zero policies mid-session. Found on
@@ -1527,17 +1532,35 @@ private slots:
         QVERIFY2(!cmd.contains(QStringLiteral("mv \"$tmp\" \"$out\"")),
                  "regeneration replaces the directory — a live mount would be left behind");
         QVERIFY2(!cmd.contains(QStringLiteral("$out.new")), qPrintable(cmd));
+        QVERIFY(!cmd.contains(QStringLiteral("rm -rf \"$out\"")));
+        QVERIFY(cmd.contains(QStringLiteral("mktemp -d \"$out/.cpufreq.")));
+        QVERIFY(cmd.contains(QStringLiteral("trap 'rm -rf \"$tmp\"")));
+        // Copy every readable attribute, checking the copy and the staged membership before
+        // counting the policy as kept. A blind cp -a fails on root-only attributes in sysfs.
+        QVERIFY(cmd.contains(QStringLiteral("for p in \"$src\"/policy*")));
+        QVERIFY(cmd.contains(QStringLiteral("for b in $policies")));
+        QVERIFY(cmd.contains(QStringLiteral("for file in \"$1\"/*")));
+        QVERIFY(cmd.contains(QStringLiteral("[ -r \"$file\" ] || continue")));
+        QVERIFY(cmd.contains(QStringLiteral("cp -f \"$file\" \"$dest\" || fail")));
+        const auto copy = cmd.indexOf(QStringLiteral("copy_policy \"$src/$b\" \"$tmp/$b\""));
+        const auto checked = cmd.indexOf(QStringLiteral("members \"$tmp/$b\""));
+        const auto copied = cmd.indexOf(QStringLiteral("keep=\"$keep $b\""));
+        QVERIFY(copy >= 0 && copy < checked && checked < copied);
         // …and stale policies are removed only AFTER the wanted ones exist, so a reader caught
         // mid-regeneration sees a superset, never an empty directory.
-        QVERIFY(cmd.indexOf(QStringLiteral("keep=\"$keep policy$lo\""))
-                < cmd.indexOf(QStringLiteral("rm -rf \"$d\"")));
+        const auto clustered = cmd.indexOf(QStringLiteral("keep=\"$keep policy$lo\""));
+        const auto guard = cmd.indexOf(QStringLiteral("[ -n \"$keep\" ] || fail"));
+        const auto publish = cmd.indexOf(QStringLiteral("publish \"$tmp/$b\" \"$out/$b\""));
+        const auto prune = cmd.indexOf(QStringLiteral("rm -rf \"$d\""));
+        QVERIFY(clustered >= 0 && clustered < guard && copied < guard);
+        QVERIFY(guard < publish && publish < prune);
+        QVERIFY(cmd.contains(QStringLiteral("[ -n \"$found\" ] || rm -rf \"$d\"")));
         // membership comes from related_cpus, which unlike affected_cpus includes offline CPUs
-        QVERIFY(cmd.contains(QStringLiteral("related_cpus")));
-        // the never-fewer-policies-than-the-host fallback
-        QVERIFY(cmd.contains(QStringLiteral("cp -a \"$src\"/policy*")));
+        QVERIFY(cmd.contains(QStringLiteral("cat \"$1/related_cpus\"")));
         // CPU COUNT IS NOT TOUCHED: nothing here may write to the cpu[0-9]* enumeration, which
         // stays honest so nproc and every scheduler decision keep seeing the real machine.
         QVERIFY2(!cmd.contains(QStringLiteral("/sys/devices/system/cpu/cpu0")), qPrintable(cmd));
+        QCOMPARE(cmd.count(QStringLiteral("/sys/devices/system/cpu/")), 1);
     }
 
     void virglMirrorOnlyPrimaryRequiresGuestEncoding() {

@@ -1103,72 +1103,169 @@ QString buildCpufreqTopologyCmd(const QString &outDir) {
     // fix. Caught during the first live deploy of this feature, where host-prereqs regenerates
     // while the previous container is still up.
     //
-    // So: create/overwrite the wanted policies first, then delete only the ones that are no longer
-    // wanted. The count never dips below the new set, and a reader between the two halves sees a
-    // superset — stale entries, never an empty directory.
+    // The bind is already in the run argv, even on failure. Stage BOTH paths privately on the
+    // same filesystem so a late read or copy error cannot damage the last good view.
     //
-    // FAILS LOUDLY AND LEAVES NOTHING HALF-BUILT: the caller treats a non-zero exit as "do not
-    // mount", which falls back to the host's real topology — the behaviour before this existed.
-    // A partially written tree bound into a container would be worse than no fix at all.
-    return QStringLiteral(
-               "set -e; "
-               "src=/sys/devices/system/cpu/cpufreq; "
-               "[ -d \"$src\" ] || { echo 'no cpufreq on this host' >&2; exit 1; }; "
-               "out=%1; tmp=$out; keep=; "
-               "mkdir -p \"$out\"; "
-               // One pass per DISTINCT cpuinfo_max_freq: that is the cluster key. Policies whose
-               // max frequency is unreadable are skipped rather than defaulted — a policy claiming
-               // 0 kHz would sort as the smallest cluster and could be picked as "little".
-               "freqs=$(for p in \"$src\"/policy*; do "
-               "  [ -r \"$p/cpuinfo_max_freq\" ] && cat \"$p/cpuinfo_max_freq\"; "
-               "done | sort -run); "
-               // NEVER FEWER POLICIES THAN THE HOST HAS. If no policy exposes a readable maximum
-               // frequency there is nothing to cluster BY, and emitting an empty tree would show
-               // the guest zero clusters — a state no phone presents and a fresh way to break an
-               // app that takes cluster[0] or divides by the count. Copying the host's own
-               // policies verbatim is the honest fallback: identical to mounting nothing, so the
-               // worst case of this feature is exactly the behaviour before it existed.
-               "[ -n \"$freqs\" ] || { echo 'cpufreq policies expose no readable max frequency — "
-               "passing the host topology through unchanged' >&2; "
-               "cp -a \"$src\"/policy* \"$tmp\"/ 2>/dev/null || true; }; "
-               "for f in $freqs; do "
-               "  cpus=; lo=; min=; "
-               "  for p in \"$src\"/policy*; do "
-               "    [ -r \"$p/cpuinfo_max_freq\" ] || continue; "
-               "    [ \"$(cat \"$p/cpuinfo_max_freq\")\" = \"$f\" ] || continue; "
-               // related_cpus is the authoritative membership; affected_cpus omits offline CPUs.
-               "    for c in $(cat \"$p/related_cpus\" 2>/dev/null); do "
-               "      cpus=\"$cpus $c\"; "
-               "      [ -z \"$lo\" ] && lo=$c; "
-               "      [ \"$c\" -lt \"$lo\" ] && lo=$c; "
-               "    done; "
-               "    [ -z \"$min\" ] && min=$(cat \"$p/cpuinfo_min_freq\" 2>/dev/null); "
-               "  done; "
-               "  [ -n \"$lo\" ] || continue; "
-               "  d=\"$tmp/policy$lo\"; mkdir -p \"$d\"; "
-               "  cpus=$(echo $cpus | tr ' ' '\\n' | sort -n | uniq | tr '\\n' ' '); "
-               "  cpus=${cpus%% }; "
-               "  echo \"$f\" > \"$d/cpuinfo_max_freq\"; "
-               "  echo \"${min:-0}\" > \"$d/cpuinfo_min_freq\"; "
-               // scaling_* mirror the cpuinfo_* pair: an app that reads either to rank clusters
-               // must get the same ranking, and inside the container these are read-only anyway.
-               "  echo \"$f\" > \"$d/scaling_max_freq\"; "
-               "  echo \"${min:-0}\" > \"$d/scaling_min_freq\"; "
-               "  echo \"$cpus\" > \"$d/related_cpus\"; "
-               "  echo \"$cpus\" > \"$d/affected_cpus\"; "
-               "  keep=\"$keep policy$lo\"; "
-               "done; "
-               // Only now, once every wanted policy exists, drop the ones that no longer belong —
-               // a host that lost a cluster (a BIOS E-core toggle, a different remote machine)
-               // must not keep serving a stale one. Deleting last is what keeps the directory from
-               // ever being empty for a container reading it mid-regeneration.
-               "for d in \"$out\"/policy*; do "
-               "  [ -d \"$d\" ] || continue; "
-               "  b=$(basename \"$d\"); found=; "
-               "  for k in $keep; do [ \"$k\" = \"$b\" ] && found=1; done; "
-               "  [ -n \"$found\" ] || rm -rf \"$d\"; "
-               "done")
-        .arg(outDir);
+    // Leave ~/ for the remote sh to expand, but don't interpret shell syntax in a cache path.
+    const bool home = outDir.startsWith(QLatin1String("~/"));
+    QString target = home ? outDir.mid(2) : outDir;
+    static const QRegularExpression special(QStringLiteral("[^a-zA-Z0-9_./-]"));
+    if (target.contains(special)) {
+        target.replace(QLatin1Char('\''), QLatin1String("'\\''"));
+        target = QLatin1Char('\'') + target + QLatin1Char('\'');
+    }
+    if (home) target.prepend(QStringLiteral("~/"));
+
+    const QString checkHome = home ? QStringLiteral(": \"${HOME:?}\"\n") : QString();
+    return checkHome + QStringLiteral(R"sh(set -e
+fail() { printf 'cpufreq: %s\n' "$*" >&2; exit 1; }
+src=/sys/devices/system/cpu/cpufreq
+[ -d "$src" ] && [ ! -L "$src" ] || fail 'no cpufreq on this host'
+out=%1
+case "$out" in /*[!/]) ;; *) fail 'invalid output directory' ;; esac
+umask 022
+[ ! -L "$out" ] && mkdir -p "$out" && [ -r "$out" ] || fail "cannot create or list $out"
+tmp=$(mktemp -d "$out/.cpufreq.XXXXXXXXXX") || fail 'cannot stage policies'
+case "$tmp" in "$out"/.cpufreq.??????????) ;; *) fail 'invalid staging directory' ;; esac
+[ -d "$tmp" ] && [ ! -L "$tmp" ] || fail 'missing staging directory'
+trap 'rm -rf "$tmp" || exit 1' 0
+trap 'fail interrupted' HUP INT TERM
+
+regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+
+# affected_cpus omits offline CPUs. Let the caller decide whether bad membership is fatal.
+members() {
+    regular "$1/related_cpus" || { member_error="missing $1/related_cpus"; return 1; }
+    cpus=$(cat "$1/related_cpus") || { member_error="cannot read $1/related_cpus"; return 1; }
+    case "$cpus" in
+        *[!0-9[:blank:]]*) member_error="invalid $1/related_cpus" ;;
+        *[0-9]*) return 0 ;;
+        *) member_error="empty $1/related_cpus" ;;
+    esac
+    return 1
+}
+
+# Some attributes (e.g. cpuinfo_cur_freq) are root-only. Skip those, not errors copying
+# readable files. Create our own writable directories, including any governor subdirectories.
+copy_policy() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ] || fail "cannot read $1"
+    mkdir "$2"
+    for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ ! -L "$file" ] || fail "unexpected link $file"
+        [ -e "$file" ] || continue
+        dest=$2/${file##*/}
+        if [ -d "$file" ]; then
+            copy_policy "$file" "$dest"
+        else
+            [ -f "$file" ] || fail "unexpected attribute $file"
+            [ -r "$file" ] || continue
+            cp -f "$file" "$dest" || fail "cannot copy $file"
+            regular "$dest" || fail "missing copy of $file"
+        fi
+    done
+}
+
+# Even a 0444 maximum can return EBUSY when all CPUs in the policy are offline.
+# Group only policies with usable membership, keeping the first available minimum per maximum.
+policies=
+member_error=
+for p in "$src"/policy*; do
+    n=${p##*/policy}
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    [ -d "$p" ] && [ ! -L "$p" ] || fail "missing policy directory $p"
+    policies="$policies policy$n"
+    [ -r "$p/cpuinfo_max_freq" ] || continue
+    regular "$p/cpuinfo_max_freq" || fail "invalid $p/cpuinfo_max_freq"
+    f=$(cat "$p/cpuinfo_max_freq") || continue
+    case "$f" in ''|*[!0-9]*) fail "invalid $p/cpuinfo_max_freq" ;; esac
+    members "$p" || continue
+    printf '%s\n' "$f" >> "$tmp/maxima"
+    printf '%s\n' $cpus >> "$tmp/$f.cpus"
+    if [ ! -s "$tmp/$f.min" ] && [ -r "$p/cpuinfo_min_freq" ]; then
+        regular "$p/cpuinfo_min_freq" || fail "invalid $p/cpuinfo_min_freq"
+        cat "$p/cpuinfo_min_freq" > "$tmp/$f.min" || fail "cannot read $p/cpuinfo_min_freq"
+    fi
+done
+[ -n "$policies" ] || fail 'no policies on this host'
+
+keep=
+if [ ! -f "$tmp/maxima" ]; then
+    # Copy only if no maximum was readable, not if every readable one lacked usable CPUs.
+    [ -z "$member_error" ] || fail "$member_error"
+    echo 'cpufreq: no readable maximum frequency; copying host policies' >&2
+    for b in $policies; do
+        members "$src/$b" || fail "$member_error"
+        original=$cpus
+        copy_policy "$src/$b" "$tmp/$b"
+        members "$tmp/$b" || fail "$member_error"
+        [ "$cpus" = "$original" ] || fail "incomplete $b/related_cpus"
+        keep="$keep $b"
+    done
+else
+    freqs=$(sort -run "$tmp/maxima") || fail 'cannot sort frequencies'
+    for f in $freqs; do
+        cpus=$(sort -nu "$tmp/$f.cpus") || fail 'cannot sort CPUs'
+        set -- $cpus
+        [ "$#" -gt 0 ] || fail "no CPUs at $f"
+        lo=$1
+        min=
+        if [ -f "$tmp/$f.min" ]; then
+            min=$(cat "$tmp/$f.min") || fail 'cannot read minimum frequency'
+            case "$min" in *[!0-9]*) fail 'invalid minimum frequency' ;; esac
+        fi
+        d="$tmp/policy$lo"
+        mkdir "$d"
+        printf '%s\n' "$f" > "$d/cpuinfo_max_freq"
+        printf '%s\n' "${min:-0}" > "$d/cpuinfo_min_freq"
+        printf '%s\n' "$f" > "$d/scaling_max_freq"
+        printf '%s\n' "${min:-0}" > "$d/scaling_min_freq"
+        printf '%s\n' "$*" > "$d/related_cpus"
+        printf '%s\n' "$*" > "$d/affected_cpus"
+        keep="$keep policy$lo"
+    done
+fi
+[ -n "$keep" ] || fail 'no usable policies'
+
+# Check all destinations first. Rename new policies whole; for an existing policy replace
+# its files by rename (even 0444 files), never remove the policy to make room for its update.
+publish() {
+    [ ! -L "$2" ] || fail "refusing link $2"
+    if [ ! -e "$2" ] || { [ -f "$1" ] && [ -f "$2" ]; }; then
+        if [ "$pass" = install ]; then
+            mv -fT "$1" "$2" && [ ! -e "$1" ] && [ -e "$2" ] || fail "cannot install $2"
+        fi
+        return
+    fi
+    [ -d "$1" ] && [ -d "$2" ] && [ -r "$2" ] && [ -w "$2" ] && [ -x "$2" ] ||
+        fail "cannot update $2"
+    # Remember obsolete attributes before the staged files move, remove them afterwards.
+    if [ "$pass" = install ]; then
+        for file in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+            [ -e "$file" ] || [ -L "$file" ] || continue
+            [ -e "$1/${file##*/}" ] || set -- "$@" "$file"
+        done
+    fi
+    for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$file" ] || continue
+        publish "$file" "$2/${file##*/}"
+    done
+    shift 2
+    if [ "$#" -gt 0 ]; then rm -rf "$@"; fi
+}
+for pass in check install; do
+    for b in $keep; do publish "$tmp/$b" "$out/$b"; done
+done
+
+# Only now can a running guest lose any of the old policies.
+for d in "$out"/policy*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    found=
+    for k in $keep; do
+        if [ "$k" = "${d##*/}" ]; then found=1; break; fi
+    done
+    [ -n "$found" ] || rm -rf "$d"
+done
+)sh").arg(target);
 }
 
 }  // namespace remora

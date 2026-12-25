@@ -306,18 +306,12 @@ StepResult ensureCpufreqTopology(Spawner &sp, const ResolvedConfig &rc, const QS
     const ProcResult r = sshHost.isEmpty() ? sp.run({"sh", "-c", cmd}, {}, log)
                                            : sp.run(Spawner::sshArgv(sshHost, cmd), {}, log);
     if (r.rc != 0)
-        // NOT FATAL. A host with no cpufreq at all (plenty of VMs) would otherwise fail every
-        // deploy over a mitigation it does not need — and the fallback is the world before this
-        // feature: the guest sees the host's topology, which is what it saw yesterday. Said out
-        // loud rather than swallowed, because the profile asked for the trimmed view and a
-        // silently untrimmed one is the shape of failure this project keeps re-learning: the
-        // capability is gone and the step is green (bd remora-4ei.9's camera wording, same
-        // lesson).
+        // Both deployers warn and continue: some hosts (such as VMs) have no cpufreq at all.
+        // Failure doesn't undo the bind. An earlier deploy may or may not have populated it.
         return StepResult::fail(
-            QStringLiteral("could not build a phone-like cpufreq view on the docker host — the "
-                           "guest will see the host's own policies, which is what it saw before "
-                           "this existed; apps with fixed per-cluster tables may crash on a host "
-                           "with many policies (bd remora-6279)"),
+            QStringLiteral("could not build a phone-like cpufreq view on the docker host. The "
+                           "docker run command already includes the bind, so the guest may see "
+                           "the last good view if there was one, or an empty view otherwise."),
             r.stderrTail);
     return StepResult::good(QStringLiteral("cpufreq topology at %1").arg(rc.cpufreqDir));
 }
