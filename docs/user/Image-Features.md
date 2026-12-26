@@ -111,18 +111,24 @@ Unticking an add-on runs the device without it. In a profile file the option is 
 
 **Play spoof** layers the stack that presents Pixel device properties inside Play services, and
 turns on the `play_spoof` setting with it, unless the profile sets `play_spoof=false`.
-It is aimed at the basic integrity verdict and Play sign-in. Apps that require device or strong
-integrity are not expected to work, and Remora never uses an attestation keybox. With ARM
-translation it also carries the fixes TikTok and Amazon need under translation. It needs Root, and
-**Shamiko**, which hides Magisk's changes from apps on the DenyList, needs both: each is offered
-once what it needs is ticked, and unticking Root takes them off too.
+It is aimed at Google Play sign-in, installs and updates: signing in to the Play Store with your
+Google account, then installing and updating apps from it. An app that checks Play Integrity is not
+expected to work. Many banking and payment apps check it, and so do some games. Remora never uses
+an attestation keybox. With ARM translation it also carries the fixes TikTok and Amazon need under
+translation. It needs Root, and **Shamiko**, which hides Magisk's changes from apps on the
+DenyList, needs both: each is offered once what it needs is ticked, and unticking Root takes them
+off too.
 
 On the Android 17 container tested, Shamiko reported **Unsupported environment**.
 Without it, the DenyList already hides root from a listed app. Tested with a probe app
 on the DenyList: it found no Magisk or `su` file, no Magisk mount, no Zygisk in its memory and no
 tracer, and the device read as locked. It could still see that `/data/adb` exists. NoHello, an
 open-source alternative to Shamiko, changed none of these results, so Remora ships no separate
-hider. Basic integrity remains unverified. See the [live add-on results](../ADDONS.md#the-acceptance-target-which-is-not-a-result).
+hider.
+
+Signing in to the Play Store and installing apps from it has been seen to work with Play spoof on.
+Updating an app from it has not been recorded yet. See
+[what Play spoof is aimed at](../ADDONS.md#the-acceptance-target-which-is-not-a-result).
 
 Each add-on needs its payload on the computer running Remora:
 

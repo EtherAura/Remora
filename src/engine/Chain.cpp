@@ -449,7 +449,17 @@ StepResult ensureVenusServer(Spawner &sp, const ResolvedConfig &rc, const LineSi
                            "reload the nvidia module), then deploy again")
                 .arg(vers.kernel.value_or(QStringLiteral("?")),
                      vers.userspace.join(QLatin1String(", "))));
-    const QString sock = *rc.venusSocketDir + QStringLiteral("/venus.sock");
+    const QString &dir = *rc.venusSocketDir;
+    const QString sock = dir + QStringLiteral("/venus.sock");
+    const auto ready = [&](const QString &message) {
+        // connect(2) needs write permission. With the usual 022 umask, SurfaceFlinger can
+        // connect but app UIDs cannot (bd remora-7qs). The user's cache directory guards
+        // the socket. Set its mode even on reuse: the server can outlive a failed chmod.
+        if (const auto r = sp.run({"chmod", "0777", sock}, {}, log); r.rc != 0)
+            return StepResult::fail(QStringLiteral("venus: chmod 0777 %1 failed").arg(sock),
+                                    r.stderrTail);
+        return StepResult::good(message);
+    };
     // Health is the SOCKET plus a live process, not the process alone. A killed server leaves its
     // socket inode behind, and a container that connects to it gets ECONNREFUSED, fails Vulkan
     // init, and crash-loops SurfaceFlinger against the boot animation — with the stale file making
@@ -463,10 +473,11 @@ StepResult ensureVenusServer(Spawner &sp, const ResolvedConfig &rc, const LineSi
     // profile's server, so a second instance saw a server that was not serving it; combined with a
     // leftover socket inode it could also adopt a server on a different path entirely.
     const QString psMine =
-        QStringLiteral("ps -C virgl_test_server -o pid=,args= 2>/dev/null | grep -F -- '--socket-path %1'")
-            .arg(sock);
+        QStringLiteral("ps -C virgl_test_server -o pid=,args= 2>/dev/null | grep -F -- %1")
+            .arg(shSingleQuote(QStringLiteral("--socket-path ") + sock));
+    const QStringList socketProbe{"sh", "-c", QStringLiteral("[ -S %1 ]").arg(shSingleQuote(sock))};
     const bool proc = sp.run({"sh", "-c", psMine + " >/dev/null 2>&1"}, {}, log).rc == 0;
-    const bool sockOk = sp.run({"sh", "-c", QStringLiteral("[ -S %1 ]").arg(sock)}, {}, log).rc == 0;
+    const bool sockOk = sp.run(socketProbe, {}, log).rc == 0;
     if (proc && sockOk) {
         // NO CAPTURE GUARD HERE ANY MORE (bd remora-emoe). It used to refuse a running server that
         // was not publishing frames for this profile, because frame capture was ONE PER SERVER:
@@ -480,11 +491,14 @@ StepResult ensureVenusServer(Spawner &sp, const ResolvedConfig &rc, const LineSi
         // first deploy after the switch with advice (give it its own venus_socket_dir) that would
         // not have helped. Rendering was always genuinely shared (--multi-clients); it was only
         // capture that could not be, and there is no capture here now.
-        return StepResult::good(QStringLiteral("venus server already on %1").arg(sock));
+        return ready(QStringLiteral("venus server already on %1").arg(sock));
     }
 
-    sp.run({"mkdir", "-p", *rc.venusSocketDir}, {}, log);
-    sp.run({"rm", "-f", sock}, {}, log);
+    if (const auto r = sp.run({"mkdir", "-p", dir}, {}, log); r.rc != 0)
+        return StepResult::fail(QStringLiteral("venus: mkdir -p %1 failed").arg(dir), r.stderrTail);
+    // A stale socket would satisfy the poll below even if the new server never bound it.
+    if (const auto r = sp.run({"rm", "-f", sock}, {}, log); r.rc != 0)
+        return StepResult::fail(QStringLiteral("venus: rm -f %1 failed").arg(sock), r.stderrTail);
     // <root>/bin/virgl_test_server → <root>; the render server and libvirglrenderer sit beside it
     // in the same install tree.
     const QString root = QFileInfo(QFileInfo(*rc.venusServerPath).absolutePath()).absolutePath();
@@ -541,19 +555,8 @@ StepResult ensureVenusServer(Spawner &sp, const ResolvedConfig &rc, const LineSi
     // The socket appears a moment after the process does; the container's Vulkan fails hard if it
     // connects first, so wait for the socket rather than for the pid.
     for (int i = 0; i < 40; ++i) {
-        if (sp.run({"sh", "-c", QStringLiteral("[ -S %1 ]").arg(sock)}, {}, log).rc == 0) {
-            // The server binds the socket with no mode of its own, so it lands at 0777 & ~umask —
-            // it inherits the umask of WHOEVER STARTED REMORA. At the common 022 that is
-            // srwxr-xr-x, and connect(2) on a unix socket needs write: only uid 1000 can reach it.
-            // Inside the container SurfaceFlinger (system, uid 1000) then connects fine while every
-            // app UID gets EPERM, so the guest half-works and each hardware-accelerated app dies on
-            // "venus vtest: failed to connect: Permission denied" -> "Assertion failed: !gpuCount".
-            // Nothing in that chain names a permission, and it only appears when the server is
-            // (re)started from a shell whose umask differs from the last one's (bd remora-7qs).
-            // The socket lives in this user's own cache dir, which is what actually guards it.
-            sp.run({"chmod", "0777", sock}, {}, log);
-            return StepResult::good(QStringLiteral("venus server started on %1").arg(sock));
-        }
+        if (sp.run(socketProbe, {}, log).rc == 0)
+            return ready(QStringLiteral("venus server started on %1").arg(sock));
         sp.waitMs(250);
     }
     return StepResult::fail(
