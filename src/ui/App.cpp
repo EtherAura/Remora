@@ -10,13 +10,7 @@
 
 namespace remora {
 
-// Entry for the `remora gui` subcommand. Kept in its own TU so main.cpp stays a QCoreApplication
-// CLI (Widgets pulls in QApplication + the whole GUI stack — only linked into this path).
-int runGui(int argc, char **argv) {
-    // The workspace can spawn an embedded WebEngine login window (RedditLoginWindow); WebEngine
-    // wants a shared GL context set before the QApplication exists.
-    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
-    QApplication app(argc, argv);
+void configureGuiApplication() {
     QApplication::setApplicationName(QStringLiteral("remora"));
     QApplication::setApplicationDisplayName(QStringLiteral("Remora"));
     // Ties the Wayland window to the installed .desktop entry (taskbar icon, activities). The id
@@ -55,6 +49,16 @@ int runGui(int argc, char **argv) {
         appIcon = QIcon(QString::fromLatin1(kIconPathTemplate).arg(QString::fromLatin1(kDesktopId)));
     if (!appIcon.isNull())
         QApplication::setWindowIcon(appIcon);
+}
+
+// Entry for the `remora gui` subcommand. Kept in its own TU so main.cpp stays a QCoreApplication
+// CLI (Widgets pulls in QApplication + the whole GUI stack — only linked into this path).
+int runGui(int argc, char **argv) {
+    // The workspace can spawn an embedded WebEngine login window (RedditLoginWindow); WebEngine
+    // wants a shared GL context set before the QApplication exists.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+    QApplication app(argc, argv);
+    configureGuiApplication();
     MainWindow w;
     w.show();
 

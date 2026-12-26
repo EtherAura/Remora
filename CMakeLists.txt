@@ -593,6 +593,14 @@ target_link_libraries(test_store PRIVATE remora_store remora_core Qt6::Test)
 target_compile_definitions(test_store PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
 remora_suite_test(store)
 
+# The offscreen workspace test uses HOME and the XDG directories, not Windows known folders.
+if(NOT WIN32)
+    add_executable(test_gui_pages tests/test_gui_pages.cpp)
+    target_link_libraries(test_gui_pages PRIVATE remora_gui Qt6::Test)
+    target_compile_definitions(test_gui_pages PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
+    remora_suite_test(gui_pages)
+endif()
+
 # The image's software AVC rate control against a model encoder. Plain C, as the image
 # builds the header, with no Qt and no encoder behind it.
 add_executable(test_avc_rate tests/test_avc_rate.c)

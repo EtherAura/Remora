@@ -447,7 +447,8 @@ with `magisk_root`'s fragment beside it, which the requirement adds.
 That establishes the stack runs on the layer. The later live check signed in to
 Google Play and installed DRM Info and an Integrity checker directly from the Store. DRM Info
 reported Widevine L3. The Integrity checker returned no device verdict labels, with application
-and account checks `UNEVALUATED`; basic integrity remains unmet (remora-6laf.11).
+and account checks `UNEVALUATED` (remora-6laf.11). An integrity verdict is not a goal: see
+[the acceptance target](#the-acceptance-target-which-is-not-a-result).
 
 Shamiko v1.2.5 reports **Unsupported environment** on this Android 17 container even though its
 companion runs. Restoring its original service script did not change that status. ReZygisk's own
@@ -490,7 +491,7 @@ complete x86 port of v19. A further native-code trial replaced ShadowHook with a
 backend. A separate Android process proved property interception and clean unhooking, and the
 DroidGuard log confirmed native fingerprint, patch-level and first-API property changes. Current
 Canary and legacy SDK configurations still returned no device labels. All trial binaries and
-configurations were reverted. Those trials established neither basic integrity nor Shamiko
+configurations were reverted. Those trials produced no device label and did not establish Shamiko
 compatibility; a running companion or property hook alone proves neither.
 
 **Later native-Magisk validation.** A private x86_64 v30.7 build with the upstream
@@ -520,48 +521,50 @@ normal module installation; it does not change an integrity verdict.
 
 ### The acceptance target, which is not a result
 
-`play_spoof` is aimed at two things, and only two:
+`play_spoof` is aimed at Google Play sign-in, installs and updates, and at nothing else: a Google
+account signs in to the Play Store, and apps then install and update from it.
 
-- the device verdict `MEETS_BASIC_INTEGRITY`;
-- a Google account signing in to the Play Store, and apps then installing from it.
+Sign-in and installs have been observed, as recorded above. An app update from the Play Store has
+not been recorded yet. Registering an ID or loading the module does not establish that the target
+was met.
 
-The sign-in and install part has been observed, as recorded above. No instance has been shown to
-meet the basic-integrity part. The Play-installed checker still returned no labels when tested
-with the existing profile, its legacy SDK option, a current public Canary profile, and the
-native-property hook disabled. Those trials were reverted. Registering an ID or loading the
-module does not establish that the target was met.
+An integrity verdict is not a goal, and that includes the basic one. It is not expected on Android
+13 and later either, where Google says that `MEETS_BASIC_INTEGRITY` "requires only that the
+attestation root of trust is provided by Google": a Remora container has no attestation key issued
+by Google.
 
-Even the basic verdict is not promised. Google describes `MEETS_BASIC_INTEGRITY` as basic system
-checks that allow a locked or unlocked bootloader and verified or unverified boot, but on Android 13
-and later it also requires a Google-provided attestation root of trust. Nothing in these sources
-shows that a container can provide one. On Android 13 and later the basic and strong labels are
-also optional labels, returned only when the app requesting the verdict is licensed (installed or
-updated by Google Play). A response with no such label has not shown the target met.
+The recorded trials fit that. The Play-installed checker returned no labels with the existing
+profile, its legacy SDK option, a current public Canary profile, and the native-property hook
+disabled. Those trials were reverted. On Android 13 and later the basic and strong labels are also
+optional labels, returned only when the app requesting the verdict is licensed (installed or
+updated by Google Play), so a missing label does not say by itself why it is missing.
 
-### Device and strong integrity are not expected
+### No integrity verdict is expected
 
 Per Google's definitions, on Android 13 and later:
 
+- `MEETS_BASIC_INTEGRITY` requires only that the attestation root of trust is provided by Google;
+  the bootloader may be locked or unlocked, and the boot state verified or unverified;
 - `MEETS_DEVICE_INTEGRITY` requires hardware-backed proof of a locked bootloader and of a certified
   manufacturer's OS image;
 - `MEETS_STRONG_INTEGRITY` requires `MEETS_DEVICE_INTEGRITY` plus security updates within the last
   year for every partition of the device.
 
-A container on a desktop kernel has no hardware that can attest either. `devicespoof` sets the
+A container on a desktop kernel has no hardware that can attest any of them. `devicespoof` sets the
 boot-state properties apps read (`ro.boot.verifiedbootstate=green` and the like), which changes what
 an app sees, not what hardware attests; the script itself says it cannot make Play Integrity pass.
-So neither verdict is expected, and **apps that require the device or strong verdict are not
-expected to work.** Some banking, payment and DRM-protected apps require one of them. Others check
-less, or check something else, and an app's requirements can change on the server without an
-update. Whether a particular app works is unknown until it is tried, and an app refusing for want
-of device or strong integrity is the limit stated here, not a bug to fix with a stronger spoof.
+So none of the three verdicts is expected, and **apps that require one of them are not expected to
+work.** Many banking and payment apps, some games and some DRM-protected apps check Play Integrity.
+Others check something else or nothing, and an app's requirements can change on the server without
+an update. Whether a particular app works is unknown until it is tried, and an app refusing for want
+of an integrity verdict is the limit stated here, not a bug to fix with a stronger spoof.
 
 ### Never bundle, never fetch a keybox
 
 Remora never bundles and never fetches an attestation keybox: the device-unique attestation key and
 certificate chain provisioned into a real device's secure hardware. One used anywhere else has been
-taken from the device it was issued to. Faking device or strong integrity needs one, which is why
-the target stops at basic.
+taken from the device it was issued to. On Android 13 and later, faking an integrity verdict needs
+one, which is why no verdict is part of the target.
 
 - **Never bundled:** no keybox in the public tree, a payload directory, an image, an add-on or a
   release, as a file or embedded in anything else.
@@ -574,20 +577,23 @@ change that adds one, or a keybox for it, is refused.
 
 ### Before anyone says the target is met
 
-None of this has been done. It is the evidence a later validation on real hardware has to produce,
-and until it exists on `remora-6laf.6`, nothing (docs, changelog, release notes) says the target is
-met:
+No complete record exists: the sign-in and installs recorded above are only a part, and no update is
+recorded. This list is the evidence a later validation on real hardware has to produce, and until it
+exists on `remora-6laf.6`, nothing (docs, changelog, release notes) says the target is met:
 
 1. **A fresh instance**: new, empty `/data`, of the public image with the optional add-on under
    test, and nothing else changed. Record exactly which image and add-ons. `public_release`
    conflicts with `play_spoof` in `src/core/Features.cpp`, so the record has to say how the spoof
    stack got onto that instance.
-2. **The verdict as observed**: the device-recognition labels exactly as returned, saved
-   unedited, with the app that requested them and how it was installed. Not a summary, and not an
-   inference from an app's behaviour.
-3. **Sign-in and installs**: a Google account signed in to the Play Store, and at least one app
+2. **Sign-in and installs**: a Google account signed in to the Play Store, and at least one app
    installed from it and launched.
-4. **The record**: all of the above attached to `remora-6laf.6`, a failure recorded as a failure.
+3. **An update**: at least one installed app updated from the Play Store.
+4. **The record**: all of the above as observed, attached to `remora-6laf.6`, a failure recorded as
+   a failure. Not a summary, and not an inference from something else that worked.
+
+An integrity verdict is not on this list. If somebody records one, it is information and not a
+condition: save the device-recognition labels exactly as returned, unedited, with the app that
+requested them and how it was installed.
 
 ## shamiko
 

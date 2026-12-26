@@ -43,17 +43,23 @@ void Recorder::audioUnavailable() {
 }
 
 bool Recorder::writeHeader(QString *error) {
+    const auto fail = [error](const QString &why) {
+        if (error) *error = why;
+        return false;
+    };
+    // Even a failed attempt can leave streams in fmt_. Never add them a second time.
+    if (headerAttempted_) return fail(QStringLiteral("container header write already attempted"));
+    headerAttempted_ = true;
     AVCodecID id;
     switch (codecId_) {
         case kCodecH264: id = AV_CODEC_ID_H264; break;
         case kCodecH265: id = AV_CODEC_ID_HEVC; break;
         case kCodecAv1: id = AV_CODEC_ID_AV1; break;
         default:
-            if (error) *error = QStringLiteral("unrecordable codec 0x%1").arg(codecId_, 2, 16, QLatin1Char('0'));
-            return false;
+            return fail(QStringLiteral("unrecordable codec 0x%1").arg(codecId_, 2, 16, QLatin1Char('0')));
     }
     stream_ = avformat_new_stream(fmt_, nullptr);
-    if (!stream_) return false;
+    if (!stream_) return fail(QStringLiteral("video stream allocation failed"));
     stream_->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
     stream_->codecpar->codec_id = id;
     stream_->codecpar->width = size_.width();
@@ -63,7 +69,7 @@ bool Recorder::writeHeader(QString *error) {
         // and convert as the container demands, same as the reference recorder relies on.
         auto *ed = static_cast<uint8_t *>(av_mallocz(extradata_.size()
                                                      + AV_INPUT_BUFFER_PADDING_SIZE));
-        if (!ed) return false;
+        if (!ed) return fail(QStringLiteral("video config allocation failed"));
         memcpy(ed, extradata_.constData(), extradata_.size());
         stream_->codecpar->extradata = ed;
         stream_->codecpar->extradata_size = extradata_.size();
@@ -92,28 +98,29 @@ bool Recorder::writeHeader(QString *error) {
             if (!audioExtradata_.isEmpty()) {
                 auto *aed = static_cast<uint8_t *>(av_mallocz(audioExtradata_.size()
                                                               + AV_INPUT_BUFFER_PADDING_SIZE));
-                if (!aed) return false;
+                if (!aed) return fail(QStringLiteral("audio config allocation failed"));
                 memcpy(aed, audioExtradata_.constData(), audioExtradata_.size());
                 audioStream_->codecpar->extradata = aed;
                 audioStream_->codecpar->extradata_size = audioExtradata_.size();
             }
             audioStream_->time_base = {1, 1000000};
+        } else {
+            qWarning("mirror: audio stream allocation failed — recording video only");
         }
     }
 
-    if (avformat_write_header(fmt_, nullptr) < 0) {
-        if (error) *error = QStringLiteral("container header write failed");
-        return false;
-    }
+    if (avformat_write_header(fmt_, nullptr) < 0)
+        return fail(QStringLiteral("container header write failed"));
     headerWritten_ = true;
     return true;
 }
 
 bool Recorder::writePacket(const MediaPacket &pkt, AVStream *stream, QString *error) {
     AVPacket *p = av_packet_alloc();
-    if (av_new_packet(p, pkt.payload.size()) < 0) {
+    if (!p || av_new_packet(p, pkt.payload.size()) < 0) {
         av_packet_free(&p);
-        return true;
+        if (error) *error = QStringLiteral("record packet allocation failed");
+        return false;
     }
     memcpy(p->data, pkt.payload.constData(), pkt.payload.size());
     const qint64 pts = pkt.ptsUs ? qint64(*pkt.ptsUs) : 0;
@@ -197,6 +204,13 @@ void Recorder::finalize() {
     if (finalized_) return;
     finalized_ = true;
     if (!fmt_) return;
+    // Audio may have answered after the last picture, or not at all. There is no next
+    // push() to start the recording with whatever streams we have.
+    if (!headerAttempted_ && !pendingVideo_.isEmpty()) {
+        QString error;
+        if (!writeHeader(&error) || !flushPending(&error))
+            qWarning("mirror: could not finish recording: %s", qUtf8Printable(error));
+    }
     if (headerWritten_) av_write_trailer(fmt_);
     if (fmt_->pb) avio_closep(&fmt_->pb);
     avformat_free_context(fmt_);

@@ -255,6 +255,7 @@ public:
     bool ashmemNodeMissing = false;  // the in-container ashmem probe reports NO_ASHMEM
     bool venusProcAlive = true;    // `ps -C virgl_test_server` scoped to this profile's socket path
     bool venusSocketPresent = true;  // `[ -S <dir>/venus.sock ]`
+    bool venusSocketAppears = true;  // a new server binds its socket after detach
     // Consumers the host encoder is serving, as the `ss` probe reports them. -1 = no `ss` on this
     // host, which must read as UNKNOWN and never as a starved mirror (bd remora-e5x.14).
     int servedConsumers = 1;
@@ -655,9 +656,8 @@ public:
             return R(0, orphanEncoderPids);
         if (argv.value(0) == "sh" && cmd.contains("ps -C remora-frame-encoder"))
             return hostEncoderProcAlive ? R(0) : R(1);
-        // Once the server has been spawned its socket appears, so the post-spawn wait terminates.
         if (argv.value(0) == "sh" && cmd.contains("venus.sock"))
-            return (venusSocketPresent || spawnCount > 0) ? R(0) : R(1);
+            return venusSocketPresent ? R(0) : R(1);
         if (argv.mid(0, 2) == QStringList{"adb", "disconnect"}) return R(0);
         if (argv.value(0) == "ssh") {
             // sshArgv now sends `/bin/sh -c '<payload>'` so a non-POSIX login shell cannot swallow
@@ -694,8 +694,10 @@ public:
     }
     Detached spawnDetached(const QStringList &argv, const QMap<QString, QString> &env) override {
         calls << "DETACH " + argv.join(QLatin1Char(' '));
+        // Venus polls its socket, not detachedAlive() (which increments spawnCount).
+        if (argv.value(1) == "--venus") venusSocketPresent = venusSocketAppears;
         // Some of what a detached child is told lives ONLY in its environment — the render
-        // server's frame socket and display pin are read once at startup and appear in no argv.
+        // server's display size is read once at startup and appears in no argv.
         detachedEnv = env;
         return Detached{4242, detachedLog};
     }
@@ -1469,6 +1471,43 @@ static RemoraConfig withDataDir(const QString &dataDir,
     return c;
 }
 
+static RemoraConfig venusConfig(const QTemporaryDir &dir) {
+    auto cfg = withDataDir(dir.filePath("data"));
+    cfg.gpu.mode = GpuMode::Host;
+    cfg.gpu.venus = true;
+    cfg.gpu.venusServerPath = dir.filePath("bin/virgl_test_server");
+    cfg.gpu.venusLibDir = dir.filePath("lib");
+    cfg.gpu.venusSocketDir = dir.filePath("socket");
+    return cfg;
+}
+
+struct VenusProbeSpawner : FakeSpawner {
+    QList<QStringList> commands;
+    QHash<QStringList, QByteArray> copies;
+    void writeCopy(const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(file.write(bytes), bytes.size());
+        QVERIFY(file.flush());
+    }
+    ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                   const LineSink &log) override {
+        if (argv.value(0) == "docker" &&
+            (argv.value(1) == "create" || argv.value(1) == "cp" || argv.value(1) == "rm"))
+            commands.append(argv);
+        if (copies.contains(argv)) writeCopy(argv.last(), copies.value(argv));
+        return FakeSpawner::run(argv, env, log);
+    }
+};
+
+static bool runVenusSteps(Spawner &sp, const RunContext &ctx, LogSink &sink) {
+    auto deployer = makeDeployer(Backend::Bare, sp, 24, 0);
+    QVector<Step> steps;
+    for (const Step &step : deployer->steps(ctx))
+        if (step.name == "host-prereqs" || step.name == "provision") steps.append(step);
+    return runChain(steps, sink);
+}
+
 // An `ssh` that behaves as OpenSSH 10.1 and newer do towards a server with no post-quantum key
 // exchange: the warning on stderr, CR LF and all, then whatever `reply` does (remora-uguj). With
 // QUIET_SSH set it is the same ssh without the warning. Builtins only, so PATH may hold nothing else.
@@ -1535,7 +1574,10 @@ class TestEngine : public QObject {
     Q_OBJECT
     enum class AddressPath { Bare, Remote, Fallback, Pinned };
     enum class HandshakePath { Initial, Reconnect, Direct };
-    enum class VenusOutcome { Overlay, MissingHal, GrallocFailed, BuildPropFailed };
+    enum class VenusOutcome { Overlay, MissingHal, GrallocFailed, BuildPropFailed, SocketDirFailed };
+    enum class SaveFault { NoFault, Open, ShortWrite, Flush, Rename };
+    enum class OverlayPath { Missing, Existing, Symlink, Dangling, EmptyDir };
+    enum class VenusSetup { Fresh, Stale, Running, NeverBinds, AbiMismatch, MissingDir, MissingServer };
     enum class ProvisionPath { Start, ReplaceOwn, Stale };
     enum class ProvisionOutcome { Start, StartAndMark, Recreate, Create };
     // By default every probe agrees with the profile in provisionInspectEvidence.
@@ -2304,6 +2346,7 @@ esac
         using enum VenusOutcome;
         row("success", Overlay, {}, {});
         row("success-with-stderr", Overlay, {}, {0, {}, missing});
+        row("socket-directory", SocketDirFailed, {}, {});
         row("missing-hal", MissingHal, {}, {1, {}, "Error response from daemon: " + missing});
         row("missing-hal-legacy", MissingHal, {}, {1, {}, legacy});
         row("legacy-daemon", MissingHal, {}, {1, {}, "docker: Error response from daemon: " + legacy});
@@ -2353,36 +2396,14 @@ esac
         QVERIFY(dir.isValid());
         const QString overlay = dir.filePath("venus build.prop");
         const QString probe = overlay + ".gralloc-probe";
-        auto cfg = withDataDir(dir.filePath("data"));
-        cfg.gpu.mode = GpuMode::Host;
-        cfg.gpu.venus = true;
-        cfg.gpu.venusServerPath = dir.filePath("bin/virgl_test_server");
-        cfg.gpu.venusLibDir = dir.filePath("lib");
-        cfg.gpu.venusSocketDir = dir.filePath("socket");
+        const auto cfg = venusConfig(dir);
         auto ctx = makeContext(cfg, Backend::Bare);
         QVERIFY(ctx.rc.venus);
         ctx.statusPath = dir.filePath("status");
         ctx.rc.buildPropOverlay = overlay;
         ctx.dockerRunArgv = buildDockerRunArgv(ctx.rc);
 
-        struct ProbeSpawner : FakeSpawner {
-            QList<QStringList> commands;
-            QHash<QStringList, QByteArray> copies;
-            void writeCopy(const QString &path, const QByteArray &bytes) {
-                QFile file(path);
-                QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
-                QCOMPARE(file.write(bytes), bytes.size());
-                QVERIFY(file.flush());
-            }
-            ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
-                           const LineSink &log) override {
-                if (argv.value(0) == "docker" &&
-                    (argv.value(1) == "create" || argv.value(1) == "cp" || argv.value(1) == "rm"))
-                    commands.append(argv);
-                if (copies.contains(argv)) writeCopy(argv.last(), copies.value(argv));
-                return FakeSpawner::run(argv, env, log);
-            }
-        } sp;
+        VenusProbeSpawner sp;
         const QStringList create{"docker", "create", ctx.rc.imageTag};
         const QStringList copyProp{"docker", "cp", id + ":/vendor/build.prop", overlay + ".tmp"};
         const QStringList copyHal{"docker", "cp", id + ":" + library, probe};
@@ -2391,6 +2412,11 @@ esac
         sp.provisionReplies[copyProp] = prop;
         sp.provisionReplies[copyHal] = gralloc;
         sp.provisionReplies[remove] = cleanup;
+        if (expected == VenusOutcome::SocketDirFailed) {
+            sp.venusProcAlive = false;
+            sp.venusSocketPresent = false;
+            sp.mkdirResults[*ctx.rc.venusSocketDir] = {1, {}, "Permission denied"};
+        }
         if (prop.rc == 0) sp.copies[copyProp] = "ro.product.name=probe\n";
         // A failed copy can leave a partial file. Make its removal observable on every path.
         sp.copies[copyHal] = "probe";
@@ -2410,18 +2436,14 @@ esac
                 }
             }
         } sink;
-        auto deployer = makeDeployer(Backend::Bare, sp, 24, 0);
-        QVector<Step> steps;
-        for (const Step &step : deployer->steps(ctx))
-            if (step.name == "host-prereqs" || step.name == "provision") steps.append(step);
         using enum VenusOutcome;
         const bool ok = expected == Overlay;
-        QCOMPARE(runChain(steps, sink), ok);
+        QCOMPARE(runVenusSteps(sp, ctx, sink), ok);
         QCOMPARE(sink.of("host-prereqs"), ok ? StepState::Ok : StepState::Failed);
         QCOMPARE(sink.of("provision"), ok ? StepState::Ok : StepState::Skipped);
         QCOMPARE(sp.commands, (QList<QStringList>{create, copyProp, copyHal, remove}));
         QVERIFY(!QFileInfo::exists(probe));
-        QCOMPARE(QFileInfo::exists(overlay), ok);
+        QCOMPARE(QFileInfo::exists(overlay), ok || expected == SocketDirFailed);
         if (ok) {
             QVERIFY(sink.detail.contains("venus server already on " + *cfg.gpu.venusSocketDir +
                                          "/venus.sock"));
@@ -2431,6 +2453,12 @@ esac
             const QByteArray contents = file.readAll();
             QVERIFY(contents.contains("ro.product.name=probe\n"));
             QVERIFY(contents.contains("ro.hardware.vulkan=virtio\n"));
+        } else if (expected == SocketDirFailed) {
+            QCOMPARE(sp.calls.count("mkdir -p " + *ctx.rc.venusSocketDir), 1);
+            QVERIFY(sink.detail.contains("mkdir"));
+            QVERIFY(sink.detail.contains(*ctx.rc.venusSocketDir));
+            QCOMPARE(sink.stderrTail, QStringLiteral("Permission denied"));
+            QVERIFY(!spawnsProgram(sp, "DETACH"));
         } else if (expected == BuildPropFailed) {
             QCOMPARE(sink.detail, "venus: could not read /vendor/build.prop from the image");
             QCOMPARE(sink.stderrTail, prop.stderrTail);
@@ -2457,6 +2485,122 @@ esac
                                          ? QStringLiteral("exit status %1").arg(cleanup.rc)
                                          : cleanup.stderrTail.trimmed()));
         }
+    }
+
+    void venusOverlayRequiresCompleteSave_data() {
+        QTest::addColumn<SaveFault>("fault");
+        QTest::addColumn<OverlayPath>("destination");
+        QTest::addColumn<QString>("reason");
+        using enum SaveFault;
+        using enum OverlayPath;
+        QTest::newRow("short-write") << ShortWrite << Existing << QStringLiteral("short write");
+        QTest::newRow("late-flush") << Flush << Existing << QStringLiteral("flush failed");
+        QTest::newRow("open") << Open << Existing << QStringLiteral("open failed");
+        QTest::newRow("rename") << Rename << Existing << QStringLiteral("rename failed");
+        QTest::newRow("failed-with-link") << Flush << Symlink << QStringLiteral("flush failed");
+        QTest::newRow("new") << NoFault << Missing << QString();
+        QTest::newRow("replace") << NoFault << Existing << QString();
+        QTest::newRow("symlink") << NoFault << Symlink << QString();
+        QTest::newRow("dangling-link") << NoFault << Dangling << QString();
+        QTest::newRow("docker-directory") << NoFault << EmptyDir << QString();
+    }
+
+    void venusOverlayRequiresCompleteSave() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        QFETCH(SaveFault, fault);
+        QFETCH(OverlayPath, destination);
+        QFETCH(QString, reason);
+        using enum SaveFault;
+        using enum OverlayPath;
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString parent = dir.filePath(QStringLiteral("cache's %2\nfolder"));
+        QVERIFY(QDir().mkdir(parent));
+        const QString name = QStringLiteral("venus build.prop");
+        const QString overlay = QDir(parent).filePath(name);
+        const QString absent = dir.filePath("absent");
+#ifdef Q_OS_UNIX
+        const auto mask = ::umask(destination == Existing ? 0027 : 0022);
+        const auto restore = qScopeGuard([mask] { ::umask(mask); });
+#endif
+        const QByteArray previous =
+            venusBuildPropLines({"ro.product.name=previous"}).join('\n').toUtf8();
+        QFile original(dir.filePath("previous"));
+        QVERIFY(original.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(original.write(previous), previous.size());
+        QVERIFY(original.flush());
+        original.close();
+        if (destination == Existing) QVERIFY(QFile::copy(original.fileName(), overlay));
+        if (destination == Symlink) QVERIFY(QFile::link(original.fileName(), overlay));
+        if (destination == Dangling) QVERIFY(QFile::link(absent, overlay));
+        if (destination == EmptyDir) QVERIFY(QDir().mkdir(overlay));
+
+        auto ctx = makeContext(venusConfig(dir), Backend::Bare);
+        QVERIFY(ctx.rc.venus);
+        ctx.statusPath = dir.filePath("status");
+        ctx.rc.buildPropOverlay = overlay;
+        ctx.dockerRunArgv = buildDockerRunArgv(ctx.rc);
+        const QStringList input{QStringLiteral("ro.product.name=Écran 日本語"),
+                                QStringLiteral("ro.hardware.vulkan=intel"),
+                                QStringLiteral("ro.hardware.egl.extra=keep"), QString(), QString()};
+        const QByteArray expected = venusBuildPropLines(input).join('\n').toUtf8();
+
+        struct SaveSpawner : VenusProbeSpawner {
+            SaveFault fault;
+            QString target;
+            StagedWrite raw{-1, false};
+            StagedWrite writeStage(QFile &file, const QByteArray &bytes) override {
+                // A competing link must fail the exclusive open, not redirect the write.
+                if (fault == Open) QFile::link(target, file.fileName());
+                // Really write one byte less, with no file error. For a late failure report
+                // only a false flush result after accepting every byte.
+                raw = Spawner::writeStage(file, fault == ShortWrite ? bytes.chopped(1) : bytes);
+                if (fault == Rename) QFile::remove(file.fileName());
+                return {raw.written, raw.flushed && fault != Flush};
+            }
+        } sp;
+        sp.fault = fault;
+        sp.target = original.fileName();
+        const QStringList create{"docker", "create", ctx.rc.imageTag};
+        const QStringList copyProp{"docker", "cp", "probe:/vendor/build.prop", overlay + ".tmp"};
+        const QStringList copyHal{"docker", "cp", "probe:/vendor/lib64/hw/gralloc.minigbm_gbm_mesa.so",
+                                  overlay + ".gralloc-probe"};
+        const QStringList remove{"docker", "rm", "probe"};
+        sp.provisionReplies[create] = {0, "probe\n", {}};
+        sp.provisionReplies[copyProp] = {};
+        sp.provisionReplies[copyHal] = {};
+        sp.provisionReplies[remove] = {};
+        sp.copies[copyProp] = input.join('\n').toUtf8();
+        sp.copies[copyHal] = "probe";
+
+        RecordingSink sink;
+        const bool ok = fault == NoFault;
+        const bool ran = runVenusSteps(sp, ctx, sink);
+        QCOMPARE(sink.of("host-prereqs"), ok ? StepState::Ok : StepState::Failed);
+        QCOMPARE(sink.of("provision"), ok ? StepState::Ok : StepState::Skipped);
+        QCOMPARE(ran, ok);
+        QCOMPARE(sp.commands, (QList<QStringList>{create, copyProp, copyHal, remove}));
+        if (!ok) {
+            const QString prefix = QStringLiteral("host-prereqs: venus: cannot write %1 — ").arg(overlay);
+            QVERIFY2(sink.details.value(0).startsWith(prefix + reason), qPrintable(sink.details.join('\n')));
+            QVERIFY(!hasCall(sp, "docker start"));
+            QVERIFY(!hasCall(sp, "docker run"));
+        }
+        if (fault != Open) {
+            QCOMPARE(sp.raw.written, expected.size() - (fault == ShortWrite ? 1 : 0));
+            QVERIFY(sp.raw.flushed);
+        }
+        QCOMPARE(exportEntries(parent), QStringList{name});  // includes hidden stages and both copies
+        QCOMPARE(QFileInfo(overlay).isSymLink(), !ok && destination == Symlink);
+        QVERIFY(QFileInfo(overlay).isFile());
+        QFile file(overlay);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), ok ? expected : previous);
+        if (ok) QCOMPARE(file.permissions(), original.permissions());
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        QCOMPARE(original.readAll(), previous);
+        QVERIFY(!QFileInfo::exists(absent));
     }
 
     // bd remora-6279 — the trimmed cpufreq tree must be built BEFORE the container is created,
@@ -9086,6 +9230,120 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         }
     }
 
+    void venusRequiresSocketPreparation_data() {
+        QTest::addColumn<VenusSetup>("setup");
+        QTest::addColumn<bool>("hostEncode");
+        QTest::addColumn<QString>("dir");
+        QTest::addColumn<QStringList>("failedCommand");
+        QTest::addColumn<ProcResult>("failure");
+
+        using enum VenusSetup;
+        const auto row = [](const char *tag, VenusSetup setup, bool encode, const QString &dir,
+                            const QStringList &cmd = {}, const ProcResult &failure = {}) {
+            QTest::newRow(tag) << setup << encode << dir << cmd << failure;
+        };
+        const auto mkdirFails = [&](const char *tag, const QString &dir, const ProcResult &reply) {
+            row(tag, Fresh, true, dir, {"mkdir", "-p", dir}, reply);
+        };
+        const QString dir = QStringLiteral("/run/venus sockets");
+        const QString sock = dir + "/venus.sock";
+        const QStringList chmod{"chmod", "0777", sock};
+        mkdirFails("mkdir-file", dir, {1, {}, "File exists"});
+        mkdirFails("mkdir-dangling-link", dir + "\nlink", {1, {}, "No such file or directory"});
+        mkdirFails("mkdir-empty", QStringLiteral(""), {1, {}, "No such file or directory"});
+        mkdirFails("mkdir-silent-timeout", dir, {124, {}, {}});
+        row("stale-unlink", Stale, true, dir, {"rm", "-f", sock}, {1, {}, "Read-only file system"});
+        row("never-binds", NeverBinds, true, dir);
+        row("chmod-start", Fresh, true, dir, chmod, {1, {}, "Operation not permitted\n"});
+        row("chmod-adopt", Running, true, dir, chmod, {1, {}, "Permission denied"});
+        row("chmod-render-only", Running, false, dir, chmod, {124, {}, "chmod: interrupted"});
+        row("start", Fresh, true, dir);
+        row("adopt", Running, true, dir);
+        row("adopt-render-only", Running, false, dir);
+        row("abi-mismatch", AbiMismatch, true, dir);
+        row("missing-dir", MissingDir, true, dir);
+        row("missing-server", MissingServer, true, dir);
+    }
+
+    void venusRequiresSocketPreparation() {
+        QFETCH(VenusSetup, setup);
+        QFETCH(bool, hostEncode);
+        QFETCH(QString, dir);
+        QFETCH(QStringList, failedCommand);
+        QFETCH(ProcResult, failure);
+        using enum VenusSetup;
+        auto rc = resolve(RemoraConfig{}, Backend::Bare);
+        rc.venus = true;
+        if (setup != MissingServer)
+            rc.venusServerPath = QStringLiteral("/opt/venus/bin/virgl_test_server");
+        if (setup != MissingDir) rc.venusSocketDir = dir;
+        rc.hostEncode = hostEncode;
+        rc.hostEncodeFrameSocket = QStringLiteral("/run/frames/frame.sock");
+        const QString sock = dir + "/venus.sock";
+
+        FakeSpawner sp;
+        const bool healthy = setup == Running || setup == AbiMismatch;
+        sp.venusProcAlive = healthy || setup == NeverBinds;
+        sp.venusSocketPresent = healthy || setup == Stale;
+        sp.venusSocketAppears = setup != NeverBinds;
+        if (setup == AbiMismatch)
+            sp.nvidiaVersionScanOut = QStringLiteral(
+                "NVRM version: NVIDIA Kernel Module 610.43.03\n"
+                "/usr/lib64/libnvidia-glcore.so.610.43.030\n");
+        if (!failedCommand.isEmpty()) sp.provisionReplies[failedCommand] = failure;
+
+        const StepResult r = ensureVenusServer(sp, rc, {});
+        if (setup == MissingDir || setup == MissingServer) {
+            QVERIFY(!r.ok);
+            QVERIFY(r.detail.contains("remora venus-build"));
+            QVERIFY(spawnerUntouched(sp));
+            return;
+        }
+        if (setup == AbiMismatch) {
+            QVERIFY(!r.ok);
+            QVERIFY(r.detail.contains("Reboot"));
+            QCOMPARE(sp.calls, QStringList{"sh -c " + kNvidiaVersionScan});
+            return;
+        }
+        if (!failedCommand.isEmpty()) {
+            QVERIFY(!r.ok);
+            QVERIFY2(r.detail.contains(failedCommand.join(' ')), qPrintable(r.detail));
+            QVERIFY(!r.detail.contains("started"));
+            QVERIFY(!r.detail.contains("already on"));
+            QCOMPARE(r.stderrTail, failure.stderrTail);
+            QCOMPARE(sp.calls.last(), failedCommand.join(' '));
+        } else if (setup == NeverBinds) {
+            QVERIFY(!r.ok);
+            QCOMPARE(r.detail, "venus: render server started but " + sock + " never appeared");
+            QCOMPARE(sp.calls.count("sh -c [ -S '" + sock + "' ]"), 1 + 40);
+            QCOMPARE(sp.waitedMs, 40 * 250);
+        } else {
+            QVERIFY2(r.ok, qPrintable(r.detail));
+            const QString ready = setup == Running ? QStringLiteral("venus server already on %1")
+                                                   : QStringLiteral("venus server started on %1");
+            QCOMPARE(r.detail, ready.arg(sock));
+        }
+        if (failedCommand.value(0) == "mkdir" || failedCommand.value(0) == "rm") {
+            if (failedCommand.value(0) == "mkdir") QVERIFY(!spawnsProgram(sp, "rm"));
+            QVERIFY(!spawnsProgram(sp, "DETACH"));
+            QVERIFY(!spawnsProgram(sp, "chmod"));
+            return;
+        }
+        if (setup == Running) {
+            QVERIFY(!spawnsProgram(sp, "rm"));
+            QVERIFY(!spawnsProgram(sp, "DETACH"));
+        } else {
+            QCOMPARE(countCalls(sp, "DETACH "), 1);
+            QVERIFY(sp.calls.contains("DETACH " + *rc.venusServerPath +
+                                      " --venus --multi-clients --socket-path " + sock));
+            QVERIFY(!sp.detachedEnv.contains(QStringLiteral("REMORA_FRAME_SOCKET")));
+        }
+        if (setup == NeverBinds)
+            QVERIFY(!spawnsProgram(sp, "chmod"));
+        else
+            QCOMPARE(sp.calls.count("chmod 0777 " + sock), 1);
+    }
+
     // bd remora-7qs — the server binds its socket with no mode of its own, so it lands at
     // 0777 & ~umask: the umask of whoever started Remora. At 022 that is srwxr-xr-x, and connect(2)
     // needs write, so inside the container SurfaceFlinger (uid 1000) connects while every app UID
@@ -9617,6 +9875,25 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         QVERIFY(doConnect(sp, ctx, sink, 5, 0, 0, 3).ok);
         QVERIFY(hasCall(sp, "virgl_test_server"));
         QVERIFY(hasCall(sp, "rm"));  // the stale inode is cleared before the restart
+    }
+
+    void connectWarnsButContinuesOnVenusPermissionFailure() {
+        auto ctx = makeContext(RemoraConfig{}, Backend::Bare);
+        ctx.rc.venus = true;
+        ctx.rc.venusServerPath = QStringLiteral("/opt/venus/bin/virgl_test_server");
+        ctx.rc.venusSocketDir = QStringLiteral("/run/venus");
+        const QString sock = *ctx.rc.venusSocketDir + "/venus.sock";
+        FakeSpawner sp;
+        sp.provisionReplies[{"chmod", "0777", sock}] = {1, {}, "Permission denied"};
+        struct : RecordingSink {
+            QStringList warnings;
+            void line(const QString &step, const QString &stream, const QString &text) override {
+                if (step == "connect" && stream == "stderr") warnings << text;
+            }
+        } sink;
+        QVERIFY(doConnect(sp, ctx, sink, 5, 0, 0, 3).ok);
+        QVERIFY(sink.warnings.join('\n').contains("chmod 0777 " + sock));
+        QVERIFY(hasCall(sp, "mirror -s"));
     }
 
     // venus=false must leave connect byte-identical to before the feature existed.
