@@ -23,11 +23,20 @@ extern "C" {
 namespace remora::mirror {
 
 Decoder::~Decoder() {
+    releaseSurfaces();
+    if (hwDevice_) av_buffer_unref(&hwDevice_);
+}
+
+bool Decoder::usingCuda() const {
+    // The device can be warm even after libavcodec chose a software fallback.
+    return ctx_ && ctx_->pix_fmt == AV_PIX_FMT_CUDA && cudaContext();
+}
+
+void Decoder::releaseSurfaces() {
     if (pkt_) av_packet_free(&pkt_);
     if (swFrame_) av_frame_free(&swFrame_);
     if (frame_) av_frame_free(&frame_);
     if (ctx_) avcodec_free_context(&ctx_);
-    if (hwDevice_) av_buffer_unref(&hwDevice_);
 }
 
 // The get_format callback: prefer the hw surface format our device provides; any fallback is

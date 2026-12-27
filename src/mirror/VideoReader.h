@@ -43,6 +43,7 @@ public:
 public slots:
     void start();  // must run ON the reader thread: the socket is created here
     void stop();
+    void setVideoPaused(bool paused);
 
 signals:
     // One signal per demuxer event, queued across the thread boundary, which preserves both order

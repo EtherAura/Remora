@@ -69,6 +69,15 @@ With `host_encode`, frames go from Remora's own hwcomposer to a hardware encoder
 and the client reads the stream from that encoder. It is the route to hardware H.265 on NVIDIA,
 whose VA-API driver cannot encode. See [GPU Acceleration](GPU-Acceleration.md#what-the-gpu-means-for-the-mirror).
 
+When the host encodes H.264 or H.265 and the mirror uses NVIDIA hardware decoding,
+Remora frees the decoder and its video textures after the window has been minimized
+or hidden on another desktop for five seconds. Audio, input and recording continue.
+If all viewers are hidden and nobody is recording, a compatible NVIDIA host encoder
+also releases its video buffers. An older viewer keeps the encoder running.
+
+When you return, the last picture may stay on screen briefly while hardware video
+restarts. A new viewer can also wake the encoder, even on a still screen.
+
 On Linux Wayland, the mirror can render supported VA-API NV12 frames directly from
 DMA-BUFs. This avoids downloading each full-resolution frame and uploading it again.
 The client returns to the download path when the EGL driver cannot import a frame.

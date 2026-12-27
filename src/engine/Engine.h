@@ -18,6 +18,8 @@
 #include "core/StartMenu.h"      // Shortcut — writeShortcut's argument
 #include "core/Resolved.h"
 
+class QFile;
+
 namespace remora {
 
 // ─────────── the subprocess boundary (injectable for tests) ───────────
@@ -102,6 +104,8 @@ public:
     // The last `lines` lines of a LOCAL file, as `tail -n` prints them; empty when unreadable.
     // Reading a file is impurity like waiting is, so it has a real default the same way.
     virtual QString readTail(const QString &path, int lines);
+    // Replace a local file (a symlink itself, not its target). The error, or empty on success.
+    QString saveFileAtomically(const QString &path, const QByteArray &bytes);
     // Where `name` is on this machine's PATH, empty when it is not. A lookup on the real system,
     // so a fake can be a Windows client without OpenSSH and its refusal is tested on Linux.
     virtual QString findExecutable(const QString &name);
@@ -134,6 +138,15 @@ public:
     // there is no systemd user manager to ask, so non-systemd hosts keep the old behaviour.
     static QStringList scopedArgv(const QStringList &argv, bool haveSystemdUser,
                                   const QString &unit);
+
+protected:
+    // Leave the stage open. Even with injected I/O, saveFileAtomically checks both results
+    // and owns the close and rename.
+    struct StagedWrite {
+        qint64 written;
+        bool flushed;
+    };
+    virtual StagedWrite writeStage(QFile &file, const QByteArray &bytes);
 };
 
 class RealSpawner : public Spawner {

@@ -8,8 +8,9 @@ connection roles, session kinds — is in [MIRROR_AGENT.md](MIRROR_AGENT.md).
 `src/core/MirrorProto.{h,cpp}` implements the client side of this document and
 `tests/test_mirrorproto.cpp` pins it byte for byte; the agent's side is `Records.java`,
 `ControlReader.java` and `VideoStreamer.java` under `agent/src/com/remora/agent/`, and the host
-encoder's is `vendor/native/remora-frame-encoder.c`. A change to any of them is a change to this
-contract, and to the protocol version in the hello.
+encoder's is `vendor/native/remora-frame-encoder.c`. Changes to the agent contract require a
+new protocol version in the hello. The optional host-only messages in §2.1 are negotiated on
+a separate socket that has no hello.
 
 This is **protocol v3**. All integers are **big-endian**; `f32` is an IEEE-754 binary32, also
 big-endian. There is no alignment or padding.
@@ -38,7 +39,7 @@ u8  type
 | type | record | body |
 |---|---|---|
 | 0x01 | START | `u8 codec` |
-| 0x02 | FORMAT | `u32 width, u32 height, u8 flags` — bit 0: the size follows a client resize |
+| 0x02 | FORMAT | `u32 width, u32 height, u8 flags` — bit 0 marks a client resize, bit 1 advertises host video pause support (§2.1) |
 | 0x03 | CONFIG | codec configuration: H.264/H.265 parameter sets, the Opus ID header |
 | 0x04 | FRAME | `u64 ptsUs, u8 flags, data` — bit 0: key frame; `data` is at least one byte |
 | 0x05 | END | `u8 reason, UTF-8 detail` — reason 0: unavailable, carry on without this stream; 1: failed, stop |
@@ -76,6 +77,25 @@ stream above, with no hello: START and FORMAT on connect, CONFIG, then FRAMEs.
   every 300 ms as a keepalive on a still screen.
 - The client arms a first-frame deadline (45 s by default) and fails the session if no frame
   arrives within it.
+
+#### Pausing a host video stream
+
+On this socket only, FORMAT flag `0x02` lets the client send the following records back to
+the encoder using the framing in §1. Clients send nothing upstream unless the flag is set.
+This extension leaves the Android agent, the hello and the control connection unchanged.
+
+| Type | Record | Body | Effect |
+| --- | --- | --- | --- |
+| `0x50` | PAUSE | Empty | Stop sending this client FRAME records. |
+| `0x52` | RESUME | Empty | Resume at a keyframe, including on a still display. |
+
+Each connection starts active. A recording client stays active even when its window is
+hidden. The host H.264/H.265 NVENC encoder releases its codec and frame pools only when
+every attached client has paused. It continues to receive display updates and keeps the
+latest buffer available. A new client or RESUME wakes it. After a restart, existing
+connections receive FORMAT and CONFIG again, with the original timestamp origin and
+no second START. A paused client can still receive FORMAT and CONFIG when another client
+is active. Clients that never send either message keep the encoder running.
 
 ## 3. Control messages, client → agent
 

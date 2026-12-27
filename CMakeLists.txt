@@ -326,6 +326,7 @@ if(REMORA_ENCODER_DEPS_FOUND AND REMORA_HAVE_VULKAN_H)
         WORKING_DIRECTORY "${REMORA_NATIVE_DIR}"
         DEPENDS "${REMORA_NATIVE_DIR}/remora-frame-encoder.c"
                 "${REMORA_NATIVE_DIR}/remora-encoder-names.h"
+                "${REMORA_NATIVE_DIR}/remora-video-demand.h"
         COMMENT "Building vendor/native/remora-frame-encoder"
         VERBATIM)
     list(APPEND REMORA_NATIVE_OUTPUTS "${REMORA_NATIVE_DIR}/remora-frame-encoder")
@@ -592,6 +593,14 @@ add_executable(test_store tests/test_store.cpp)
 target_link_libraries(test_store PRIVATE remora_store remora_core Qt6::Test)
 target_compile_definitions(test_store PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
 remora_suite_test(store)
+
+# The offscreen workspace test uses HOME and the XDG directories, not Windows known folders.
+if(NOT WIN32)
+    add_executable(test_gui_pages tests/test_gui_pages.cpp)
+    target_link_libraries(test_gui_pages PRIVATE remora_gui Qt6::Test)
+    target_compile_definitions(test_gui_pages PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
+    remora_suite_test(gui_pages)
+endif()
 
 # The image's software AVC rate control against a model encoder. Plain C, as the image
 # builds the header, with no Qt and no encoder behind it.

@@ -236,6 +236,7 @@ std::optional<EncoderStatus> parseEncoderStatus(const QString &fileText) {
         else if (k == QLatin1String("publishers")) s.publishers = v.toInt();
         else if (k == QLatin1String("consumers")) s.consumers = v.toInt();
         else if (k == QLatin1String("black_stream")) s.blackStream = v.toInt();
+        else if (k == QLatin1String("pause_epoch")) s.pauseEpoch = v.toUInt();
     }
     if (s.state.isEmpty()) return std::nullopt;
     return s;

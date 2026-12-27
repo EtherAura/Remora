@@ -22,15 +22,25 @@ namespace remora::mirror {
 
 MirrorSession::MirrorSession(SessionOptions opts, QObject *parent)
     : QObject(parent), opts_(std::move(opts)) {
+    // A return right at the hide deadline must not briefly allocate two CUDA devices.
+    decoderJobs_.setMaxThreadCount(1);
     videoDrain_.setSingleShot(true);
     connect(&videoDrain_, &QTimer::timeout, this, &MirrorSession::drainVideoStream);
     firstFrameTimer_.setSingleShot(true);
     connect(&firstFrameTimer_, &QTimer::timeout, this, [this] {
         if (!frameSeen_) fail(QStringLiteral("no video frame within the first-frame timeout"));
     });
+    refreshTimeout_.setSingleShot(true);
+    connect(&refreshTimeout_, &QTimer::timeout, &refreshSocket_, &QLocalSocket::abort);
+    connect(&refreshSocket_, &QLocalSocket::readyRead, this, [this] {
+        refreshSocket_.readAll();
+    });
 }
 
-MirrorSession::~MirrorSession() { stop(); }
+MirrorSession::~MirrorSession() {
+    stop();
+    decoderJobs_.waitForDone();
+}
 
 // Free, not a member, so the worker thread can run it: it owns a LOCAL QProcess and reads no
 // member state, which is the whole reason the adb steps are safe to move off the GUI thread while
@@ -99,7 +109,7 @@ void MirrorSession::runAdbCaptureAsync(const QStringList &argv,
     });
 }
 
-void MirrorSession::warmDecoder() { decoder_.warmHardware(opts_.hwDecode); }
+void MirrorSession::warmDecoder() { decoder_->warmHardware(opts_.hwDecode); }
 
 // The adb server listens on every registered forward itself, so a leaked forward and a live
 // session's forward look identical from the outside — ownership has to be recorded. A QLockFile
@@ -640,9 +650,9 @@ void MirrorSession::startVideoReader() {
 }
 
 void MirrorSession::onReaderCodec(quint8 codec) {
-    mergeConfig_ = codec != kCodecAv1;
+    videoCodec_ = codec;
     QString err;
-    if (!decoder_.init(codec, opts_.hwDecode, &err)) return fail(err);
+    if (!decoder_->init(codec, opts_.hwDecode, &err)) return fail(err);
     if (opts_.recordPath.isEmpty()) return;
     if (!recorder_.open(opts_.recordPath, codec, opts_.audio && !audioDead_, &err))
         return fail(err);
@@ -651,6 +661,7 @@ void MirrorSession::onReaderCodec(quint8 codec) {
 }
 
 void MirrorSession::onReaderFormat(const FrameFormat &format) {
+    canPauseEncoder_ = format.canPauseEncoder;
     videoSize_ = QSize(int(format.width), int(format.height));
     if (recording_) recorder_.setSize(videoSize_);
     emit videoSizeChanged(videoSize_);
@@ -662,6 +673,72 @@ void MirrorSession::onReaderPacket(const MediaPacket &packet) {
     // make it drop frames because we are busy decoding the very packet it is waiting on.
     if (reader_) reader_->packetConsumed();
     decodePacket(packet);
+}
+
+bool MirrorSession::suspendVideo() {
+    // Only the host encoder can be asked for a fresh keyframe on a still screen. A
+    // device encoder might never send another frame until something changes.
+    if (stopping_ || !compose_ || !frameSeen_ || !decoder_ || !decoder_->usingCuda() ||
+        (videoCodec_ != kCodecH264 && videoCodec_ != kCodecH265)) return false;
+    merger_.suspend();
+    if (reader_ && canPauseEncoder_ && !recording_) {
+        encoderPauseRequested_ = true;
+        QMetaObject::invokeMethod(reader_, [r = reader_] { r->setVideoPaused(true); },
+                                  Qt::QueuedConnection);
+    }
+    return true;
+}
+
+void MirrorSession::releaseSuspendedDevice() {
+    if (!merger_.suspended() || !decoder_) return;
+    // CUDA teardown and setup can each outlast the audio buffer. The window has
+    // detached its textures, so the old decoder can now die off the GUI thread.
+    decoderJobs_.start([old = std::move(decoder_)]() mutable {
+        old.reset();
+        qInfo("mirror: hidden, released CUDA decoder and device");
+    });
+}
+
+void MirrorSession::setVideoExposed(bool exposed) {
+    videoExposed_ = exposed;
+    if (!exposed || stopping_ || !merger_.suspended() || warmingDecoder_) return;
+    warmingDecoder_ = true;
+    // The session owns the pool and joins it before destruction. Only the queued
+    // callback accesses session state, and Qt drops it if the receiver is gone.
+    decoderJobs_.start([this, mode = opts_.hwDecode] {
+        auto decoder = std::make_shared<Decoder>();
+        decoder->warmHardware(mode);
+        QMetaObject::invokeMethod(this, [this, decoder = std::move(decoder)]() mutable {
+            if (!stopping_) finishResume(std::move(decoder));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MirrorSession::finishResume(std::shared_ptr<Decoder> decoder) {
+    // Keep the merger suspended until the decoder is ready. Otherwise a still
+    // display's only keyframe could arrive while the device is being recreated.
+    decoder_ = std::move(decoder);
+    warmingDecoder_ = false;
+    if (!videoExposed_) {
+        // The user switched away again before warm-up finished. Stay paused.
+        releaseSuspendedDevice();
+        return;
+    }
+    decoder_->setKeepHwFrames(keepHwFrames_);
+    decoder_->setKeepVaapiFrames(keepVaapiFrames_);
+    merger_.resume();
+    if (encoderPauseRequested_) {
+        encoderPauseRequested_ = false;
+        // Resume also requests a keyframe, even when another viewer kept encoding.
+        QMetaObject::invokeMethod(reader_, [r = reader_] { r->setVideoPaused(false); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    // Legacy encoders and recordings: attaching a viewer requests a shared IDR, even
+    // when only the 300 ms keepalive is running. Drain this temporary connection until
+    // the original stream gets the keyframe. A failed attach leaves natural IDRs usable.
+    refreshTimeout_.start(2000);
+    refreshSocket_.connectToServer(opts_.externalVideoSocket, QIODevice::ReadOnly);
 }
 
 // The one place both transports converge (bd remora-e5x.12). Host encode arrives here from the
@@ -690,13 +767,19 @@ void MirrorSession::decodePacket(MediaPacket pkt) {
             recording_ = false;
         }
     }
-    std::optional<MediaPacket> ready = mergeConfig_ ? merger_.merge(std::move(pkt))
-                                                    : std::optional<MediaPacket>(std::move(pkt));
+    const bool reopening = merger_.waitingForKeyFrame();
+    auto ready = videoCodec_ == kCodecAv1 ? std::optional<MediaPacket>(std::move(pkt))
+                                         : merger_.merge(std::move(pkt));
     if (!ready) return;
     QString err;
+    if (reopening) {
+        refreshTimeout_.stop();
+        refreshSocket_.abort();
+        if (!decoder_->init(videoCodec_, opts_.hwDecode, &err)) return fail(err);
+    }
     QElapsedTimer decodeTimer;
     if (statsOn) decodeTimer.start();
-    const auto frames = decoder_.decode(ready->payload, &err);
+    const auto frames = decoder_->decode(ready->payload, &err);
     if (statsOn) {
         const qint64 us = decodeTimer.nsecsElapsed() / 1000;
         statsDecodeUs_ += us;
@@ -745,9 +828,9 @@ void MirrorSession::drainVideoStream() {
         }
         switch (e) {
             case StreamDemuxer::Event::Started: {
-                mergeConfig_ = demux_.codec() != kCodecAv1;
+                videoCodec_ = demux_.codec();
                 QString err;
-                if (!decoder_.init(demux_.codec(), opts_.hwDecode, &err)) return fail(err);
+                if (!decoder_->init(demux_.codec(), opts_.hwDecode, &err)) return fail(err);
                 if (!opts_.recordPath.isEmpty()) {
                     if (!recorder_.open(opts_.recordPath, demux_.codec(),
                                         opts_.audio && !audioDead_, &err))
@@ -877,6 +960,8 @@ void MirrorSession::fail(const QString &why) {
 void MirrorSession::stop() {
     if (stopping_) return;
     stopping_ = true;
+    refreshTimeout_.stop();
+    refreshSocket_.abort();
     videoDrain_.stop();
     recorder_.finalize();  // the container's moov lands here — every exit path runs stop()
     if (audioPlayer_.playedBytes() || audioPlayer_.droppedBytes())

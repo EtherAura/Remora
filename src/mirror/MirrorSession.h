@@ -7,6 +7,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <functional>
 #include <memory>
@@ -109,6 +110,10 @@ public:
     // splash does, before its first frame — because it costs ~226 ms and would otherwise be spent
     // on the first packet, which arrives exactly at hand-off (bd remora-xrlh).
     void warmDecoder();
+    // The original connection stays open. Recording, audio and control keep running.
+    bool suspendVideo();
+    void releaseSuspendedDevice();  // after unregistering the window's CUDA textures
+    void setVideoExposed(bool exposed);
     void stop();
 
     void sendControl(const QByteArray &msg);
@@ -121,9 +126,15 @@ public:
     // Zero-copy hand-off (bd remora-28ix.2.3): the render window arms this once it knows its GL
     // context can take CUDA frames directly, and disarms it if interop fails mid-stream. A no-op
     // unless the decoder's hw device is CUDA.
-    void setKeepHwFrames(bool keep) { decoder_.setKeepHwFrames(keep); }
-    void setKeepVaapiFrames(bool keep) { decoder_.setKeepVaapiFrames(keep); }
-    void *decoderCudaContext() const { return decoder_.cudaContext(); }
+    void setKeepHwFrames(bool keep) {
+        keepHwFrames_ = keep;
+        if (decoder_) decoder_->setKeepHwFrames(keep);
+    }
+    void setKeepVaapiFrames(bool keep) {
+        keepVaapiFrames_ = keep;
+        if (decoder_) decoder_->setKeepVaapiFrames(keep);
+    }
+    void *decoderCudaContext() const { return decoder_ ? decoder_->cudaContext() : nullptr; }
     const MouseBindings &mouseBindings() const { return opts_.mouseBind; }
     const QHash<int, BindAction> &keyBindings() const { return opts_.keyBind; }
     // Whether these modifiers are exactly one of the configured shortcut alternatives.
@@ -155,6 +166,7 @@ private:
     // thread instead of by a readAll() on this one (bd remora-10bt). Same handling, same order —
     // only the demuxing moved.
     void startVideoReader();
+    void finishResume(std::shared_ptr<Decoder> decoder);
     void onReaderCodec(quint8 codec);
     void onReaderFormat(const FrameFormat &format);
     void onReaderPacket(const MediaPacket &packet);
@@ -229,8 +241,19 @@ private:
     // REMORA_MIRROR_STATS accumulators, reset each reporting second.
     qint64 statsWindowMs_ = 0, statsBytes_ = 0, statsPackets_ = 0;
     qint64 statsDecodeUs_ = 0, statsDecodes_ = 0, statsDecodeMaxUs_ = 0;
-    bool mergeConfig_ = true;  // h264/h265 prepend SPS/PPS; av1 passes through
-    Decoder decoder_;
+    quint8 videoCodec_ = 0;
+    bool canPauseEncoder_ = false;
+    bool encoderPauseRequested_ = false;
+    QLocalSocket refreshSocket_;
+    QTimer refreshTimeout_;
+    // Null only while the merger blocks presentation. The worker owns the retiring
+    // or warming decoder exclusively, including if the window closes in flight.
+    std::shared_ptr<Decoder> decoder_ = std::make_shared<Decoder>();
+    QThreadPool decoderJobs_;
+    bool videoExposed_ = false;
+    bool warmingDecoder_ = false;
+    bool keepHwFrames_ = false;
+    bool keepVaapiFrames_ = false;
     Recorder recorder_;
     bool recording_ = false;
     DeviceMessageParser deviceMsgs_;

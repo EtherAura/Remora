@@ -63,9 +63,10 @@ Written in **C++20 / Qt 6** — a headless CLI and a QtWidgets workspace over on
   display, a picture-in-picture mirror, and sleep/wake that freezes the whole device and resumes
   it in about a second — automatically when no window is open, if you like.
 - **Build exactly the Android you want.** Android 16 or 17 (LineageOS 23 / 24), built from source
-  with the features you pick: Google apps or microG, arm64 app translation, Magisk root, Play
-  integrity spoofing, a host camera, a host microphone, sensors, CPU-tuned builds. No kernel
-  module is needed for Android 17: shared memory runs on memfd.
+  with the features you pick: Google apps or microG, arm64 app translation, Magisk root, a Play
+  spoof aimed at Google Play sign-in, installs and updates, a host camera, a host microphone,
+  sensors, CPU-tuned builds. No kernel module is needed for Android 17: shared memory runs on
+  memfd.
 - **Run it anywhere.** The same deployment runs on this machine or on any docker host over ssh,
   and several instances can run side by side, each with its own data.
 

@@ -2209,6 +2209,13 @@ private slots:
         // (bd remora-r6au — the distinction is the whole gate).
         QCOMPARE(ok->publishers, -1);
         QCOMPARE(ok->consumers, -1);
+        QCOMPARE(ok->pauseEpoch, 0u);
+        const auto paused = parseEncoderStatus(QStringLiteral(
+            "state=paused publishers=1 consumers=2 pause_epoch=42\n"));
+        QVERIFY(paused.has_value());
+        QCOMPARE(paused->state, QStringLiteral("paused"));
+        QCOMPARE(paused->pauseEpoch, 42u);
+        QVERIFY(encoderDegradationNote(*paused).isEmpty());
 
         // The r6au shape itself: up, fresh, bound — and publishing for NOBODY. publishers=0 must
         // round-trip as a real zero so the connect step can refuse to hand a mirror a socket that

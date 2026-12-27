@@ -36,8 +36,13 @@ cmake --build build
 ctest --test-dir build
 ```
 
-The eight test suites run offline with **no hardware**: nothing touches Docker or a device, because
+The test suites run offline with **no hardware**: nothing touches Docker or a device, because
 the process layer is injectable (`FakeSpawner` in `tests/test_engine.cpp`).
+
+On Linux, `gui_pages` also checks Apps and Image with 11-point DejaVu Sans stretched to
+110% when that font is installed. To run those cases without changing your desktop fonts,
+set `REMORA_TEST_DEJAVU_SANS` to the absolute path of `DejaVuSans.ttf` and run
+`ctest --test-dir build -R '^gui_pages$' --output-on-failure`.
 
 You do not need to build an Android image to work on the desktop side. You do need one to test the
 mirror, deploys or anything under `vendor/source-build/` end to end.

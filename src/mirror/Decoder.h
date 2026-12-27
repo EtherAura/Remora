@@ -57,6 +57,10 @@ public:
     // Build the hw device context now rather than at the first packet. Optional and idempotent:
     // init() does it itself if this was never called.
     void warmHardware(const QString &hwdec);
+    // Drop the codec and its surface pool, retaining the device and its GL registrations.
+    // The next init() must be followed by an independently decodable frame.
+    void releaseSurfaces();
+    bool usingCuda() const;
     // Zero-copy hand-off (bd remora-28ix.2.3): keep decoded CUDA frames on the GPU instead of
     // downloading them — the render window copies them device-to-device into its textures. The
     // window arms this once its GL context proves willing, and disarms it if interop fails

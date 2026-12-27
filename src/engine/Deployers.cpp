@@ -1372,7 +1372,6 @@ private:
                 "venus is on but a prerequisite is missing — build the render server and install "
                 "the guest libs under ~/.local/share/remora/venus (see "
                 "vendor/host-prereqs/venus-nvidia/README.md), or set venus=false");
-        sp_.run({"mkdir", "-p", *rc.venusSocketDir}, {}, log);
         if (const auto bad = writeVenusBuildProp(ctx, log)) return *bad;
         // The server itself is brought up by the shared helper, because the deploy chain is not the
         // only path that needs it — see ensureVenusServer().
@@ -1386,7 +1385,7 @@ private:
     std::optional<StepResult> writeVenusBuildProp(const RunContext &ctx, const LineSink &log) {
         const QString dst = *ctx.rc.buildPropOverlay;
         // A NEW image tag means this file does not exist yet, and any docker run that beats this
-        // write turns the missing bind-mount source into a root-owned directory the open below
+        // write turns the missing bind-mount source into a root-owned directory the save below
         // then fails on, sticky across every retry (bd remora-gcu).
         if (const QString dirErr = clearDockerCreatedDir(dst); !dirErr.isEmpty())
             return StepResult::fail(QStringLiteral("venus: ") + dirErr);
@@ -1438,14 +1437,11 @@ private:
             venusBuildPropLines(QString::fromUtf8(in.readAll()).split(QLatin1Char('\n')));
         in.close();
         QFile::remove(tmp);
-        QFile out(dst);
-        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            // The errorString matters here: "cannot write" alone once cost a diagnosis session,
+        const QString error = sp_.saveFileAtomically(dst, lines.join(QLatin1Char('\n')).toUtf8());
+        if (!error.isEmpty())
+            // The reason matters here: "cannot write" alone once cost a diagnosis session,
             // because the actual state (a directory at the path) looked like a permission error.
-            return StepResult::fail(QStringLiteral("venus: cannot write %1 — %2")
-                                        .arg(dst, out.errorString()));
-        out.write(lines.join(QLatin1Char('\n')).toUtf8());
-        out.close();
+            return StepResult::fail(QStringLiteral("venus: cannot write %1 — %2").arg(dst, error));
         return std::nullopt;
     }
     StepResult provision(const RunContext &ctx, LogSink &sink) {

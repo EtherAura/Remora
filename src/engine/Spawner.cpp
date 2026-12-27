@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <filesystem>
 
 #include <QAtomicInt>
 #include <QCoreApplication>
@@ -16,6 +17,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QTemporaryDir>
 #include <QThread>
 
 #include "engine/MirrorRegistry.h"
@@ -204,6 +206,40 @@ ProcResult Spawner::runToFile(const QStringList &argv, const QString &outPath) {
     QFile f(outPath);
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(r.out.toUtf8());
     return r;
+}
+
+Spawner::StagedWrite Spawner::writeStage(QFile &file, const QByteArray &bytes) {
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return {-1, false};
+    const qint64 written = file.write(bytes);
+    return {written, file.error() == QFileDevice::NoError && file.flush()};
+}
+
+QString Spawner::saveFileAtomically(const QString &path, const QByteArray &bytes) {
+    const QFileInfo dst(path);
+    if (dst.fileName().isEmpty() || path.contains(QChar::Null)) return QStringLiteral("invalid path");
+
+    // A normal file in a private sibling directory gets the caller's umask (unlike
+    // QTemporaryFile), stays on the same filesystem and is cleaned up on every failure.
+    QTemporaryDir stage(dst.dir().filePath(QStringLiteral(".remora-save-XXXXXX")));
+    if (!stage.isValid())
+        return QStringLiteral("cannot create staging directory: %1").arg(stage.errorString());
+    QFile file(stage.filePath(QStringLiteral("data")));
+    const auto [written, flushed] = writeStage(file, bytes);
+    const auto failure = [&](const QString &reason) {
+        return file.error() == QFileDevice::NoError ? reason : reason + ": " + file.errorString();
+    };
+    if (!file.isOpen()) return failure(QStringLiteral("open failed"));
+    if (written != bytes.size())
+        return failure(QStringLiteral("short write (%1 of %2 bytes)").arg(written).arg(bytes.size()));
+    if (!flushed) return failure(QStringLiteral("flush failed"));
+    file.close();
+    if (file.error() != QFileDevice::NoError) return failure(QStringLiteral("close failed"));
+
+    // QSaveFile would follow a symlink. Replace the directory entry in one operation instead.
+    std::error_code error;
+    std::filesystem::rename(file.filesystemFileName(), dst.filesystemFilePath(), error);
+    if (error) return QStringLiteral("rename failed: %1").arg(QString::fromStdString(error.message()));
+    return {};
 }
 
 QString Spawner::findExecutable(const QString &name) {

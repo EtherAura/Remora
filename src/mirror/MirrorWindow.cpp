@@ -14,6 +14,7 @@
 #include <QScopedValueRollback>
 #include <QScreen>
 #include <QWheelEvent>
+#include <QWindow>
 
 #include "core/Builders.h"
 
@@ -43,13 +44,99 @@ MirrorWindow::MirrorWindow(MirrorSession *session, const QString &title, QString
     reflowTimer_.setSingleShot(true);
     reflowTimer_.setInterval(300);  // a drag settles before the display reflows under it
     connect(&reflowTimer_, &QTimer::timeout, this, &MirrorWindow::requestDisplayReflow);
+    hiddenTimer_.setSingleShot(true);
+    hiddenTimer_.setTimerType(Qt::PreciseTimer);
+    hiddenTimer_.setInterval(5000);
+    connect(&hiddenTimer_, &QTimer::timeout, this, [this] {
+        if (exposed() || splash_ || live_.isNull() || !session_->suspendVideo()) return;
+        releaseHiddenFrame();
+    });
+}
+
+void MirrorWindow::releaseHiddenFrame() {
+    // One displayed AVFrame can pin the entire NVDEC pool. Preserve the last draw
+    // in Qt's existing framebuffer instead, without downloading a screenshot.
+    if (!textureSize_.isEmpty()) setUpdateBehavior(PartialUpdate);
+    live_.av.reset();
+    frameDirty_ = false;
+    if (dlFrame_) av_frame_free(&dlFrame_);
+
+    // Registration borrows the decoder's CUcontext. Detach before dropping either
+    // the plane storage or the device, even if the widget lost its GL context.
+    const bool valid = context() && context()->isValid();
+    if (valid) makeCurrent();
+    interop_.unregister();
+    interopRegistered_ = false;
+    if (valid && QOpenGLContext::currentContext() == context()) {
+        // Keep the texture and buffer names. The next upload allocates their
+        // storage again even if the stream dimensions haven't changed.
+        glBindTexture(GL_TEXTURE_2D, texY_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 0, 0, 0, GL_LUMINANCE,
+                     GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, texUV_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, 0, 0, 0, GL_LUMINANCE_ALPHA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        textureSize_ = QSize();
+        for (int i = 0; i < kPboCount; ++i) {
+            for (QOpenGLBuffer *b : {&pboY_[i], &pboUV_[i]}) {
+                if (!b->isCreated() || !b->bind()) continue;
+                b->allocate(0);
+                b->release();
+            }
+        }
+        doneCurrent();
+    }
+    session_->releaseSuspendedDevice();
 }
 
 MirrorWindow::~MirrorWindow() {
+    if (observedWindow_) observedWindow_->removeEventFilter(this);
     releaseVaapiTextures();
     if (context()) disconnect(context(), &QOpenGLContext::aboutToBeDestroyed,
                               this, &MirrorWindow::releaseVaapiTextures);
     if (dlFrame_) av_frame_free(&dlFrame_);
+}
+
+bool MirrorWindow::exposed() const {
+    return isVisible() && !isMinimized() && observedWindow_ && observedWindow_->isExposed();
+}
+
+void MirrorWindow::updateExposure() {
+    if (!shotPath_.isEmpty()) return;
+    const bool visible = exposed();
+    session_->setVideoExposed(visible);
+    if (visible) {
+        hiddenTimer_.stop();
+    } else if (!splash_ && !live_.isNull() && !hiddenTimer_.isActive()) {
+        hiddenTimer_.start();
+    }
+}
+
+bool MirrorWindow::event(QEvent *event) {
+    const bool handled = QOpenGLWidget::event(event);
+    switch (event->type()) {
+    case QEvent::Show:
+    case QEvent::WinIdChange:
+        if (observedWindow_ != windowHandle()) {
+            if (observedWindow_) observedWindow_->removeEventFilter(this);
+            observedWindow_ = windowHandle();
+            if (observedWindow_) observedWindow_->installEventFilter(this);
+        }
+        updateExposure();
+        break;
+    case QEvent::Hide:
+    case QEvent::WindowStateChange:
+        updateExposure();
+        break;
+    default: break;
+    }
+    return handled;
+}
+
+bool MirrorWindow::eventFilter(QObject *watched, QEvent *event) {
+    // A Wayland window on another desktop or Activity can still be QWidget-visible.
+    if (watched == observedWindow_ && event->type() == QEvent::Expose) updateExposure();
+    return QOpenGLWidget::eventFilter(watched, event);
 }
 
 void MirrorWindow::setExplicitGeometry(std::optional<QSize> size, std::optional<QPoint> pos) {
@@ -144,7 +231,9 @@ void MirrorWindow::onFrame(const VideoFrame &frame) {
         statusText_.clear();
         emit liveVideoStarted();  // stops playback: nothing should decode frames nobody sees
     }
+    const bool first = live_.isNull();
     live_ = frame;
+    if (first) setUpdateBehavior(NoPartialUpdate);
     frameDirty_ = true;
     if (!sizedToVideo_) {
         sizedToVideo_ = true;
@@ -169,6 +258,7 @@ void MirrorWindow::onFrame(const VideoFrame &frame) {
             QGuiApplication::platformName() != QLatin1String("offscreen"))
             startFullscreen_ ? showFullScreen() : show();
     }
+    if (first) updateExposure();
     update();
     // A socket read can deliver several frames. Present each imported frame while it
     // is current instead of allowing the queued update to coalesce the whole burst.
@@ -307,6 +397,9 @@ void MirrorWindow::initializeGL() {
 }
 
 void MirrorWindow::paintGL() {
+    // The compositor can request a repaint before the first new keyframe arrives.
+    if (!splash_ && live_.isNull() && updateBehavior() == PartialUpdate) return;
+
     // REMORA_MIRROR_FPS=1 reports what the WINDOW actually draws, once a second. Stream-side
     // measurements cannot see this, and an offscreen run never paints at all — which is how a
     // rendering regression hid behind a healthy stream for a whole session (bd remora-28ix.2.1).
@@ -353,11 +446,11 @@ void MirrorWindow::paintGL() {
         return;
     }
 
-    if (live_.isNull() || !program_.isLinked()) return;
+    if (!program_.isLinked() || (live_.isNull() && textureSize_.isEmpty())) return;
     AVFrame *f = live_.av.get();
-    const bool cudaFrame = f->format == AV_PIX_FMT_CUDA;
-    const bool vaapiFrame = f->format == AV_PIX_FMT_VAAPI;
-    if (f->format != AV_PIX_FMT_NV12 && !cudaFrame && !vaapiFrame) {
+    const bool cudaFrame = f && f->format == AV_PIX_FMT_CUDA;
+    const bool vaapiFrame = f && f->format == AV_PIX_FMT_VAAPI;
+    if (f && f->format != AV_PIX_FMT_NV12 && !cudaFrame && !vaapiFrame) {
         // Only NV12 has a shader path; anything else falls back rather than showing nothing.
         frameDirty_ = false;
         retireVaapiFrame();
@@ -367,7 +460,7 @@ void MirrorWindow::paintGL() {
         return;
     }
 
-    if (frameDirty_) {
+    if (f && frameDirty_) {
         frameDirty_ = false;
         if (fpsLog) uploadTimer_.start();
         const bool hadVaapiTexture = bool(vaapiTextureFrame_);

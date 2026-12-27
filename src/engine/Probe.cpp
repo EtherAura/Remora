@@ -968,6 +968,19 @@ std::optional<MirrorFlow> probeMirrorFlow(Spawner &sp, const ResolvedConfig &rc,
     QString encLog, mirLog;
     if (!findMirrorLogs(sp, rc, encLog, mirLog)) return std::nullopt;
 
+    // When every viewer is hidden the guest can still compose while the encoder deliberately
+    // emits nothing. A warm reconnect must leave that encoder in place. Check the epoch too,
+    // since a pause and resume can both fit inside a single sampling window.
+    const QString statusPath = hostEncodeStatusFileFor(rc.containerName);
+    const auto readStatus = [&] { return parseEncoderStatus(sp.readTail(statusPath, 1)); };
+    const auto initial = readStatus();
+    if (initial && initial->state == QLatin1String("paused")) return std::nullopt;
+    const auto interrupted = [&] {
+        const auto now = readStatus();
+        return now && (now->state == QLatin1String("paused")
+                       || (initial && now->pauseEpoch != initial->pauseEpoch));
+    };
+
     // One window when everything is fine, a second only when the first looks bad. The counters
     // are printed in batches (120 composed, 60 encoded), so a single window's composed delta is
     // coarsely quantised and can over-read — which biases the ratio DOWNWARD, i.e. toward a false
@@ -1013,10 +1026,12 @@ std::optional<MirrorFlow> probeMirrorFlow(Spawner &sp, const ResolvedConfig &rc,
         return true;
     };
     std::optional<MirrorFlow> first;
-    if (!sample(first) || !first) return std::nullopt;
+    if (!sample(first) || !first || interrupted()) return std::nullopt;
     if (!first->starved) return first;
     std::optional<MirrorFlow> second;
-    if (!sample(second) || !second) return first;
+    const bool measured = sample(second);
+    if (interrupted()) return std::nullopt;
+    if (!measured || !second) return first;
     // Report the confirming window's numbers — they are the ones the verdict rests on, and its
     // own `starved` is the answer: a second window that comes back healthy demotes the first to
     // the measurement artefact it probably was.

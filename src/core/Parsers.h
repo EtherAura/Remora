@@ -170,7 +170,7 @@ QString watermarkAdvice(int value, std::optional<bool> setByFile);
 // used to live only in its stderr, which nothing watches: a 4x resolution drop read as a broken
 // Remora and cost a session to diagnose (bd remora-e5x.18.3).
 struct EncoderStatus {
-    QString state;  // ok | degraded | rebuilding | failed
+    QString state;  // ok | degraded | rebuilding | failed | paused
     int nativeW = 0, nativeH = 0;  // what the display publishes
     int encodeW = 0, encodeH = 0;  // what the encoder actually serves
     qint64 bitrate = 0;
@@ -184,6 +184,8 @@ struct EncoderStatus {
     // healthy — the one shape where publishers/consumers/rate all say ok and the picture is black
     // (bd remora-pobz). A suspicion to surface with a remedy, never a reason to fail a step.
     int blackStream = -1;
+    // Incremented when the last viewer pauses video. Older encoders never pause.
+    unsigned pauseEpoch = 0;
 };
 std::optional<EncoderStatus> parseEncoderStatus(const QString &fileText);
 

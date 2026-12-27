@@ -5,6 +5,7 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLWidget>
+#include <QPointer>
 #include <QTimer>
 #include <optional>
 
@@ -60,6 +61,8 @@ signals:
     void liveVideoStarted();
 
 protected:
+    bool event(QEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void initializeGL() override;
     void paintGL() override;
     void uploadPlane(const unsigned char *data, int stride, int w, int h, unsigned fmt,
@@ -81,6 +84,9 @@ protected:
     void resizeEvent(QResizeEvent *e) override;
 
 private:
+    bool exposed() const;
+    void updateExposure();
+    void releaseHiddenFrame();
     void onFrame(const VideoFrame &frame);
     void releaseVaapiTextures();
     void retireVaapiFrame();
@@ -95,6 +101,8 @@ private:
     FramePoint positionAt(QPointF widgetPos) const;
 
     MirrorSession *session_;
+    QPointer<QWindow> observedWindow_;
+    QTimer hiddenTimer_;
     QImage frame_;
     QString shotPath_;  // debug: save the first frame here and exit (offscreen verification)
     int shotDelayMs_ = 0;

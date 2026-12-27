@@ -65,9 +65,13 @@ inline constexpr quint8 kCodecRawAudio = 0x84;  // PCM s16le, 48 kHz stereo
 inline constexpr quint8 kEndUnavailable = 0;  // carry on without this stream
 inline constexpr quint8 kEndFailed = 1;       // stop the session
 
+// Reverse direction on a local host encoder socket, only after FORMAT bit 1.
+inline QByteArray hostVideoDemand(bool paused) { return record(paused ? 0x50 : 0x52); }
+
 struct FrameFormat {
     quint32 width = 0, height = 0;
     bool clientResized = false;  // FORMAT flags bit 0
+    bool canPauseEncoder = false;  // bit 1, direct host video sockets only
 };
 
 struct MediaPacket {
@@ -122,12 +126,20 @@ QString videoEndMessage(const QString &detail);
 // not submitted alone. AV1 (and audio) bypass the merger.
 class PacketMerger {
 public:
-    // Returns the packet to hand to the decoder, or nullopt when the packet was a config packet
-    // that is now held for merging.
+    // The host encoder may send CONFIG only once per connection. Keep the latest parameter
+    // sets even after the first frame, but never buffer a backlog of compressed video.
+    void suspend() { state_ = State::Suspended; }
+    bool suspended() const { return state_ == State::Suspended; }
+    void resume() { if (suspended()) state_ = State::NeedKeyFrame; }
+    bool waitingForKeyFrame() const { return state_ == State::NeedKeyFrame; }
+    // nullopt for CONFIG and frames that can't be submitted to the decoder.
     std::optional<MediaPacket> merge(MediaPacket packet);
 
 private:
-    QByteArray pendingConfig_;
+    enum class State { Playing, Suspended, NeedKeyFrame };
+    State state_ = State::Playing;
+    QByteArray config_;
+    bool configPending_ = false;
 };
 
 // Control messages, client → agent ---------------------------------------------------------------

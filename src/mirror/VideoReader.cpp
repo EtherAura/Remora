@@ -28,7 +28,7 @@ void VideoReader::start() {
     // setSocketDescriptor, not connectToServer: the GUI thread already dialled and settled this
     // connection. Adopting the descriptor here is what puts the READING on this thread without
     // moving the connect/retry logic — which needs the session — off the GUI thread with it.
-    if (!sock_->setSocketDescriptor(fd_, QLocalSocket::ConnectedState, QIODevice::ReadOnly)) {
+    if (!sock_->setSocketDescriptor(fd_, QLocalSocket::ConnectedState, QIODevice::ReadWrite)) {
         emit streamFailed(QStringLiteral("could not adopt the video socket on the reader thread: %1")
                               .arg(sock_->errorString()));
         return;
@@ -36,6 +36,16 @@ void VideoReader::start() {
     connect(sock_, &QLocalSocket::readyRead, this, &VideoReader::onReadyRead);
     connect(sock_, &QLocalSocket::disconnected, this, [this] { emit socketClosed(); });
     onReadyRead();  // whatever arrived between the dial and this thread starting
+}
+
+void VideoReader::setVideoPaused(bool paused) {
+    // Only sent after FORMAT advertises support. Older encoders peek for EOF
+    // without consuming bytes, so writing to one would leave it spinning.
+    if (!sock_ || sock_->state() != QLocalSocket::ConnectedState) return;
+    const auto message = hostVideoDemand(paused);
+    if (sock_->write(message) != message.size())
+        emit streamFailed(QStringLiteral("could not update host video demand: %1")
+                              .arg(sock_->errorString()));
 }
 
 void VideoReader::stop() {

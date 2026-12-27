@@ -63,6 +63,7 @@
 #include <libavutil/time.h>
 
 #include "remora-encoder-names.h"
+#include "remora-video-demand.h"
 
 #define FRAME_MAGIC 0x524d4632u /* "RMF2" — must match vkr_remora_track.h */
 #define FDREQ_MAGIC 0x524d4651u /* "RMFQ" — must match vkr_remora_track.h */
@@ -130,6 +131,10 @@ struct publisher {
    uint32_t width, height;
    uint64_t frames;
 
+   /* While all mirrors sleep, retain just the newest message. Its dma_buf
+    * stays in the existing fd cache; no copy, mapping or upload is needed. */
+   struct frame_msg deferred;
+   bool has_deferred;
    int64_t last_frame_us;  /* when this publisher last delivered anything; drives the keepalive */
    uint32_t last_res_id;   /* reported so a log line names the buffer, not just the connection */
 };
@@ -332,7 +337,7 @@ static char g_status_state[24] = "starting";
 static int g_status_native_w, g_status_native_h, g_status_enc_w, g_status_enc_h;
 static int64_t g_status_bitrate;
 static int g_status_degrade;
-static unsigned g_status_pubs, g_status_cons;
+static unsigned g_status_pubs, g_status_cons, g_pause_epoch;
 /* Suspicion, not a verdict: keyframes this small mean the encoder is being handed flat frames.
  * See black_note() (bd remora-pobz item 1). */
 static int g_status_black;
@@ -349,10 +354,10 @@ status_emit(void)
       return; /* best-effort: never take the pipeline down over its own status report */
    fprintf(f,
            "state=%s native=%dx%d encode=%dx%d bitrate=%" PRId64 " degrade=%d pid=%d"
-           " publishers=%u consumers=%u black_stream=%d\n",
+           " publishers=%u consumers=%u black_stream=%d pause_epoch=%u\n",
            g_status_state, g_status_native_w, g_status_native_h, g_status_enc_w, g_status_enc_h,
            g_status_bitrate, g_status_degrade, (int)getpid(), g_status_pubs, g_status_cons,
-           g_status_black);
+           g_status_black, g_pause_epoch);
    fclose(f);
    rename(tmp, g_status_path); /* atomic: a reader sees the old line or the new, never half */
 }
@@ -1796,6 +1801,8 @@ stats_report(struct stats *st, int width, int height)
 struct output {
    int fd;          /* mirror connection, or a plain file */
    bool framed;     /* emit protocol v3 stream records rather than raw Annex-B */
+   bool can_pause;    /* direct host video socket advertised FORMAT bit 1 */
+   struct remora_video_demand demand; /* active until this consumer explicitly pauses */
    bool sent_config;
    bool sent_header;  /* START + the first FORMAT are sent exactly once */
    bool need_keyframe; /* a consumer just attached: it cannot decode mid-GOP */
@@ -1901,15 +1908,17 @@ stream_codec(const AVCodecContext *avctx)
  * same record. The flags byte's client-resize bit is never set here: the host encoder only ever
  * follows the display. */
 static void
-output_format(struct output *o, int width, int height)
+output_format(struct output *o, const AVCodecContext *avctx)
 {
    if (o->fd < 0 || !o->framed)
       return;
    uint8_t rec[REC_HEAD + 4 + 4 + 1];
    put_record(rec, REC_FORMAT, 4 + 4 + 1);
-   put_be32(rec + REC_HEAD, (uint32_t)width);
-   put_be32(rec + REC_HEAD + 4, (uint32_t)height);
-   rec[REC_HEAD + 8] = 0;
+   put_be32(rec + REC_HEAD, (uint32_t)avctx->width);
+   put_be32(rec + REC_HEAD + 4, (uint32_t)avctx->height);
+   o->can_pause = avctx->codec_id != AV_CODEC_ID_AV1 &&
+                  strstr(avctx->codec->name, "_nvenc") != NULL;
+   rec[REC_HEAD + 8] = o->can_pause ? 2 : 0;
    if (!write_all(o->fd, rec, sizeof(rec)))
       o->gone = true;
 }
@@ -1927,7 +1936,7 @@ output_header(struct output *o, const AVCodecContext *avctx)
       o->gone = true;
       return;
    }
-   output_format(o, avctx->width, avctx->height);
+   output_format(o, avctx);
 }
 
 static void
@@ -1986,6 +1995,68 @@ output_config(struct output *o, const AVCodecContext *avctx)
  * a perfectly alive process and reported the connect as ok (bd remora-e5x.14). */
 #define MAX_CONSUMERS 8
 
+/* Read demand on the same local socket that owns it. A recording never
+ * opts out. Ignore unknown bytes and process a bounded batch per select. */
+static void
+output_read_demand(struct output *o)
+{
+   uint8_t buf[256];
+   const ssize_t n = recv(o->fd, buf, sizeof(buf), MSG_DONTWAIT);
+   if (!n || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+      o->gone = true;
+   if (!o->can_pause)
+      return;
+   for (ssize_t i = 0; i < n; i++) {
+      switch (remora_demand_byte(&o->demand, buf[i])) {
+      case REMORA_DEMAND_ERROR:
+         o->gone = true;
+         return;
+      case REMORA_DEMAND_PAUSE:
+         o->need_keyframe = false;
+         break;
+      case REMORA_DEMAND_RESUME:
+         o->need_keyframe = o->waiting_key = true;
+         break;
+      case REMORA_DEMAND_NONE:
+         break;
+      }
+   }
+}
+
+/* Zero connections is the existing boot/abandonment case. Do not sleep
+ * before first attach or reopen a sleeping encoder just to reap it. */
+static bool
+outputs_should_sleep(const struct output *outs, unsigned n, bool already_asleep)
+{
+   bool attached = false;
+   for (unsigned i = 0; i < n; i++) {
+      if (outs[i].gone)
+         continue;
+      if (!outs[i].demand.paused)
+         return false;
+      attached = true;
+   }
+   return attached || already_asleep;
+}
+
+static void
+outputs_start_stream(struct output *outs, unsigned n, const AVCodecContext *avctx)
+{
+   for (unsigned i = 0; i < n; i++) {
+      struct output *o = &outs[i];
+      if (o->sent_header) {
+         output_format(o, avctx);
+         o->sent_config = false;
+      } else {
+         output_header(o, avctx);
+         o->sent_header = true;
+      }
+      output_config(o, avctx);
+      if (o->framed && !o->demand.paused)
+         o->need_keyframe = o->waiting_key = true;
+   }
+}
+
 /* Remove the consumers marked gone, preserving order. Returns how many went. */
 static unsigned
 outputs_drop_gone(struct output *v, unsigned *n)
@@ -2010,7 +2081,7 @@ outputs_take_keyframe_request(struct output *v, unsigned n)
 {
    bool want = false;
    for (unsigned i = 0; i < n; i++) {
-      if (v[i].need_keyframe) {
+      if (!v[i].demand.paused && v[i].need_keyframe) {
          want = true;
          v[i].need_keyframe = false;
       }
@@ -2075,6 +2146,8 @@ outputs_packet(struct output *v, unsigned n, const AVPacket *pkt)
    if (key)
       black_note(pkt);
    for (unsigned i = 0; i < n; i++) {
+      if (v[i].demand.paused)
+         continue;
       if (v[i].waiting_key) {
          if (!key)
             continue; /* pre-attach pipeline residue — this consumer cannot use it */
@@ -2719,6 +2792,8 @@ main(int argc, char **argv)
    unsigned n_outs = 0;
 
    bool ready = false;       /* importer + encoder configured */
+   bool sleeping = false;
+   int64_t resume_origin = 0;
    /* Set at resize teardown: the extent just abandoned, and how long its frames stay suspect.
     * Frames for the old buffer are still in flight when the pipeline comes down, and whichever
     * message the re-init picked up first used to win — measured as a rebuild AT THE OLD EXTENT
@@ -2872,9 +2947,8 @@ main(int argc, char **argv)
       /* Watch every CONNECTED consumer as well, so a departure is noticed even while no frames are
        * flowing. A failed write is otherwise the only disconnect signal, and it never arrives if
        * nothing is being published — which would leave the slot occupied, the idle timer frozen,
-       * and the encoder immortal in precisely the situation it is supposed to reap itself in. The
-       * video socket is one-way, so readable here means EOF in practice; anything a consumer does
-       * send is peeked and ignored rather than mistaken for a hangup. */
+       * and the encoder immortal in precisely the situation it is supposed to reap itself in.
+       * Readability also signals a viewer pause or resume. */
       for (unsigned i = 0; i < n_outs; i++) {
          if (!outs[i].framed)
             continue;
@@ -2899,10 +2973,7 @@ main(int argc, char **argv)
       for (unsigned i = 0; i < n_outs; i++) {
          if (!outs[i].framed || !FD_ISSET(outs[i].fd, &rfds))
             continue;
-         char b;
-         const ssize_t n = recv(outs[i].fd, &b, 1, MSG_PEEK);
-         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-            outs[i].gone = true;  /* reaped at the top of the next iteration */
+         output_read_demand(&outs[i]);
       }
 
       if (video_lsock >= 0 && n_outs < MAX_CONSUMERS && FD_ISSET(video_lsock, &rfds)) {
@@ -2961,6 +3032,23 @@ main(int argc, char **argv)
          }
       }
 
+      const bool idle = !probe && !out_file && outputs_should_sleep(outs, n_outs, sleeping);
+      if (ready && idle) {
+         /* Stay attached, including to the publisher. Only drop the graph,
+          * encode session and their pools, never the process-lifetime devices. */
+         resume_origin = enc.pts_origin;
+         ++g_pause_epoch;
+         status_write("paused", im.width, im.height, enc.avctx->width, enc.avctx->height,
+                      enc.avctx->bit_rate, g_status_degrade);
+         encoder_free(&enc);
+         ready = false;
+         sleeping = true;
+         fprintf(stderr, "[encoder] all viewers paused, released encoder buffers\n");
+      }
+      const bool waking = sleeping && !idle;
+      if (waking)
+         sleeping = false;
+
       if (FD_ISSET(lsock, &rfds) && n_pubs < sizeof(pubs) / sizeof(pubs[0])) {
          const int c = accept(lsock, NULL, NULL);
          if (c >= 0) {
@@ -2973,11 +3061,17 @@ main(int argc, char **argv)
       }
 
       for (unsigned i = 0; i < n_pubs; i++) {
-         if (!FD_ISSET(pubs[i].sock, &rfds))
+         const bool readable = FD_ISSET(pubs[i].sock, &rfds);
+         if (!readable && !(waking && pubs[i].has_deferred))
             continue;
 
          struct frame_msg msgs[PUB_READ_BATCH];
-         const int got = publisher_read(&pubs[i], msgs, PUB_READ_BATCH);
+         int got = readable ? publisher_read(&pubs[i], msgs, PUB_READ_BATCH) : 0;
+         if (waking && pubs[i].has_deferred) {
+            if (got == 0)
+               msgs[got++] = pubs[i].deferred;
+            pubs[i].has_deferred = false;
+         }
          if (got < 0) {
             fprintf(stderr, "[encoder] publisher %u gone (%" PRIu64 " frames, %ux%u)\n",
                     i + 1, pubs[i].frames, pubs[i].width, pubs[i].height);
@@ -3079,13 +3173,19 @@ main(int argc, char **argv)
                continue;
             }
 
+            if (sleeping) {
+               pubs[i].deferred = *m;
+               pubs[i].has_deferred = true;
+               continue;
+            }
+
             /* The display resized. Everything downstream was built for the old
              * extent — the frames context, the filter graph, the encoder — and
              * every cached mapping describes a buffer nobody writes any more, so
              * the whole pipeline is rebuilt rather than fed mismatched frames.
              * The render server relabels when a display shrinks, so this is a
              * normal event, not an error. */
-            if (ready && ((int)m->width != im.width || (int)m->height != im.height)) {
+            if (im.drm_frames && ((int)m->width != im.width || (int)m->height != im.height)) {
                /* Still in flight from the extent the last resize abandoned: not a resize back.
                 * The rebuild now lands on the frame that triggered it, so this is where such a
                 * frame meets a ready pipeline (bd remora-8u0; deadline-bounded as below). */
@@ -3114,7 +3214,7 @@ main(int argc, char **argv)
                av_frame_free(&last_copy);
                for (unsigned k = 0; k < n_pubs; k++)
                   publisher_keep_extent(&pubs[k], m->width, m->height);
-               if (!probe)
+               if (enc.avctx)
                   encoder_free(&enc);
                stale_w = im.width;
                stale_h = im.height;
@@ -3170,23 +3270,8 @@ main(int argc, char **argv)
                      memset(o, 0, sizeof(*o));
                      o->fd = ffd;  /* framed=false: raw Annex-B, and never reaped for idleness */
                   }
-                  /* Consumers that connected before any frame existed are owed START and FORMAT
-                   * now. After a resize they have already had START, which is only ever the first
-                   * record of a stream — they get a FORMAT with the new size, and the new
-                   * encoder's CONFIG. Per consumer, because with fan-out they do not all arrive at
-                   * the same point in the stream: one may predate the first frame while another
-                   * joined after a resize. */
-                  for (unsigned oi = 0; oi < n_outs; oi++) {
-                     struct output *o = &outs[oi];
-                     if (o->sent_header) {
-                        output_format(o, enc.avctx->width, enc.avctx->height);
-                        o->sent_config = false;
-                     } else {
-                        output_header(o, enc.avctx);
-                        o->sent_header = true;
-                     }
-                     output_config(o, enc.avctx);
-                  }
+                  enc.pts_origin = resume_origin;
+                  outputs_start_stream(outs, n_outs, enc.avctx);
                }
                ready = true;
                /* The stale extent stays suspect until its deadline even though the rebuild has
@@ -3338,6 +3423,7 @@ main(int argc, char **argv)
             for (unsigned i = 0; i < n_pubs; i++) {
                for (unsigned k = 0; k < pubs[i].n_fds;) {
                   if (now - pubs[i].used_us[k] < CACHE_IDLE_US ||
+                      (pubs[i].has_deferred && pubs[i].res_ids[k] == pubs[i].deferred.res_id) ||
                       (last_frame && pubs[i].mapped[k] == last_frame)) {
                      k++;
                      continue;
@@ -3379,6 +3465,15 @@ main(int argc, char **argv)
          }
       }
 
+      /* A still display may never publish again. Reopen against the retained
+       * mapping and let the keyframe debt below serve the returning viewer. */
+      if (waking && !ready && im.drm_frames && last_frame) {
+         encoder_init_degrading(&enc, &im, codec_name, bitrate, fps, degrade, max_size, quality);
+         enc.pts_origin = resume_origin;
+         outputs_start_stream(outs, n_outs, enc.avctx);
+         ready = true;
+      }
+
       /* Keepalive: re-encode the last composed frame when nothing new arrives, and immediately
        * when a newcomer is owed a keyframe. Two symptoms, one cause — the compositor only submits
        * when something changes, but a consumer needs frames regardless: a mirror attaching to a
@@ -3389,7 +3484,7 @@ main(int argc, char **argv)
          const int64_t now = av_gettime_relative();
          bool owed = false;
          for (unsigned i = 0; i < n_outs; i++)
-            if (outs[i].fd >= 0 && outs[i].framed && outs[i].need_keyframe)
+            if (outs[i].fd >= 0 && outs[i].framed && !outs[i].demand.paused && outs[i].need_keyframe)
                owed = true;
          /* The keepalive's material is only honest while NOTHING NEWER has been published. When
           * newer frames arrived but could not be encoded (unimportable buffers, above), re-sending

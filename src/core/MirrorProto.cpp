@@ -110,6 +110,7 @@ StreamDemuxer::Event StreamDemuxer::next() {
                 format_.width = qFromBigEndian<quint32>(d);
                 format_.height = qFromBigEndian<quint32>(d + 4);
                 format_.clientResized = d[8] & 1;
+                format_.canPauseEncoder = d[8] & 2;
                 formatSeen_ = true;
                 return Event::Format;
             case StreamRecord::Config:
@@ -145,12 +146,15 @@ QString videoEndMessage(const QString &detail) {
 
 std::optional<MediaPacket> PacketMerger::merge(MediaPacket packet) {
     if (packet.config) {
-        pendingConfig_ = std::move(packet.payload);
+        config_ = std::move(packet.payload);
+        configPending_ = true;
         return std::nullopt;
     }
-    if (!pendingConfig_.isEmpty()) {
-        packet.payload.prepend(pendingConfig_);
-        pendingConfig_.clear();
+    if (suspended() || (waitingForKeyFrame() && !packet.keyFrame)) return std::nullopt;
+    if (configPending_ || waitingForKeyFrame()) {
+        packet.payload.prepend(config_);
+        configPending_ = false;
+        state_ = State::Playing;
     }
     return packet;
 }
