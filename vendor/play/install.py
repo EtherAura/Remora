@@ -303,6 +303,16 @@ def atomic_json(path, value):
         Path(tmp).unlink(missing_ok=True)
 
 
+def read_receipt(path):
+    """The receipt install() wrote, or None when it is missing or unreadable."""
+    try:
+        # Only a regular file: opening a pipe would wait for a writer.
+        value = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def rollback(tag, cache):
     local_tag(tag)
     image = inspect_image(tag)
@@ -334,9 +344,12 @@ def install(args, m, cache):
     if existing:
         have = existing['Config'].get('Labels') or {}
         require(all(have.get(k) == v for k, v in labels.items()), 'Refusing to overwrite an existing image tag')
-        receipt = cache / (existing['Id'][7:] + '.json')
-        require(receipt.is_file(), 'Existing overlay has no local receipt; refusing to adopt it')
-        return json.loads(receipt.read_text()) | {'tag': tag, 'reused': True}
+        receipt = read_receipt(cache / (existing['Id'][7:] + '.json'))
+        if receipt is not None:
+            return receipt | {'tag': tag, 'reused': True}
+        # Labels alone prove nothing, so the image is not adopted. It is not removed either:
+        # a container may still use it.
+        print('The receipt for ' + tag + ' is missing or unreadable; building the overlay again…', flush=True)
     preflight = base_preflight(base, m)
     archive = Path(args.archive).resolve() if args.archive else download(m, cache)
     verify_archive(archive, m)
@@ -358,7 +371,9 @@ def install(args, m, cache):
         print('Building COPY-only local Play overlay…', flush=True)
         subprocess.run(['docker', 'build', '--network=none', '--pull=false', '--iidfile', str(iid), str(work)], check=True)
         image_id = iid.read_text().strip()
-        require(inspect_image(tag) is None, 'Target tag appeared during build; refusing to overwrite it')
+        current = inspect_image(tag)
+        require((current and current['Id']) == (existing and existing['Id']),
+                'Target tag appeared, changed or disappeared during build; refusing to overwrite it')
         result = {'tag': tag, 'image': image_id, 'base_ref': args.base, 'base': base['Id'],
                   'provider': m['provider'], 'archive_sha256': m['archive_sha256'],
                   'source_url': m['source_url'], 'terms_version': m['terms_version'],

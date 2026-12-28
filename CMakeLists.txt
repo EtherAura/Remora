@@ -600,6 +600,22 @@ if(NOT WIN32)
     target_link_libraries(test_gui_pages PRIVATE remora_gui Qt6::Test)
     target_compile_definitions(test_gui_pages PRIVATE REMORA_TEST_HOME="${REMORA_TEST_HOME}")
     remora_suite_test(gui_pages)
+    # The same suite with no font installed, as on a minimal package builder: Fontconfig is given one
+    # empty folder, and no font file is loaded by name. `fits` must then skip, so a row of it that
+    # passes means a font got in. (A PASS_REGULAR_EXPRESSION would replace the exit code check.)
+    set(_no_fonts "${CMAKE_BINARY_DIR}/test-no-fonts")
+    file(MAKE_DIRECTORY "${_no_fonts}/fonts" "${_no_fonts}/cache")
+    file(WRITE "${_no_fonts}/fonts.conf"
+        "<?xml version=\"1.0\"?>\n"
+        "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
+        "<fontconfig>\n"
+        "  <dir>${_no_fonts}/fonts</dir>\n"
+        "  <cachedir>${_no_fonts}/cache</cachedir>\n"
+        "</fontconfig>\n")
+    add_test(NAME gui_pages_no_fonts COMMAND test_gui_pages)
+    set_tests_properties(gui_pages_no_fonts PROPERTIES
+        ENVIRONMENT "FONTCONFIG_FILE=${_no_fonts}/fonts.conf;REMORA_TEST_DEJAVU_SANS="
+        FAIL_REGULAR_EXPRESSION "PASS *: TestGuiPages::fits\\(")
 endif()
 
 # The image's software AVC rate control against a model encoder. Plain C, as the image

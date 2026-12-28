@@ -61,6 +61,9 @@ static constexpr const char kBareHost[] =
     "bare: the fakes answer for this machine's docker, which on Windows is Remora's guest";
 static constexpr const char kBareOnlyGpu[] = "host encode is bare only, and Windows has no bare";
 static constexpr const char kRunsSh[] = "runs the generated shell through sh";
+// Why a case below runs on Linux alone (SKIP_UNLESS_LINUX, tests/TestPlatform.h).
+static constexpr const char kRunsGnuMv[] =
+    "runs a script for the docker host, which is Linux: it needs GNU mv -T";
 
 // The targets a deploy case runs against: both, except on Windows, which refuses bare before
 // anything runs (bareIsRefusedFirstOnWindows).
@@ -2673,7 +2676,7 @@ esac
     }
 
     void cpufreqFallbackKeepsPolicies() {
-        SKIP_ON_WINDOWS(kRunsSh);
+        SKIP_UNLESS_LINUX(kRunsGnuMv);
         QFETCH(QString, scenario);
         QFETCH(QString, reason);
         QTemporaryDir tmp;
@@ -8918,7 +8921,7 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
     }
 
     void guestBuildPropScriptPublishesOnlyCompleteOverlays() {
-        SKIP_ON_WINDOWS(kRunsSh);
+        SKIP_UNLESS_LINUX(kRunsGnuMv);
         QFETCH(QString, scenario);
         QFETCH(bool, publish);
         QTemporaryDir tmp;
@@ -15578,6 +15581,9 @@ esac
         QFETCH(QString, local);
         QFETCH(QString, remote);
         QFETCH(bool, warn);
+        // An empty local listing reads the same as none, so those remote rows hold there too.
+        if (kLocalOs == LocalOs::FreeBSD && (backend == Backend::Bare || local != "empty"))
+            QSKIP("lists this machine's docker, and a FreeBSD client has none");
 
         const QString bin = QCoreApplication::applicationDirPath();
         QTemporaryDir home(bin + QStringLiteral("/status-XXXXXX"));

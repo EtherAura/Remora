@@ -10,8 +10,11 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QMutex>
 #include <QRegularExpression>
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTcpServer>
@@ -44,6 +47,10 @@ const ProcResult kNoDaemon{1, {}, QStringLiteral(
 const QString kBootedConsole = QStringLiteral(
     "[    1.204511] Run /sbin/init as init process\n * Starting sshd ... [ ok ]\n"
     " * Starting Docker Daemon ... [ ok ]\n");
+
+// What a start says when another one of the same guest holds the lock.
+const QString kUnderWay = QStringLiteral(
+    "another start of Remora's Linux guest is under way: waiting for it");
 
 QString fixture(const QString &name) {
     QFile f(sourcePath(QStringLiteral("tests/fixtures/") + name));
@@ -79,6 +86,7 @@ public:
         QDeadlineTimer d(5000);
         while (state_.load() == Listening && !d.hasExpired()) QThread::msleep(1);
     }
+    std::function<void()> onConnect;  // on its thread, before the greeting; set before it listens
     bool listening() const { return state_.load() == Listening; }
     QStringList commands() const {
         QMutexLocker l(&mu_);
@@ -99,6 +107,7 @@ protected:
         };
         connect(&server, &QTcpServer::newConnection, &server, [&server, close, this] {
             while (QTcpSocket *s = server.nextPendingConnection()) {
+                if (onConnect) onConnect();
                 s->write("{\"QMP\": {\"version\": {}, \"capabilities\": []}}\r\n");
                 connect(s, &QTcpSocket::readyRead, s, [s, close, this] {
                     bool off = false;
@@ -259,7 +268,11 @@ public:
     bool detachedAlive(const Detached &) override {
         return alive.isEmpty() ? true : alive.size() > 1 ? alive.takeFirst() : alive.first();
     }
-    void waitMs(int) override { QThread::msleep(1); }
+    std::function<void(int ms)> onWait;  // at each wait, with the time asked for
+    void waitMs(int ms) override {
+        if (onWait) onWait(ms);
+        QThread::msleep(1);
+    }
     LocalOs localOs() const override { return os; }
     QString findExecutable(const QString &name) override {
         return name == QLatin1String("ssh") && hasSsh ? QStringLiteral("C:/Windows/System32/OpenSSH/ssh.exe")
@@ -568,7 +581,11 @@ private slots:
         QVERIFY(r.stderrTail.contains(QLatin1String("Linux console:\n")));
         QVERIFY(r.stderrTail.contains(QLatin1String("Starting Docker Daemon")));
         QVERIFY(sp.qemuStarts.isEmpty());
-        QVERIFY2(took < 400 + 2000, qPrintable(QString::number(took)));
+        // Here and in the other waits below, the clock only shows that the wait ends; the probes'
+        // deadlines are the real bound. The room is generous because Windows does not refuse a
+        // closed local port at once, so each question to QEMU's monitor can last its whole
+        // timeout, and because a test runner may be slow.
+        QVERIFY2(took < 400 + 20000, qPrintable(QString::number(took)));
         QCOMPARE(sp.untimedProbes, 0);
     }
 
@@ -592,7 +609,7 @@ private slots:
             spent += ms;
         }
         QVERIFY2(spent <= budget + 50, qPrintable(QString::number(spent)));
-        QVERIFY2(took < budget + 2000, qPrintable(QString::number(took)));
+        QVERIFY2(took < budget + 20000, qPrintable(QString::number(took)));
         QVERIFY2(r.detail.startsWith(QLatin1String("guest start failed at step \"SSH reachable\": "
                                                    "SSH and Docker did not become ready")),
                  qPrintable(r.detail));
@@ -1651,7 +1668,7 @@ private slots:
         t.start();
         const StepResult r = GuestVm(sp, budget).ensureRunning(guestConfig(), log.sink());
         QVERIFY(!r.ok);
-        QVERIFY2(t.elapsed() < budget + 2000, qPrintable(QString::number(t.elapsed())));
+        QVERIFY2(t.elapsed() < budget + 20000, qPrintable(QString::number(t.elapsed())));
         QVERIFY2(r.detail.startsWith(QStringLiteral("guest start failed at step \"%1\": SSH and "
                                                     "Docker did not become ready").arg(step)),
                  qPrintable(r.detail));
@@ -2091,6 +2108,442 @@ private slots:
         QCOMPARE(f.readAll(), QByteArray("{\"step\": \"planted\"}"));
     }
 
+    // Issue #7: Start in the window and `remora guest start` beside it. The second start comes
+    // while the first is making the first key, and waits: one set of keys and disks, one QEMU.
+    void twoStartsAtOnceMakeOneGuest() {
+        reserveBlock();
+        GuestSpawner first, second;
+        QSemaphore secondWaitsOrIsDone;
+        Log secondLog;
+        StepResult r1, r2;
+        const std::unique_ptr<QThread> other(QThread::create([&] {
+            r2 = GuestVm(second, 30000, 60000)
+                     .ensureRunning(guestConfig(), [&](const QString &, const QString &text) {
+                         secondLog.lines << text;
+                         if (text.contains(kUnderWay)) secondWaitsOrIsDone.release();
+                     });
+            secondWaitsOrIsDone.release();
+        }));
+        bool met = false;
+        first.hangsProvision = [&](const QStringList &) {
+            if (!met) {
+                other->start();
+                met = secondWaitsOrIsDone.tryAcquire(1, 60000);
+            }
+            return false;
+        };
+        const std::unique_ptr<QThread> one(QThread::create(
+            [&] { r1 = GuestVm(first, 30000, 60000).ensureRunning(guestConfig(), {}); }));
+        one->start();
+        QVERIFY(one->wait(120000));
+        QVERIFY(other->wait(120000));
+        QVERIFY(met);
+        QVERIFY2(r1.ok, qPrintable(r1.detail));
+        QVERIFY2(r2.ok, qPrintable(r2.detail));
+        QCOMPARE(first.provisionTimeouts.size(), 4);
+        QCOMPARE(second.provisionTimeouts.size(), 0);
+        QCOMPARE(first.qemuStarts.size(), 1);
+        QCOMPARE(second.qemuStarts.size(), 0);
+        QVERIFY(secondLog.says(QStringLiteral("already running, pid 4242")));
+        QCOMPARE(stateJson().value(QStringLiteral("qmpPort")).toInt(), qmpPort_);
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // Another start has the lock and brings the guest up, on other ports than were recorded when
+    // this one first looked: this one joins it there, and makes, removes and starts nothing.
+    void waitingStartJoinsTheGuestTheOtherBroughtUp_data() {
+        QTest::addColumn<bool>("monitorAnswers");
+        QTest::newRow("its monitor answers") << true;
+        QTest::newRow("its monitor is not open yet") << false;
+    }
+    void waitingStartJoinsTheGuestTheOtherBroughtUp() {
+        QFETCH(bool, monitorAnswers);
+        GuestSpawner sp;
+        reserveBlock();
+        QLockFile holder(lockPath());
+        QVERIFY(holder.tryLock(0));
+        std::unique_ptr<FakeQmp> monitor;
+        Log log;
+        int waits = 0;
+        const LineSink sink = [&](const QString &, const QString &text) {
+            log.lines << text;
+            if (!text.contains(kUnderWay) || ++waits != 1) return;
+            for (const QString &f : guestFiles()) writeFile(statePath(f), QStringLiteral("first's ") + f);
+            reserveBlock(7331, QStringLiteral("tcg"));
+            monitor = std::make_unique<FakeQmp>(qmpPort_);
+            if (monitorAnswers) QVERIFY(monitor->startListening());
+            holder.unlock();
+        };
+        const StepResult r = GuestVm(sp, 30000, 60000).ensureRunning(guestConfig(), sink);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (tcg)"));
+        QCOMPARE(waits, 1);
+        QVERIFY(sp.provisionTimeouts.isEmpty());
+        QCOMPARE(sp.untimedProvision, 0);
+        QVERIFY(sp.qemuStarts.isEmpty());
+        for (const QString &f : guestFiles())
+            QCOMPARE(readFile(statePath(f)), (QStringLiteral("first's ") + f).toUtf8());
+        QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(7331));
+        const QStringList steps = log.steps();
+        QCOMPARE(steps.mid(steps.size() - 3),
+                 (QStringList{
+                     QStringLiteral("guest start: QEMU started: ok (already running, pid 7331)"),
+                     QStringLiteral("guest start: SSH reachable: ok (127.0.0.1:%1)").arg(sshPort_),
+                     QStringLiteral("guest start: Docker reachable: ok")}));
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // The other start lets go with no guest: this one does the work, and only what is missing now.
+    // What the other did make, the data disk above all, stays as it is.
+    void waitingStartDoesTheWorkWhenTheOtherFailed_data() {
+        QTest::addColumn<QStringList>("made");
+        QTest::addColumn<int>("commands");
+        QTest::newRow("it made nothing") << QStringList() << 4;
+        QTest::newRow("it made a key and the data disk")
+            << QStringList{QStringLiteral("client"), QStringLiteral("client.pub"),
+                           QStringLiteral("data.qcow2")} << 2;
+    }
+    void waitingStartDoesTheWorkWhenTheOtherFailed() {
+        QFETCH(QStringList, made);
+        QFETCH(int, commands);
+        GuestSpawner sp;
+        reserveBlock();
+        QLockFile holder(lockPath());
+        QVERIFY(holder.tryLock(0));
+        const LineSink sink = [&](const QString &, const QString &text) {
+            if (!text.contains(kUnderWay)) return;
+            for (const QString &f : made) writeFile(statePath(f), QStringLiteral("first's ") + f);
+            holder.unlock();
+        };
+        const StepResult r = GuestVm(sp, 30000, 60000).ensureRunning(guestConfig(), sink);
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(sp.provisionTimeouts.size(), commands);
+        QCOMPARE(sp.qemuStarts.size(), 1);
+        for (const QString &f : guestFiles()) QVERIFY2(QFileInfo::exists(statePath(f)), qPrintable(f));
+        for (const QString &f : made)
+            QCOMPARE(readFile(statePath(f)), (QStringLiteral("first's ") + f).toUtf8());
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // The other start never lets go: the wait ends on its limit, by the step's name, and the guest's
+    // files are what they were, there or not.
+    void waitForAnotherStartHasALimit_data() {
+        QTest::addColumn<bool>("provisioned");
+        QTest::newRow("nothing made yet") << false;
+        QTest::newRow("everything there") << true;
+    }
+    void waitForAnotherStartHasALimit() {
+        QFETCH(bool, provisioned);
+        GuestSpawner sp;
+        reserveBlock();
+        if (provisioned)
+            for (const QString &f : guestFiles()) writeFile(statePath(f), QStringLiteral("kept ") + f);
+        QLockFile holder(lockPath());
+        holder.setStaleLockTime(0);
+        QVERIFY(holder.tryLock(0));
+        const QMap<QString, QByteArray> before = stateFiles();
+        Log log;
+        const StepResult r = GuestVm(sp, 30000, 300).ensureRunning(guestConfig(), log.sink());
+        QVERIFY(!r.ok);
+        const QString reason = QStringLiteral("another start of Remora's Linux guest is still running "
+                                              "(process %1)").arg(QCoreApplication::applicationPid());
+        QCOMPARE(r.detail, QStringLiteral("guest start failed at step \"guest disks and keys "
+                                          "ready\": ") + reason);
+        QCOMPARE(log.lines.filter(kUnderWay).size(), 1);
+        QVERIFY(sp.calls.isEmpty());
+        QMap<QString, QByteArray> after = stateFiles();
+        QVERIFY(after.remove(QStringLiteral("last-start-failure.json")) == 1);
+        QCOMPARE(after, before);
+        QLockFile again(lockPath());
+        again.setStaleLockTime(0);
+        QVERIFY(!again.tryLock(0));  // still the holder's
+        const GuestVm::Status st = GuestVm(sp).status();
+        QCOMPARE(st.failedStep, QStringLiteral("guest disks and keys ready"));
+        QCOMPARE(st.failureReason, reason);
+    }
+
+    // The lock is held from the first key until the new QEMU was seen alive, and by then only: the
+    // wait for SSH and Docker leaves it free.
+    void startHoldsTheLockOnlyWhileItPreparesAndLaunches() {
+        GuestSpawner sp;
+        reserveBlock();
+        const auto held = [] {
+            QLockFile l(lockPath());
+            l.setStaleLockTime(0);
+            return !l.tryLock(0);
+        };
+        QList<bool> provisioning, launching, waiting;
+        sp.hangsProvision = [&](const QStringList &) {
+            provisioning << held();
+            return false;
+        };
+        sp.onWait = [&](int ms) { (ms == 3000 ? launching : waiting) << held(); };
+        int asked = 0;
+        sp.probe = [&](int) {
+            waiting << held();
+            return ++asked <= 2 ? kRefused : kDockerUp;
+        };
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(provisioning, (QList<bool>{true, true, true, true}));
+        QCOMPARE(launching, QList<bool>{true});
+        QVERIFY(waiting.size() >= 3);
+        QVERIFY(!waiting.contains(true));
+    }
+
+    // Whatever a start came to, the next one finds the lock free.
+    void nextStartDoesNotWait() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.hangsProvision = [](const QStringList &argv) {
+            return argv.value(0) == kQemuImg && argv.contains(QStringLiteral("256G"));
+        };
+        QVERIFY(!GuestVm(sp, 30000).ensureRunning(guestConfig(), {}).ok);
+        QVERIFY(!QFileInfo::exists(lockPath()));
+        sp.hangsProvision = {};
+        for (int start = 1; start <= 2; ++start) {
+            Log log;
+            const StepResult r = GuestVm(sp, 30000, 100).ensureRunning(guestConfig(), log.sink());
+            QVERIFY2(r.ok, qPrintable(r.detail));
+            QVERIFY(!log.says(kUnderWay));
+            QVERIFY(!QFileInfo::exists(lockPath()));
+            QCOMPARE(sp.qemuStarts.size(), start);
+            sp.monitors.back()->shutDown();  // the guest is powered off before the next start
+            sp.alive = {false, true};
+        }
+    }
+
+    // A start that begins again inside itself takes its lock anew instead of waiting for itself.
+    void retryDoesNotWaitForItself_data() {
+        QTest::addColumn<bool>("exitsAtOnce");
+        QTest::newRow("QEMU refused the controller") << true;
+        QTest::newRow("the kernel panicked in XSAVE") << false;
+    }
+    void retryDoesNotWaitForItself() {
+        QFETCH(bool, exitsAtOnce);
+        GuestSpawner sp;
+        reserveBlock();
+        if (exitsAtOnce) {
+            sp.qemuLogTail = QStringLiteral("-accel whpx: failed to initialize whpx: Invalid argument\n");
+            sp.qemuOpensMonitor = false;
+            sp.alive = {false, true};
+        } else {
+            sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
+            sp.consoleAfterRetry = kBootedConsole;
+        }
+        sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
+        Log log;
+        const StepResult r = GuestVm(sp, 30000, 100)
+                                 .ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(sp.qemuStarts.size(), 2);
+        QVERIFY(!log.says(kUnderWay));
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // A guest that runs already is used without the lock, whoever has it.
+    void runningGuestNeedsNoLock() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        QLockFile holder(lockPath());
+        QVERIFY(holder.tryLock(0));
+        Log log;
+        const StepResult r = GuestVm(sp, 30000, 100).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QVERIFY(!log.says(kUnderWay));
+    }
+
+    // Another start's guest came up between this one's look at state.json and at the monitor: what
+    // it is joined as is what that start wrote, not what was there before.
+    void joinedGuestIsTheOneThatAnswered() {
+        GuestSpawner sp;
+        reserveBlock();
+        FakeQmp monitor(qmpPort_);
+        monitor.onConnect = [] { recordPid(7331, QStringLiteral("tcg")); };
+        QVERIFY(monitor.startListening());
+        Log log;
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(r.detail, QStringLiteral("guest running (tcg)"));
+        QVERIFY(log.says(QStringLiteral("already running, pid 7331")));
+        QVERIFY(sp.qemuStarts.isEmpty());
+    }
+
+    // The start before this one let go of the lock with its QEMU alive and the monitor not open yet.
+    // That guest is joined once it answers. A pid that is dead, or from an older start and by now
+    // anybody's, holds nothing up.
+    void qemuLaunchedMomentsAgoIsWaitedFor_data() {
+        QTest::addColumn<bool>("alive");
+        QTest::addColumn<bool>("old");
+        QTest::addColumn<int>("started");
+        QTest::newRow("opening its monitor") << true << false << 0;
+        QTest::newRow("dead") << false << false << 1;
+        QTest::newRow("an old pid somebody else has now") << true << true << 1;
+    }
+    void qemuLaunchedMomentsAgoIsWaitedFor() {
+        QFETCH(bool, alive);
+        QFETCH(bool, old);
+        QFETCH(int, started);
+        GuestSpawner sp;
+        reserveBlock(7331, QStringLiteral("kvm"));
+        if (old) QVERIFY(age(statePath(QStringLiteral("state.json")), 3600));
+        sp.alive = {alive, true};
+        std::unique_ptr<FakeQmp> monitor;
+        int polls = 0;
+        sp.onWait = [&](int ms) {
+            if (ms != 500 || ++polls != 3) return;
+            monitor = std::make_unique<FakeQmp>(qmpPort_);
+            QVERIFY(monitor->startListening());
+        };
+        const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(polls, started ? 0 : 3);
+        QCOMPARE(sp.qemuStarts.size(), started);
+        QCOMPARE(sp.provisionTimeouts.isEmpty(), started == 0);
+    }
+
+    // Two starts see the same panic. The other one has already put a new guest in its place: that
+    // guest is joined, and not powered off under it.
+    void retryDoesNotStopTheGuestThatReplacedItsOwn() {
+        GuestSpawner sp;
+        seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
+        sp.writeConsole();
+        int asked = 0;
+        sp.probe = [&asked](int) { return ++asked == 1 ? kRefused : kDockerUp; };
+        sp.onProbe = [&](int n) {
+            if (n != 1) return;
+            recordPid(8442);
+            sp.alive = {false};  // the QEMU this start was waiting for
+        };
+        Log log;
+        const StepResult r =
+            GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QVERIFY(log.says(QStringLiteral("already running, pid 8442")));
+        QVERIFY(sp.qemuStarts.isEmpty());
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(!sp.monitorCommands().contains(QStringLiteral("quit")));
+    }
+
+    // What a start remembers of its guest at the end goes into that guest's state only.
+    void lateStateGoesOnlyToItsOwnGuest() {
+        GuestSpawner sp;
+        reserveBlock();
+        sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
+        sp.onProbe = [&](int) {
+            if (sp.qemuStarts.size() == 2) recordPid(8442);
+        };
+        const StepResult r =
+            GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(stateJson().value(QStringLiteral("pid")).toInteger(), qint64(8442));
+        QVERIFY(!stateJson().contains(QStringLiteral("qemuIrqchipFor")));
+    }
+
+    // A lock that cannot be made is said at once, with the file's name, and is no reason to wait.
+    void lockThatCannotBeMadeFailsAtOnce_data() {
+        QTest::addColumn<QString>("inTheWay");
+        QTest::newRow("a folder in its place") << QStringLiteral("folder");
+#ifndef Q_OS_WIN  // QFile::link makes a shortcut file there, and a folder has no mode bits
+        QTest::newRow("a link to nothing") << QStringLiteral("dangling");
+        QTest::newRow("a link to a file") << QStringLiteral("link");
+        QTest::newRow("a folder nobody may write to") << QStringLiteral("mode");
+#endif
+    }
+    void lockThatCannotBeMadeFailsAtOnce() {
+        QFETCH(QString, inTheWay);
+        GuestSpawner sp;
+        reserveBlock();
+        QTemporaryDir elsewhere;
+        QVERIFY(elsewhere.isValid());
+        const QString target = elsewhere.filePath(QStringLiteral("victim"));
+        const QFile::Permissions was = QFile::permissions(GuestVm::stateDir());
+        const auto restore = qScopeGuard([&] { QFile::setPermissions(GuestVm::stateDir(), was); });
+        if (inTheWay == QLatin1String("folder")) QVERIFY(QDir().mkpath(lockPath()));
+        if (inTheWay == QLatin1String("link")) writeFile(target, QStringLiteral("untouched"));
+        if (inTheWay == QLatin1String("link") || inTheWay == QLatin1String("dangling"))
+            QVERIFY(QFile::link(target, lockPath()));
+        if (inTheWay == QLatin1String("mode")) {
+            QVERIFY(QFile::setPermissions(GuestVm::stateDir(), QFile::ReadOwner | QFile::ExeOwner));
+            if (QFile f(statePath(QStringLiteral("probe"))); f.open(QIODevice::WriteOnly))
+                QSKIP("this user may write anywhere, so no folder refuses the lock");
+        }
+        const QMap<QString, QByteArray> before = stateFiles();
+        Log log;
+        const StepResult r = GuestVm(sp, 30000, 60000).ensureRunning(guestConfig(), log.sink());
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail,
+                 QStringLiteral("guest start failed at step \"guest disks and keys ready\": cannot "
+                                "make the lock file %1").arg(QDir::toNativeSeparators(lockPath())) +
+                     (inTheWay == QLatin1String("mode")
+                          ? QString()
+                          : QStringLiteral(": a folder or a link is in its place")));
+        QVERIFY(!log.says(kUnderWay));
+        QVERIFY(sp.calls.isEmpty());
+        QMap<QString, QByteArray> after = stateFiles();
+        after.remove(QStringLiteral("last-start-failure.json"));
+        QCOMPARE(after, before);
+        QCOMPARE(readFile(target), inTheWay == QLatin1String("link") ? QByteArray("untouched")
+                                                                    : QByteArray());
+        QCOMPARE(QFileInfo::exists(target), inTheWay == QLatin1String("link"));
+    }
+
+    // A start that died left its lock behind: its process is gone, or a power cut left the file
+    // with no process in it. Neither holds up the next start.
+    void lockLeftBehindIsTaken_data() {
+        QTest::addColumn<QByteArray>("body");
+        // Above any pid the system gives out.
+        QTest::newRow("dead process") << QByteArray("2147483000\nremora\n\n");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("zeroes") << QByteArray(64, '\0');
+        QTest::newRow("no number") << QByteArray("remora\nremora\n\n");
+    }
+    void lockLeftBehindIsTaken() {
+        QFETCH(QByteArray, body);
+        GuestSpawner sp;
+        reserveBlock();
+        {
+            QFile f(lockPath());
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(body), qint64(body.size()));
+        }
+        QVERIFY(age(lockPath(), 600));
+        Log log;
+        const StepResult r = GuestVm(sp, 30000, 100).ensureRunning(guestConfig(), log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QVERIFY(!log.says(kUnderWay));
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+    // Neither age nor a missing name takes the lock from a start that is alive.
+    void slowStartKeepsItsLock_data() {
+        QTest::addColumn<bool>("old");
+        QTest::newRow("held for an hour") << true;
+        QTest::newRow("taken just now, no process written yet") << false;
+    }
+    void slowStartKeepsItsLock() {
+        QFETCH(bool, old);
+        GuestSpawner sp;
+        reserveBlock();
+        QLockFile holder(lockPath());
+        holder.setStaleLockTime(0);
+        if (old) {
+            QVERIFY(holder.tryLock(0));
+#ifndef Q_OS_WIN  // the holder shares its file for reading only there
+            QVERIFY(age(lockPath(), 3600));
+#endif
+        } else {
+            writeFile(lockPath(), QString());
+        }
+        const StepResult r = GuestVm(sp, 30000, 200).ensureRunning(guestConfig(), {});
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(QLatin1String(
+                     "another start of Remora's Linux guest is still running")),
+                 qPrintable(r.detail));
+        QVERIFY(sp.calls.isEmpty());
+        QVERIFY(QFileInfo::exists(lockPath()));
+    }
+
     // The Runners tab's chip for the guest's row.
     void runnerChipForAFailedStart() {
         const QString dir = GuestVm::stateDir();
@@ -2210,6 +2663,45 @@ private slots:
     }
 
 private:
+    static QString statePath(const QString &file) {
+        return GuestVm::stateDir() + QLatin1Char('/') + file;
+    }
+    static QString lockPath() { return statePath(QStringLiteral("start.lock")); }
+    // What a start makes for the guest.
+    static QStringList guestFiles() {
+        return {QStringLiteral("data.qcow2"),
+                QStringLiteral("system-overlay.qcow2"),
+                QStringLiteral("client"),
+                QStringLiteral("client.pub"),
+                QStringLiteral("ssh_host_ed25519_key"),
+                QStringLiteral("ssh_host_ed25519_key.pub"),
+                QStringLiteral("known_hosts")};
+    }
+    // Everything in the state directory, by name. A held lock's file has a name and no contents:
+    // Windows need not let another handle read it.
+    static QMap<QString, QByteArray> stateFiles() {
+        QMap<QString, QByteArray> files;
+        const QStringList names = QDir(GuestVm::stateDir())
+                                      .entryList(QDir::AllEntries | QDir::System | QDir::Hidden |
+                                                 QDir::NoDotAndDotDot);
+        for (const QString &f : names)
+            files.insert(f, f == QLatin1String("start.lock") ? QByteArray() : readFile(statePath(f)));
+        return files;
+    }
+    static bool age(const QString &file, int seconds) {
+        QFile f(file);
+        return f.open(QIODevice::ReadWrite) &&
+               f.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-seconds),
+                             QFileDevice::FileModificationTime);
+    }
+    static void recordPid(qint64 pid, const QString &accel = {}) {
+        QJsonObject o = stateJson();
+        o.insert(QStringLiteral("pid"), pid);
+        if (!accel.isEmpty()) o.insert(QStringLiteral("accel"), accel);
+        QFile f(statePath(QStringLiteral("state.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QJsonDocument(o).toJson());
+    }
     static QString diagnoseText() {
         QFile f(GuestVm::stateDir() + QStringLiteral("/diagnose.txt"));
         return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();

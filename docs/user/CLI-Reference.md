@@ -152,6 +152,10 @@ instructions and mismatching payloads are rejected before building. The cache an
 on the Docker host at `${XDG_CACHE_HOME:-~/.cache}/remora/play/`, accessible only to that user.
 The receipt binds the source, archive/APK hashes and audited certificate identities, local
 permission adjustment, accepted terms, immutable base, recipe and result image.
+If the receipt is missing or unreadable, the existing overlay is not trusted: the next `up` or
+`play-install` builds it again from the pinned package, which is downloaded again if the cached copy
+is gone too, and moves the tag to the result. An existing image with other labels is still refused.
+If the rebuilt image's ID differs, `up` recreates a running device on it and keeps its Android data.
 
 ```bash
 remora play-install --rollback remora-local:NAME

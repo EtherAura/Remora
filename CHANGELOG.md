@@ -20,6 +20,15 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 - With wider fonts, the Apps table now shows the full account heading and the
   Image page fits the default window. Missing add-on paths wrap below the
   checkboxes, and build priority and job count sit above the two memory limits.
+- Starting Remora's Linux guest twice at once, for example from the window and with
+  `remora guest start`, no longer risks its disks and keys. The second start waits
+  for the first and uses the guest it brought up. If the first start is still not
+  done after five minutes, the second one stops and says so.
+- Emptying `~/.cache` no longer stops a profile with Google Play from connecting. Remora
+  keeps a receipt there for the Google Play image it built, and without it every connect
+  failed, even to a running device. Remora now builds the image again from the pinned
+  package, downloading the package again if needed. If the new image differs, `up`
+  recreates the device on it and keeps its Android data.
 
 ## [2026.12.8] - 2026-12-26
 

@@ -30,6 +30,7 @@
 #endif
 #ifdef REMORA_TEST_APP_CATALOG
 #include <QIcon>
+#include <QImage>
 
 #include "hostagent/AppCatalog.h"
 #endif
@@ -406,6 +407,19 @@ std::optional<QList<quint64>> frameTimes(const QByteArray &stream) {
 
 class TestHostAgent : public QObject {
     Q_OBJECT
+#ifdef REMORA_TEST_APP_CATALOG
+public:
+    // Runs before the application is made. Pixmaps need a QGuiApplication: this one opens no
+    // display, which a desk's platform theme may do on its own, and no scale or DPI set for the
+    // desk changes the size of what a case draws.
+    static void initMain() {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        for (const char *name : {"QT_QPA_PLATFORMTHEME", "QT_SCALE_FACTOR",
+                                 "QT_SCREEN_SCALE_FACTORS", "QT_FONT_DPI", "QT_USE_PHYSICAL_DPI"})
+            qunsetenv(name);
+    }
+
+#endif
 private slots:
     // The phone's screen on Windows: the preset mode closest in shape, then in size; both
     // orientations; Windows' scale steps from Android's density.
@@ -1093,6 +1107,152 @@ private slots:
         QStringList ids;
         for (const auto &app : hostagent::installedApps()) ids << app.id;
         QCOMPARE(ids, listed ? QStringList{QStringLiteral("an-app")} : QStringList{});
+    }
+
+    // The first file for an id decides, so a user's edited or hidden copy of a system app takes
+    // effect only while the user's directory is read first.
+    void readsTheUsersAppsBeforeTheSystemsInOrder() {
+        const auto restoreHome = restoresVariable("XDG_DATA_HOME");
+        const auto restoreDirs = restoresVariable("XDG_DATA_DIRS");
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        // Sorted either way, these are not in the order of precedence.
+        const QString user = QStringLiteral("user"), first = QStringLiteral("system-first"),
+                      last = QStringLiteral("system-last");
+
+        // An app has its directory's name, so a failure says which copy was taken.
+        const auto install = [&root](const QString &data, const QString &id,
+                                     const QByteArray &more = {}) {
+            const QString dir = root.filePath(data + QStringLiteral("/applications"));
+            const QByteArray entry = "[Desktop Entry]\nType=Application\nExec=program\nName=" +
+                                     data.toUtf8() + "\n" + more;
+            QFile f(dir + QLatin1Char('/') + id + QStringLiteral(".desktop"));
+            return QDir().mkpath(dir) && f.open(QIODevice::WriteOnly) &&
+                   f.write(entry) == entry.size();
+        };
+        const QString everywhere = QStringLiteral("everywhere"), system = QStringLiteral("system"),
+                      hidden = QStringLiteral("hidden"), onlyLast = QStringLiteral("only-last");
+        for (const QString &data : {user, first, last}) QVERIFY(install(data, everywhere));
+        for (const QString &data : {first, last}) QVERIFY(install(data, system));
+        QVERIFY(install(user, hidden, "Hidden=true\n"));
+        for (const QString &data : {first, last}) QVERIFY(install(data, hidden));
+        QVERIFY(install(last, onlyLast));
+
+        qputenv("XDG_DATA_HOME", root.filePath(user).toLocal8Bit());
+        qputenv("XDG_DATA_DIRS",
+                (root.filePath(first) + QLatin1Char(':') + root.filePath(last)).toLocal8Bit());
+
+        QStringList apps;
+        for (const auto &app : hostagent::installedApps())
+            apps << app.id + QStringLiteral(" from ") + app.name;
+        apps.sort();  // the order of the list is not what is checked here
+        // One string: of two lists that differ in length, a failure would print only the lengths.
+        const QString listed = apps.join(QStringLiteral(", "));
+        const QString expected = QStringLiteral(
+            "everywhere from user, only-last from system-last, system from system-first");
+        QCOMPARE(listed, expected);
+
+        QVERIFY(!hostagent::findApp(hidden));
+        const auto found = hostagent::findApp(onlyLast);
+        QVERIFY(found);
+        QCOMPARE(found->id, onlyLast);
+        QCOMPARE(found->name, last);
+    }
+
+    // The phone sends an app's id back to launch it. The id is the way to the file from the
+    // applications directory, through a linked directory too; a link back to a parent directory
+    // must not list the same app again under a longer id.
+    void namesAppsInSubdirectoriesAndBehindLinksOnce() {
+        const auto restoreHome = restoresVariable("XDG_DATA_HOME");
+        const auto restoreDirs = restoresVariable("XDG_DATA_DIRS");
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString apps = root.filePath(QStringLiteral("data/applications/")),
+                      outside = root.filePath(QStringLiteral("outside")),
+                      missing = root.filePath(QStringLiteral("missing.desktop"));
+
+        const auto install = [](const QString &file) {
+            const QByteArray entry = "[Desktop Entry]\nType=Application\nName=An App\nExec=program\n";
+            QFile f(file);
+            return f.open(QIODevice::WriteOnly) && f.write(entry) == entry.size();
+        };
+        for (const QString &dir : {apps + QStringLiteral("kde"),
+                                   apps + QStringLiteral("dir.desktop"), outside}) {
+            QVERIFY(QDir().mkpath(dir));
+            QVERIFY(QFileInfo(dir).isDir());
+        }
+        QVERIFY(install(apps + QStringLiteral("top.desktop")));
+        QVERIFY(install(apps + QStringLiteral("kde/foo.desktop")));
+        QVERIFY(install(outside + QStringLiteral("/e.desktop")));
+
+        // Each link is there and leads where it should.
+        const auto link = [](const QString &target, const QString &name, const QString &leadsTo) {
+            return QFile::link(target, name) && QFileInfo(name).isSymLink() &&
+                   QFileInfo(name).isDir() &&
+                   QFileInfo(name).canonicalFilePath() == QFileInfo(leadsTo).canonicalFilePath();
+        };
+        QVERIFY(link(outside, apps + QStringLiteral("vendor"), outside));
+        QVERIFY(link(QStringLiteral(".."), apps + QStringLiteral("kde/up"), apps));
+        QVERIFY(link(apps, apps + QStringLiteral("self"), apps));
+        const QString dangling = apps + QStringLiteral("dangling.desktop");
+        QVERIFY(QFile::link(missing, dangling));
+        QVERIFY(QFileInfo(dangling).isSymLink());
+        QVERIFY(!QFileInfo::exists(dangling));
+
+        qputenv("XDG_DATA_HOME", root.filePath(QStringLiteral("data")).toLocal8Bit());
+        // Not empty: that would stand for the system's own directories.
+        qputenv("XDG_DATA_DIRS", root.filePath(QStringLiteral("no-data")).toLocal8Bit());
+
+        QStringList ids;
+        for (const auto &app : hostagent::installedApps()) ids << app.id;
+        ids.sort();  // the order of the list is not what is checked here
+        // One string: of two lists that differ in length, a failure would print only the lengths.
+        const QString listed = ids.join(QStringLiteral(", "));
+        QCOMPARE(listed, QStringLiteral("kde-foo, top, vendor-e"));
+    }
+
+    // An icon larger than asked for is scaled down in its own shape; a smaller one stays as it is.
+    void scalesAnAppsIconDownButNotUp() {
+        const auto restoreHome = restoresVariable("XDG_DATA_HOME");
+        const auto restoreDirs = restoresVariable("XDG_DATA_DIRS");
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString apps = root.filePath(QStringLiteral("data/applications/"));
+        QVERIFY(QDir().mkpath(apps));
+
+        struct Icon {
+            QString id;
+            QSize drawn, served;
+        };
+        const QList<Icon> icons = {{QStringLiteral("small"), QSize(48, 48), QSize(48, 48)},
+                                   {QStringLiteral("wide"), QSize(256, 128), QSize(192, 96)},
+                                   {QStringLiteral("large"), QSize(512, 512), QSize(192, 192)}};
+        for (const Icon &icon : icons) {
+            const QString file = root.filePath(icon.id + QStringLiteral(".png"));
+            QImage image(icon.drawn, QImage::Format_ARGB32);
+            image.fill(Qt::red);
+            QVERIFY(image.save(file, "PNG"));
+            const QByteArray entry =
+                "[Desktop Entry]\nType=Application\nName=An App\nExec=program\nIcon=" +
+                file.toUtf8() + "\n";
+            QFile f(apps + icon.id + QStringLiteral(".desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(entry), entry.size());
+        }
+
+        qputenv("XDG_DATA_HOME", root.filePath(QStringLiteral("data")).toLocal8Bit());
+        // Not empty: that would stand for the system's own directories.
+        qputenv("XDG_DATA_DIRS", root.filePath(QStringLiteral("no-data")).toLocal8Bit());
+
+        for (const Icon &icon : icons) {
+            QString error;
+            const QByteArray png = hostagent::appIconPng(icon.id, 192, &error);
+            QCOMPARE(error, QString());
+            QVERIFY(png.startsWith("\x89PNG\r\n\x1a\n"));
+            QImage served;
+            QVERIFY(served.loadFromData(png, "PNG"));
+            QCOMPARE(served.size(), icon.served);
+        }
     }
 #endif
 
@@ -2209,5 +2369,5 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(TestHostAgent)
+QTEST_MAIN(TestHostAgent)
 #include "test_hostagent.moc"

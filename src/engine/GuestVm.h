@@ -14,8 +14,9 @@ namespace remora {
 //
 // Files: the shipped image (vmlinuz, system.qcow2, cmdline, manifest.txt) beside the
 // executable in guest/, QEMU in qemu/; per-user state under the generic data dir in
-// remora/guest: the two disks, the keys, known_hosts, the console log and state.json (ports, the
-// running QEMU's pid, the image it was provisioned from).
+// remora/guest: the two disks, the keys, known_hosts, the console log, state.json (ports, the
+// running QEMU's pid, the image it was provisioned from) and, while a start prepares and launches
+// the guest, start.lock, which keeps a second start out of all of them.
 //
 // REMORA_GUEST_IMAGE_DIR and REMORA_GUEST_QEMU point a development build elsewhere: the image
 // guest/build.sh produced, and a qemu-system-x86_64 (or a wrapper around one).
@@ -23,8 +24,10 @@ class GuestVm {
 public:
     // startBudgetMs bounds the wait for SSH and Docker after a start; 0 is the accelerator's own
     // (3 minutes on a hypervisor, 15 under TCG). Real time, not waitMs: a probe that hangs spends
-    // it too.
-    explicit GuestVm(Spawner &sp, int startBudgetMs = 0) : sp_(sp), startBudgetMs_(startBudgetMs) {}
+    // it too. startLockMs bounds the wait for another start of the same guest, in real time as well;
+    // 0 is what that start can honestly take (5 minutes).
+    explicit GuestVm(Spawner &sp, int startBudgetMs = 0, int startLockMs = 0)
+        : sp_(sp), startBudgetMs_(startBudgetMs), startLockMs_(startLockMs) {}
 
     static QString stateDir();
     static QString imageDir();
@@ -56,7 +59,8 @@ public:
     bool isReady();
 
     // Provision if needed, start if stopped, and wait until ssh and docker answer. Idempotent:
-    // a running guest costs one control-port probe and one ssh round trip.
+    // a running guest costs one control-port probe and one ssh round trip. Of two starts at once,
+    // in one process or two, the second waits for the first and joins the guest it brought up.
     StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log);
     // Graceful power-down over QMP (the guest's acpid shuts down docker and its disks), QEMU's
     // own quit after graceMs, and nothing worse.
@@ -80,10 +84,12 @@ private:
     struct Retry {
         bool disableXsave = false;  // the kernel panicked in XSAVE setup
         bool qemuIrqchip = false;   // WHPX's own interrupt controller did not boot the guest
+        qint64 endedPid = 0;        // that attempt's QEMU, known to be gone
     };
     StepResult ensureRunning(const ResolvedConfig &rc, const LineSink &log, Retry retry);
     Spawner &sp_;
     int startBudgetMs_;
+    int startLockMs_;
 };
 
 // What a guest row's chip on the Runners tab says, from the guest's state alone. Pure: no probe,

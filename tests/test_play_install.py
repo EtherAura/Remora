@@ -1,13 +1,17 @@
 """Offline security/transaction tests. No Google binaries or Docker daemon required."""
+import contextlib
 import copy
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -292,6 +296,324 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch.object(play, 'inspect_image', side_effect=[image, {'Id': 'sha256:untagged-base'}]), patch.object(play, 'docker', return_value=SimpleNamespace(stdout='')) as docker:
             play.rollback('remora-local:play', Path(d))
             docker.assert_any_call('image', 'rm', '--no-prune', 'remora-local:play')
+
+
+class FakeHost:
+    """A Docker host for the real install(). Only the docker command, the base inspection and the
+    HTTP download are replaced; `steps` records what ran, in order. A built image carries the
+    labels of the Dockerfile it was built from, and moving a tag leaves the old image in place."""
+    BASE = 'sha256:' + 'b' * 64
+    OLD = 'sha256:' + '1' * 64
+    NEW = 'sha256:' + '2' * 64
+    OTHER = 'sha256:' + 'e' * 64
+
+    def __init__(self, directory):
+        self.archive, self.m = fixture(directory)
+        self.m |= {'terms_version': 'test-v1', 'provider': 'test', 'source_url': 'https://provider.example/package.zip'}
+        self.cache = directory / 'cache'
+        self.cache.mkdir()
+        self.images = {i: {'Id': i, 'Config': {'Labels': None}} for i in (self.BASE, self.OTHER)}
+        self.tags = {'base:clean': self.BASE}
+        self.builds = self.OLD
+        self.reports_id = len(self.OLD)  # characters of the id the build leaves; None for no file
+        self.build_fails = self.tag_fails = self.daemon_gone = False
+        self.base_check = lambda base, m: {'sdk': 37}
+        self.during_build = lambda: None
+        self.steps, self.printed = [], ''
+
+    def run(self, argv, check=False, **_):
+        def done(code=0, out='', err=''):
+            if check and code:
+                raise subprocess.CalledProcessError(code, argv)
+            return subprocess.CompletedProcess(argv, code, out, err)
+        if argv[:3] == ['docker', 'image', 'inspect']:
+            if self.daemon_gone:
+                return done(1, '[]', 'Cannot connect to the Docker daemon')
+            image = self.images.get(self.tags.get(argv[3], argv[3]))
+            return done(out=json.dumps([image])) if image else done(1, '[]', 'Error: No such image: ' + argv[3])
+        if argv[:2] == ['docker', 'build']:
+            self.steps.append('build')
+            context = Path(argv[-1])
+            for name in [*self.m['files'], *play.LOCAL_FILES]:
+                assert (context / 'payload' / name).is_file(), name
+            self.during_build()
+            if self.build_fails:
+                return done(1)
+            labels = dict(line[len('LABEL '):].split('=', 1) for line in
+                          (context / 'Dockerfile').read_text().splitlines() if line.startswith('LABEL '))
+            self.images[self.builds] = {'Id': self.builds, 'Config': {
+                'Labels': {k: json.loads(v) for k, v in labels.items()}}}
+            if self.reports_id is not None:
+                Path(argv[argv.index('--iidfile') + 1]).write_text(self.builds[:self.reports_id])
+            return done()
+        if argv[:2] == ['docker', 'tag']:
+            self.steps.append('tag')
+            assert self.receipt(argv[2]).is_file()
+            if self.tag_fails or argv[2] not in self.images:
+                return done(1, err='interrupted' if self.tag_fails else 'No such image')
+            self.tags[argv[3]] = argv[2]
+            return done()
+        raise AssertionError('Unexpected command: ' + ' '.join(argv))
+
+    def install(self, archive=None):
+        self.steps = []
+        out = io.StringIO()
+
+        def recorded(step, real):
+            def call(*args, **kwargs):
+                self.steps.append(step)
+                return real(*args, **kwargs)
+            return call
+
+        args = SimpleNamespace(accept_terms='test-v1', base='base:clean', tag=None, archive=archive)
+        with patch.object(play.subprocess, 'run', side_effect=self.run), \
+                patch.object(play, 'base_preflight', recorded('base check', self.base_check)), \
+                patch.object(play.urllib.request, 'build_opener') as opener, \
+                patch.object(play, 'verify_archive', recorded('verify', play.verify_archive)), \
+                patch.object(play, 'extract_payload', recorded('extract', play.extract_payload)), \
+                patch.object(play, 'atomic_json', recorded('receipt', play.atomic_json)), \
+                contextlib.redirect_stdout(out):
+            opener.return_value.open = recorded('download', lambda *_, **__: io.BytesIO(self.archive.read_bytes()))
+            try:
+                return play.install(args, self.m, self.cache)
+            finally:
+                self.printed = out.getvalue()
+
+    def receipt(self, image):
+        return self.cache / (image[7:] + '.json')
+
+    def receipts(self):
+        return sorted(p.name for p in self.cache.iterdir() if p.name != self.m['archive_sha256'] + '.zip')
+
+
+class InstallFlowTests(unittest.TestCase):
+    REBUILD = ['base check', 'verify', 'verify', 'extract', 'build', 'receipt', 'tag']
+
+    @contextlib.contextmanager
+    def host(self, installed=True):
+        """A host, by default with the overlay installed by install() itself."""
+        with tempfile.TemporaryDirectory() as d:
+            host = FakeHost(Path(d))
+            if installed:
+                host.tag = host.install()['tag']
+                host.builds = host.NEW
+            yield host
+
+    def assert_rebuilt(self, host, result, image):
+        self.assertEqual(host.tags[host.tag], image)
+        self.assertEqual(result['image'], image)
+        self.assertNotIn('reused', result)
+        self.assertEqual(json.loads(host.receipt(image).read_text()), result)
+        self.assertIn('missing or unreadable', host.printed)
+        self.assertIn(host.OLD, host.images)
+        again = host.install()
+        self.assertEqual(host.steps, [])
+        self.assertEqual(again, result | {'reused': True})
+
+    def test_first_install_builds_then_writes_the_receipt_then_tags(self):
+        with self.host(installed=False) as host:
+            result = host.install()
+            self.assertEqual(host.steps, ['base check', 'download', *self.REBUILD[1:]])
+            self.assertEqual(host.tags[result['tag']], host.OLD)
+            self.assertEqual(json.loads(host.receipt(host.OLD).read_text()), result)
+            self.assertNotIn('reused', result)
+            self.assertNotIn('missing or unreadable', host.printed)
+
+    def test_valid_receipt_is_reused_without_a_build(self):
+        with self.host() as host:
+            written = host.receipt(host.OLD).read_bytes()
+            result = host.install()
+            self.assertEqual(host.steps, [])
+            self.assertEqual(result, json.loads(written) | {'reused': True})
+            self.assertEqual(host.tags[host.tag], host.OLD)
+            self.assertEqual(host.receipt(host.OLD).read_bytes(), written)
+            self.assertEqual(host.printed, '')
+
+    def test_missing_receipt_rebuilds_the_overlay_and_moves_the_tag(self):
+        with self.host() as host:
+            host.receipt(host.OLD).unlink()
+            result = host.install()
+            self.assertEqual(host.steps, self.REBUILD)
+            self.assert_rebuilt(host, result, host.NEW)
+
+    def test_emptied_cache_downloads_the_package_again_or_uses_the_given_archive(self):
+        for given in [False, True]:
+            with self.subTest(archive=given), self.host() as host:
+                for p in host.cache.iterdir():
+                    p.unlink()
+                result = host.install(str(host.archive) if given else None)
+                self.assertEqual(host.steps, ['base check', *([] if given else ['download', 'verify']), *self.REBUILD[2:]])
+                self.assert_rebuilt(host, result, host.NEW)
+
+    def test_unreadable_receipt_rebuilds_like_a_missing_one(self):
+        # OLD again is a build answered from Docker's cache: the new receipt replaces the damaged one.
+        for image in [FakeHost.NEW, FakeHost.OLD]:
+            for label, damage in {'empty': lambda b: b'', 'cut short': lambda b: b[:len(b) // 2],
+                                  'zeroed': lambda b: b'\0' * len(b), 'not text': lambda b: b'\xff\xfe\x80' + b,
+                                  'not text inside a value': lambda b: b.replace(b'"test-v1"', b'"test-\xff"'),
+                                  'not JSON': lambda b: b'receipt\n', 'nested too deep': lambda b: b'[' * 200000,
+                                  'null': lambda b: b'null', 'list': lambda b: b'[' + b + b']',
+                                  'string': lambda b: b'"receipt"', 'number': lambda b: b'0',
+                                  'boolean': lambda b: b'true'}.items():
+                with self.subTest(receipt=label, image=image[7:9]), self.host() as host:
+                    host.builds = image
+                    receipt = host.receipt(host.OLD)
+                    receipt.write_bytes(damage(receipt.read_bytes()))
+                    result = host.install()
+                    self.assertEqual(host.steps, self.REBUILD)
+                    self.assert_rebuilt(host, result, image)
+
+    def test_receipt_path_that_is_no_file_rebuilds_without_following_links(self):
+        for label in ['dangling link', 'link to a damaged file', 'link loop', 'pipe']:
+            with self.subTest(receipt=label), self.host() as host:
+                host.builds = host.OLD
+                receipt = host.receipt(host.OLD)
+                receipt.unlink()
+                outside = host.cache.parent / 'outside'
+                if label == 'pipe':
+                    os.mkfifo(receipt)
+                else:
+                    receipt.symlink_to(receipt if label == 'link loop' else outside)
+                if label == 'link to a damaged file':
+                    outside.write_bytes(b'original')
+                result = host.install()
+                self.assertEqual(host.steps, self.REBUILD)
+                self.assertTrue(receipt.is_file() and not receipt.is_symlink())
+                self.assertEqual(outside.read_bytes() if outside.exists() else None,
+                                 b'original' if label == 'link to a damaged file' else None)
+                self.assert_rebuilt(host, result, host.OLD)
+
+    def test_receipt_that_cannot_be_opened_counts_as_unreadable(self):
+        with tempfile.NamedTemporaryFile() as f, patch.object(Path, 'read_text', side_effect=PermissionError):
+            self.assertIsNone(play.read_receipt(Path(f.name)))
+
+    def test_build_answered_from_the_cache_keeps_the_image_id(self):
+        with self.host() as host:
+            host.builds = host.OLD
+            host.receipt(host.OLD).unlink()
+            result = host.install()
+            self.assertEqual(host.steps, self.REBUILD)
+            self.assert_rebuilt(host, result, host.OLD)
+
+    def test_other_labels_are_refused_with_or_without_a_receipt(self):
+        with self.host() as host:
+            right = host.images[host.OLD]['Config']['Labels']
+        wrong = [None, {}]
+        for key, value in right.items():
+            wrong += [{k: v for k, v in right.items() if k != key}, right | {key: ''},
+                      right | {key: value + '0'}, right | {key: value + '\n'}]
+        for labels in wrong:
+            for receipt in [True, False]:
+                with self.subTest(labels=labels, receipt=receipt), self.host() as host:
+                    host.images[host.OLD]['Config']['Labels'] = labels
+                    if not receipt:
+                        host.receipt(host.OLD).unlink()
+                    before = host.receipts()
+                    with self.assertRaisesRegex(play.InstallError, 'Refusing to overwrite'):
+                        host.install()
+                    self.assertEqual(host.steps, [])
+                    self.assertEqual(host.tags[host.tag], host.OLD)
+                    self.assertEqual(host.receipts(), before)
+
+    def test_failing_build_moves_no_tag_and_writes_no_receipt(self):
+        with self.host() as host:
+            host.receipt(host.OLD).unlink()
+            host.build_fails = True
+            with self.assertRaises(subprocess.CalledProcessError):
+                host.install()
+            self.assertEqual(host.steps, self.REBUILD[:5])
+            self.assertEqual(host.tags[host.tag], host.OLD)
+            self.assertEqual(host.receipts(), [])
+            host.build_fails = False
+            self.assert_rebuilt(host, host.install(), host.NEW)
+
+    def test_build_that_names_no_usable_image_moves_no_tag(self):
+        for length in [None, 0, 20]:
+            with self.subTest(length=length), self.host() as host:
+                host.receipt(host.OLD).unlink()
+                host.reports_id = length
+                with self.assertRaises((play.InstallError, OSError)):
+                    host.install()
+                self.assertEqual(host.tags[host.tag], host.OLD)
+                self.assertFalse(host.receipt(host.OLD).exists() or host.receipt(host.NEW).exists())
+
+    def test_directory_at_the_receipt_path_is_never_taken_for_a_receipt(self):
+        with self.host() as host:
+            host.receipt(host.OLD).unlink()
+            host.receipt(host.OLD).mkdir()
+            self.assert_rebuilt(host, host.install(), host.NEW)
+        with self.host() as host:  # the same id again: the directory is in the new receipt's place
+            host.builds = host.OLD
+            host.receipt(host.OLD).unlink()
+            host.receipt(host.OLD).mkdir()
+            with self.assertRaises(IsADirectoryError):
+                host.install()
+            self.assertNotIn('tag', host.steps)
+            self.assertEqual(host.tags[host.tag], host.OLD)
+
+    def test_rebuild_checks_the_archive_and_the_base_like_a_first_install(self):
+        with self.host() as host:
+            host.receipt(host.OLD).unlink()
+            cached = host.cache / (host.m['archive_sha256'] + '.zip')
+            cached.write_bytes(cached.read_bytes()[:-1])
+            with self.assertRaisesRegex(play.InstallError, 'mismatch'):
+                host.install()
+            self.assertEqual(host.steps, ['base check', 'verify'])
+            self.assertEqual((host.tags[host.tag], host.receipts()), (host.OLD, []))
+            # The real base check, which refuses this image before it asks Docker for anything.
+            host.base_check = play.base_preflight
+            host.images[host.BASE]['Config']['OnBuild'] = ['RUN touch /bad']
+            with self.assertRaisesRegex(play.InstallError, 'ONBUILD'):
+                host.install()
+            self.assertEqual(host.steps, ['base check'])
+            self.assertEqual((host.tags[host.tag], host.receipts()), (host.OLD, []))
+
+    def test_tag_that_moves_during_the_build_is_refused(self):
+        for label, installed, now in [('changed', True, FakeHost.OTHER), ('disappeared', True, None),
+                                      ('appeared', False, FakeHost.OTHER),
+                                      ('changed to the built image', True, FakeHost.NEW)]:
+            with self.subTest(tag=label), self.host() as host:
+                host.receipt(host.OLD).unlink()
+                if not installed:
+                    del host.tags[host.tag]
+
+                def move():
+                    host.tags.pop(host.tag, None)
+                    if now:
+                        host.images.setdefault(now, {'Id': now, 'Config': {}})
+                        host.tags[host.tag] = now
+                host.during_build = move
+                with self.assertRaisesRegex(play.InstallError, 'during build'):
+                    host.install()
+                self.assertEqual(host.steps, self.REBUILD[:5])
+                self.assertEqual(host.tags.get(host.tag), now)
+                self.assertEqual(host.receipts(), [])
+
+    def test_tag_that_cannot_be_checked_after_the_build_is_refused(self):
+        with self.host() as host:
+            host.receipt(host.OLD).unlink()
+            host.during_build = lambda: setattr(host, 'daemon_gone', True)
+            with self.assertRaisesRegex(play.InstallError, 'Cannot connect'):
+                host.install()
+            self.assertEqual(host.steps, self.REBUILD[:5])
+            self.assertEqual((host.tags[host.tag], host.receipts()), (host.OLD, []))
+
+    def test_stop_between_receipt_and_tag_recovers_on_the_next_run(self):
+        for image in [FakeHost.NEW, FakeHost.OLD]:
+            with self.subTest(image=image[7:9]), self.host() as host:
+                host.receipt(host.OLD).unlink()
+                host.builds, host.tag_fails = image, True
+                with self.assertRaisesRegex(play.InstallError, 'interrupted'):
+                    host.install()
+                self.assertEqual(host.tags[host.tag], host.OLD)
+                self.assertEqual(host.receipts(), [host.receipt(image).name])
+                host.tag_fails = False
+                result = host.install()
+                if image == host.OLD:  # the tag already names the image that was just built
+                    self.assertEqual((host.steps, result['reused']), ([], True))
+                else:
+                    self.assertEqual(host.steps, self.REBUILD)
+                    self.assert_rebuilt(host, result, image)
 
 
 if __name__ == '__main__':

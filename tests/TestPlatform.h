@@ -1,5 +1,5 @@
 #pragma once
-// What the suites need to run on a Windows client as well as on Linux (bd remora-7oih.7).
+// What the suites need to run on a Windows or FreeBSD client as well as on Linux (bd remora-7oih.7).
 
 #include <QDir>
 #include <QString>
@@ -19,6 +19,16 @@
 #define SKIP_ON_WINDOWS(why) QSKIP(why)
 #else
 #define SKIP_ON_WINDOWS(why) static_cast<void>(0)
+#endif
+
+// The docker host is always Linux, so a script written for it may use GNU tools another Unix lacks,
+// such as `mv -T`. A case that runs one for real, on this machine, skips everywhere but on Linux.
+// Shell that any POSIX sh and userland can run needs only SKIP_ON_WINDOWS. A FreeBSD client has no
+// local docker either (kLocalOs, core/Backend.h): a row about one says so and skips there.
+#ifdef Q_OS_LINUX
+#define SKIP_UNLESS_LINUX(why) static_cast<void>(0)
+#else
+#define SKIP_UNLESS_LINUX(why) QSKIP(why)
 #endif
 
 // A file of the checkout the suite was built from: fixtures, vendor files, the sources it audits.

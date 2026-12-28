@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
@@ -28,6 +29,15 @@ class TestGuiPages : public QObject {
 
     static bool actionPage(const QString &title) {
         return title == QStringLiteral("Apps") || title == QStringLiteral("Image");
+    }
+
+    // Qt lists Fontconfig's generic names as families even where there is no font behind them.
+    static bool fontInstalled() {
+        const QStringList generic{QStringLiteral("Serif"), QStringLiteral("Sans Serif"),
+                                  QStringLiteral("Monospace")};
+        const QStringList families = QFontDatabase::families();
+        return std::any_of(families.begin(), families.end(),
+                           [&](const QString &family) { return !generic.contains(family); });
     }
 
     static bool render(MainWindow &window) {
@@ -91,14 +101,7 @@ private slots:
 
     void fits_data() {
         // Exercise the wider Linux metrics even when the desktop default is narrow.
-        const QString family = QStringLiteral("DejaVu Sans");
-        const QString file = qEnvironmentVariable("REMORA_TEST_DEJAVU_SANS");
-        if (!file.isEmpty()) {
-            const int id = QFontDatabase::addApplicationFont(file);
-            QVERIFY2(id >= 0 && QFontDatabase::applicationFontFamilies(id).contains(family),
-                     qPrintable(file));
-        }
-        const bool haveWideFont = QFontDatabase::families().contains(family);
+        const bool haveWideFont = QFontDatabase::families().contains(QStringLiteral("DejaVu Sans"));
         QTest::addColumn<int>("index");
         QTest::addColumn<QString>("title");
         QTest::addColumn<bool>("largerText");
@@ -126,6 +129,8 @@ private slots:
     }
 
     void fits() {
+        // Without a font Qt measures placeholder boxes, which are wider than the text would be.
+        if (!fontInstalled()) QSKIP("no font is installed, so there is no text width to measure");
         QFETCH(int, index);
         QFETCH(QString, title);
         QFETCH(bool, largerText);
@@ -232,6 +237,19 @@ int main(int argc, char **argv) {
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QApplication app(argc, argv);
     configureGuiApplication();
+    const QString file = qEnvironmentVariable("REMORA_TEST_DEJAVU_SANS");
+    if (!file.isEmpty()) {
+        // Populate the system font database first. Registering an application font
+        // before this lookup leaks the initial Fontconfig configuration on Qt 6.12.
+        (void)QFontDatabase::families();
+        const int id = QFontDatabase::addApplicationFont(file);
+        const QString family = QStringLiteral("DejaVu Sans");
+        if (id < 0 || !QFontDatabase::applicationFontFamilies(id).contains(family)
+                || !QFontDatabase::families().contains(family)) {
+            qCritical("Could not load DejaVu Sans from %s", qPrintable(file));
+            return 1;
+        }
+    }
     TestGuiPages test;
     return QTest::qExec(&test, argc, argv);
 }

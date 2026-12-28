@@ -1,6 +1,7 @@
 #include "engine/GuestVm.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
@@ -8,6 +9,7 @@
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -40,6 +42,11 @@ constexpr int kGuestProbeTimeoutMs = 8000;
 // start names the provision step instead of waiting on it for ever.
 constexpr int kGuestProvisionTimeoutMs = 60000;
 constexpr int kGuestProvisionTimeoutS = kGuestProvisionTimeoutMs / 1000;
+// How long a start waits for another start of the same guest: that one may run four provisioning
+// commands, each up to its own limit, and the fifth share is for everything else it does.
+constexpr int kGuestStartLockTimeoutMs = 5 * kGuestProvisionTimeoutMs;
+// A lock file that still names no process after this long was left by a crash or a power cut.
+constexpr int kGuestBlankLockMs = 5000;
 const QString kUser = QStringLiteral("remora");
 
 bool videoPrototype() { return qEnvironmentVariableIntValue("REMORA_GUEST_VIDEO_PROTOTYPE") == 1; }
@@ -281,6 +288,61 @@ void removeHalfMade(const QString &out) {
     else if (made.exists()) QFile::remove(made.canonicalFilePath());
 }
 
+// One start at a time prepares and launches the guest of a state directory. Whoever holds this lock
+// is the only start that makes or removes the keys and disks there, writes known_hosts and
+// state.json, or runs QEMU on them; the others wait, then look again at what it left. It is one
+// QLockFile's, not a process's, so two worker threads of the window exclude each other as the
+// window and the command line do.
+//
+// Empty once `lock` is held, else why it is not: the reason a failed start gives. The caller has
+// set its stale time to 0.
+QString takeStartLock(QLockFile &lock, int limitMs, Spawner &sp, const LineSink &log) {
+    const QString file = lock.fileName();
+    const QString cannotMake =
+        QStringLiteral("cannot make the lock file %1").arg(QDir::toNativeSeparators(file));
+    QDeadlineTimer limit(limitMs, Qt::PreciseTimer);
+    bool said = false;
+    for (int absent = 0;;) {
+        // Neither is a start's lock, and QLockFile would take it for one that is held for ever.
+        const QFileInfo at(file);
+        if (at.isSymLink() || (at.exists() && !at.isFile()))
+            return cannotMake + QStringLiteral(": a folder or a link is in its place");
+        if (lock.tryLock(0)) return {};
+        if (lock.error() != QLockFile::LockFailedError) return cannotMake;
+        qint64 pid = 0;
+        QString host, app;
+        if (!lock.getLockInfo(&pid, &host, &app)) {
+            // With no process to ask about, age is all there is. A start writes its process as it
+            // takes the lock, and the system's own lock on the file still guards one that has not.
+            lock.setStaleLockTime(kGuestBlankLockMs);
+            const bool taken = lock.tryLock(0);
+            lock.setStaleLockTime(0);
+            if (taken) return {};
+        }
+        // Windows calls a folder it may not write to a held lock too, but then no file is there.
+        absent = QFileInfo::exists(file) ? 0 : absent + 1;
+        if (absent == 8) return cannotMake;
+        if (limit.hasExpired())
+            return QStringLiteral("another start of Remora's Linux guest is still running") +
+                   (pid > 0 ? QStringLiteral(" (process %1)").arg(pid) : QString());
+        if (!said)
+            say(log, QStringLiteral("another start of Remora's Linux guest is under way: waiting "
+                                    "for it"));
+        said = true;
+        sp.waitMs(250);
+    }
+}
+
+// Whether the QEMU in state.json, whose monitor did not answer, is one that a start launched just
+// now: a start lets go of the lock once its QEMU is alive, and the monitor can take longer. An
+// older pid is not asked about, because it can be any process's by now.
+bool stillOpening(Spawner &sp, const State &s) {
+    const QDateTime written = QFileInfo(path(QStringLiteral("state.json"))).lastModified();
+    return s.pid > 0 && written.isValid() &&
+           qAbs(written.msecsTo(QDateTime::currentDateTimeUtc())) < 60000 &&
+           sp.detachedAlive({s.pid, s.qemuLog});
+}
+
 QString qemuImg() {
     const QString env = qEnvironmentVariable("REMORA_GUEST_QEMU_IMG");
     if (!env.isEmpty()) return env;
@@ -488,7 +550,9 @@ QString guestStatusText(const GuestVm::Status &st, const QString &imageDir, cons
 
 StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log, Retry retry) {
     State s = readState();
-    const bool running = qmp(s.qmpPort, nullptr, 1000);
+    bool running = qmp(s.qmpPort, nullptr, 1000);
+    // Another start can have launched it, and written what it is, between those two lines.
+    if (running) s = readState();
     // Known before the first step, because any of them can fail and state.json only learns it once
     // QEMU was spawned. A guest that runs already keeps its own, whatever is asked for now.
     QString accel = running ? s.accel : rc.guestAccel;
@@ -507,15 +571,11 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                 "Client in Windows Settings > Optional features, then reopen Remora."));
         stepDone(log, kStepOpenSsh);
     }
-    Detached qemuProcess{s.pid, s.qemuLog};
-    // Set by the start below, and only for WHPX's own interrupt controller: how long that guest
-    // has to answer SSH before QEMU's is tried instead.
-    QDeadlineTimer hypervisorIrqchip(QDeadlineTimer::Forever);
-    bool onHypervisorIrqchip = false;
-    if (running) {
-        registerEndpoint(s);
-        stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
-    } else {
+    const QString img = imageDir();
+    const int lockLimitMs = startLockMs_ > 0 ? startLockMs_ : kGuestStartLockTimeoutMs;
+    QLockFile startLock(path(QStringLiteral("start.lock")));  // makes nothing until it is taken
+    startLock.setStaleLockTime(0);  // stale = the holder's process is gone, never mere age
+    if (!running) {
         // Asked before anything is made: QEMU would only say it later, and in its own words.
         if (sp_.localOs() == LocalOs::Windows && accel == QLatin1String("whpx")) {
             const VirtualizationState v = sp_.virtualization();
@@ -527,7 +587,6 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             if (v.cpu == HostFact::Off) return failedAt(kStepCpuVirt, kCpuVirtOff);
             stepAsked(log, kStepCpuVirt, v.cpu);
         }
-        const QString img = imageDir();
         if (videoPrototype() &&
             (!manifestLine(img, {}).endsWith(QLatin1String("-remora-video")) ||
              qEnvironmentVariableIsEmpty("REMORA_GUEST_QEMU"))) {
@@ -543,6 +602,37 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         if (!QDir().mkpath(stateDir()))
             return failedAt(kStepProvision, QStringLiteral("cannot create %1").arg(stateDir()));
 
+        if (const QString why = takeStartLock(startLock, lockLimitMs, sp_, log); !why.isEmpty())
+            return failedAt(kStepProvision, why);
+        // What was read before the lock may be another start's past: from here on only this counts.
+        const qint64 pidBefore = s.pid;
+        s = readState();
+        running = qmp(s.qmpPort, nullptr, 1000);
+        if (!running && s.pid != retry.endedPid) {
+            // A pid that is new since is another start's QEMU for certain, and the wait below
+            // knows a slow one from a dead one. The same pid may only look like one, so it has to
+            // answer.
+            if (s.pid != pidBefore) running = stillOpening(sp_, s);
+            for (int waited = 0; !running && waited < 10000 && stillOpening(sp_, s); waited += 500) {
+                sp_.waitMs(500);
+                running = qmp(s.qmpPort, nullptr, 1000);
+            }
+        }
+        if (running) {
+            accel = s.accel;
+            startLock.unlock();
+        }
+    }
+    Detached qemuProcess{s.pid, s.qemuLog};
+    // Set by the start below, and only for WHPX's own interrupt controller: how long that guest
+    // has to answer SSH before QEMU's is tried instead.
+    QDeadlineTimer hypervisorIrqchip(QDeadlineTimer::Forever);
+    bool onHypervisorIrqchip = false;
+    if (running) {
+        registerEndpoint(s);
+        retry.qemuIrqchip = false;  // whoever started it knows, and remembers, what it runs on
+        stepDone(log, kStepQemu, QStringLiteral("already running, pid %1").arg(s.pid));
+    } else {
         // Keys: the client's, and the host key the guest is HANDED (see guest/rootfs/etc/init.d/
         // remora-guest), which is what lets known_hosts pin it before the first connection.
         for (const auto &[file, comment] : {std::pair{QStringLiteral("client"),
@@ -723,6 +813,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                 say(log, QStringLiteral("QEMU could not start with the Windows hypervisor's "
                                         "interrupt controller. Retrying with QEMU's."));
                 retry.qemuIrqchip = true;
+                retry.endedPid = qemuProcess.pid;
+                startLock.unlock();  // the retry takes its own
                 return ensureRunning(rc, log, retry);
             }
             if (whpxUnavailable(why))
@@ -737,6 +829,7 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
                                 .arg(qemuProcess.pid),
                             why);
         }
+        startLock.unlock();
         stepDone(log, kStepQemu, QStringLiteral("pid %1").arg(qemuProcess.pid));
 #ifdef Q_OS_WIN
         sp_.spawnDetached({watcherProgram(), QStringLiteral("guest"), QStringLiteral("watch")});
@@ -773,6 +866,19 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
     // after that.
     bool sshReached = false;
     const auto waiting = [&sshReached] { return sshReached ? kStepDocker : kStepSsh; };
+    // Stops the guest waited for and starts it again as `retry` says. Another start waiting for the
+    // same guest can have done both already: its new guest is then joined, not stopped.
+    const auto startAgain = [&](int graceMs) {
+        if (const QString why = takeStartLock(startLock, lockLimitMs, sp_, log); !why.isEmpty())
+            return failedAt(kStepProvision, why);
+        if (readState().pid == s.pid || sp_.detachedAlive(qemuProcess)) {
+            const StepResult stopped = stop({}, graceMs);
+            if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
+            retry.endedPid = s.pid;
+        }
+        startLock.unlock();  // the retry takes its own
+        return ensureRunning(rc, log, retry);
+    };
     while (!deadline.hasExpired()) {
         const int timeoutMs = qBound(1, int(deadline.remainingTime()), kGuestProbeTimeoutMs);
         probe = probeGuestDocker(sp_, timeoutMs);
@@ -782,9 +888,13 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
         }
         if (probe.rc == 0) {
             stepDone(log, kStepDocker);
-            if (retry.qemuIrqchip && s.qemuIrqchipFor != s.imageSha) {
-                s.qemuIrqchipFor = s.imageSha;
-                writeState(s);
+            // state.json is written under the lock here too, and only while it is this guest's.
+            if (retry.qemuIrqchip && s.qemuIrqchipFor != s.imageSha && startLock.tryLock(5000)) {
+                if (State now = readState(); now.pid == s.pid) {
+                    now.qemuIrqchipFor = s.imageSha;
+                    writeState(now);
+                }
+                startLock.unlock();
             }
             return StepResult::good(QStringLiteral("guest running (%1)").arg(s.accel));
         }
@@ -798,10 +908,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             say(log, QStringLiteral("The Linux guest panicked during XSAVE initialization. "
                                     "Retrying WHPX with XSAVE disabled."));
             // This panic occurs before the guest mounts its disks or starts the ACPI service.
-            const StepResult stopped = stop({}, 1000);
-            if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
             retry.disableXsave = true;
-            return ensureRunning(rc, log, retry);
+            return startAgain(1000);
         }
         // A live QEMU can take longer to open or answer its monitor during startup.
         const bool gone = !sp_.detachedAlive(qemuProcess) && !qmp(s.qmpPort, nullptr, 1000);
@@ -809,10 +917,8 @@ StepResult GuestVm::ensureRunning(const ResolvedConfig &rc, const LineSink &log,
             say(log, QStringLiteral("The Linux guest did not start with the Windows hypervisor's "
                                     "interrupt controller. Retrying with QEMU's."));
             // A guest that is only slow may have its disks mounted: give it time to power down.
-            const StepResult stopped = stop({}, 5000);
-            if (!stopped.ok) return failedAt(waiting(), stopped.detail, stopped.stderrTail);
             retry.qemuIrqchip = true;
-            return ensureRunning(rc, log, retry);
+            return startAgain(5000);
         }
         if (gone)
             return failedAt(waiting(), QStringLiteral("the guest stopped while booting"),
