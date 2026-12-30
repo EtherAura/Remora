@@ -127,7 +127,7 @@ gentoo_for() {
         return
     fi
     case "$1" in
-        gcc-libs|glibc)      echo "system" ;;
+        libgcc|libstdc++|glibc) echo "system" ;;
         qt6-base)            echo "DEPEND,RDEPEND dev-qt/qtbase:6[dbus,gui,network,opengl,sql,sqlite,widgets]" ;;
         qt6-multimedia)      echo "DEPEND,RDEPEND dev-qt/qtmultimedia:6" ;;
         qt6-webengine)       echo "webengine dev-qt/qtwebengine:6[widgets]" ;;

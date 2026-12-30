@@ -664,7 +664,7 @@ public final class SessionActivity extends NetworkActivity implements SurfaceHol
                 openVideo(surface);
                 SSLSocket a = attach(host, source, Proto.ROLE_AUDIO, id);
                 audio = a;
-                new Thread(() -> Streams.audio(inputOf(a), why -> {}), "audio").start();
+                new Thread(() -> Streams.audio(inputOf(a), why -> noSound(a, why)), "audio").start();
                 readDeviceMessages(new DataInputStream(in));
             } catch (Exception e) {
                 end(e.getMessage());
@@ -686,6 +686,14 @@ public final class SessionActivity extends NetworkActivity implements SurfaceHol
         }), "video");
         videoThread = t;
         t.start();
+    }
+
+    /** Tells the user why there is no sound. The session goes on with picture and controls. */
+    private void noSound(SSLSocket connection, String why) {
+        runOnUiThread(() -> {
+            if (ending || connection != audio) return;  // over, or another connection's by now
+            Toast.makeText(this, why, Toast.LENGTH_LONG).show();
+        });
     }
 
     private static void closeQuietly(Closeable c) {

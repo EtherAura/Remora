@@ -1,6 +1,6 @@
 #!/bin/bash
-# The phone app's JVM tests: input ordering, icon caching, video on an idle stream and QR decoding against
-# qrencode and Remora's own code (tests/fixtures/link-qr.txt).
+# The phone app's JVM tests: input ordering, icon caching, video on an idle stream, a session without
+# sound and QR decoding against qrencode and Remora's own code (tests/fixtures/link-qr.txt).
 #
 # Before them, on every machine, the manifest must declare the local network permission.
 #
@@ -52,12 +52,14 @@ javac -encoding UTF-8 -nowarn -d "$OUT" \
     "$SRC/ControlWriter.java" "$SELF/ControlWriterTest.java" \
     "$SRC/IconStore.java" "$SELF/IconStoreTest.java" \
     "$SRC/VideoOutput.java" "$SELF/VideoOutputTest.java" \
+    "$SRC/AudioStream.java" "$SELF/AudioStreamTest.java" \
     "$SRC/QrDecoder.java" "$SELF/QrDecoderTest.java"
 java -cp "$OUT" io.github.etheraura.remora.phone.VideoOptionsTest
 java -cp "$OUT" io.github.etheraura.remora.phone.PointerTest
 java -cp "$OUT" io.github.etheraura.remora.phone.ControlWriterTest
 java -cp "$OUT" io.github.etheraura.remora.phone.IconStoreTest "$OUT"
 java -cp "$OUT" io.github.etheraura.remora.phone.VideoOutputTest
+java -cp "$OUT" io.github.etheraura.remora.phone.AudioStreamTest
 command -v qrencode >/dev/null || { echo "skipped: no qrencode" >&2; exit 77; }
 exec java -Djava.awt.headless=true -cp "$OUT" io.github.etheraura.remora.phone.QrDecoderTest \
     "$SELF/../../tests/fixtures/link-qr.txt"

@@ -7424,6 +7424,40 @@ printf '%s\n' abc123
         }
     }
 
+    // The setting is free text, and the client refuses a rate it cannot read, so one that is no rate
+    // resolves to the default instead of stopping the mirror (bd remora-kb6c).
+    void unreadableVideoBitRateFallsBackToDefault() {
+        const QStringList unreadable{
+            QStringLiteral("30Mbps"), QStringLiteral("30 Mbit"), QStringLiteral("2,5M"),
+            QStringLiteral("fast"),   QStringLiteral("0"),       QStringLiteral("-5M"),
+            QStringLiteral("nan"),    QStringLiteral("inf"),     QStringLiteral("3000M"),
+            QStringLiteral("0.0001K"), QStringLiteral("8M\n9M")};
+        for (const Backend backend : {Backend::Bare, Backend::Remote}) {
+            for (const QString &text : unreadable) {
+                RemoraConfig cfg;
+                cfg.mirror.videoBitRate = text;
+                const ResolvedConfig rc = resolve(cfg, backend);
+                QCOMPARE(rc.videoBitRate, QStringLiteral("30M"));
+                const QStringList a = buildMirrorArgv(rc, QStringLiteral("dev:5555")).second;
+                QCOMPARE(a.filter(QStringLiteral("--video-bit-rate")),
+                         (QStringList{QStringLiteral("--video-bit-rate=30M")}));
+            }
+
+            // A rate the client can read is passed on exactly as written, not rewritten.
+            for (const QString &pinned :
+                 {QStringLiteral("8M"), QStringLiteral(" 8M "), QStringLiteral("8000K"),
+                  QStringLiteral("2.5M"), QStringLiteral("2500000")}) {
+                RemoraConfig cfg;
+                cfg.mirror.videoBitRate = pinned;
+                const ResolvedConfig rc = resolve(cfg, backend);
+                QCOMPARE(rc.videoBitRate, pinned);
+                const QStringList a = buildMirrorArgv(rc, QStringLiteral("dev:5555")).second;
+                QCOMPARE(a.filter(QStringLiteral("--video-bit-rate")),
+                         (QStringList{QStringLiteral("--video-bit-rate=%1").arg(pinned)}));
+            }
+        }
+    }
+
     // Every profile's app-menu folder carries its own PIP entry, so two profiles can have a PIP up
     // at once. The TITLE is what separates them (cmdPip toggles by matching it): with a shared
     // title, launching profile B's entry while A's PIP is up would close A's and open nothing.

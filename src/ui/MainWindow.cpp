@@ -773,11 +773,12 @@ QVBoxLayout *MainWindow::newPage(const QString &title,
 static const QString kGpuVenus = QStringLiteral("__venus__");
 static const QString kGpuSoftware = QStringLiteral("__swiftshader__");
 
-// video_bit_rate is a mirror unit string ("30M", "8000K"); the Viewer's field is a number with the
-// M standing beside it. These two are the whole translation, and they are deliberately narrow —
-// only the Mbps spelling is unwrapped and re-wrapped, so every other unit round-trips verbatim.
-static const QRegularExpression kBitRateMbps(QStringLiteral("^(\\d+)M$"));
-static const QRegularExpression kBitRateDigits(QStringLiteral("^\\d+$"));
+// video_bit_rate is a mirror unit string ("30M", "2.5M", "8000K"); the Viewer's field is a number,
+// whole or with a decimal point, with the M standing beside it. These two are the whole translation,
+// and they are deliberately narrow — only the Mbps spelling is unwrapped and re-wrapped, so every
+// other unit round-trips verbatim. Both must accept the same numbers.
+static const QRegularExpression kBitRateMbps(QStringLiteral("^(\\d+(?:\\.\\d+)?)M$"));
+static const QRegularExpression kBitRateDigits(QStringLiteral("^\\d+(?:\\.\\d+)?$"));
 
 // ── the Viewer's Navigation card ──────────────────────────────────────────────────────────────
 // One row per Android navigation action, each naming what triggers it. The card is the ACTION's
@@ -1752,6 +1753,7 @@ void MainWindow::buildUi() {
         // Codec and bit-rate are one decision — the rate that is right for h264 is not the rate
         // that is right for h265 — so they share a row rather than being read a line apart.
         bitrateEdit_ = new QLineEdit();
+        bitrateEdit_->setObjectName(QStringLiteral("videoBitRate"));
         bitrateEdit_->setPlaceholderText(QStringLiteral("30"));  // mirrors Resolver.cpp:36
         bitrateEdit_->setToolTip(QStringLiteral(
             "Video bit-rate in Mbps. Blank = 30.\n\n"
@@ -7133,10 +7135,18 @@ void MainWindow::onRenameProfile() {
                                               &ok);
     if (!ok || neu.trimmed().isEmpty() || neu.trimmed() == name) return;
     const QString clean = neu.trimmed();
-    // The old menu is keyed on the profile name and can only be removed while it still resolves.
-    const ProfileRenameResult result = renameProfile(
-        path_, name, clean, [this](const QString &profile) { removeAppMenuFolder(profile); });
-    if (!result.ok) {
+    // The login service and the watchers run under the old name, so they go first, synchronously
+    // like the ones of a deleted profile.
+    RealSpawner sp;
+    const ProfileServicesRenameResult result = renameProfileAndServices(
+        path_, QDir::homePath() + QStringLiteral("/.config/systemd/user"), name, clean,
+        [&sp](const QStringList &v) {
+            const ProcResult p = sp.run(v, {}, {});
+            return UnitCommandResult{p.rc, p.out, p.stderrTail};
+        },
+        // The old menu is keyed on the profile name and can only be removed while it still resolves.
+        [this](const QString &profile) { removeAppMenuFolder(profile); });
+    if (!result.renamed) {
         QMessageBox::warning(this, QStringLiteral("Rename profile"), result.error);
         return;
     }
@@ -7148,6 +7158,20 @@ void MainWindow::onRenameProfile() {
         setWindowTitle(QStringLiteral("Remora"));
     }
     syncProfileWidgets();
+
+    if (result.units.removed.isEmpty()) return;
+    QString text = QStringLiteral("The login service and watchers of '%1' were removed, because "
+                                  "they used the old name.").arg(name);
+    // Without a service manager nothing was running to stop, and nothing can be installed.
+    if (!result.units.noServiceManager)
+        // Stopping the login unit runs `remora sleep`, but only if that unit was up.
+        text += QStringLiteral(" If the device was running from its login service, it was put to "
+                               "sleep.\n\nTo install them again under the new name, run:\n\n"
+                               "remora service %1").arg(shellQuote(clean));
+    QMessageBox box(QMessageBox::Information, QStringLiteral("Rename profile"), text,
+                    QMessageBox::Ok, this);
+    box.setTextFormat(Qt::PlainText);  // the command must show the name exactly as it is
+    box.exec();
 }
 
 void MainWindow::onDeleteProfile() {

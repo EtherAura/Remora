@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 // Keeping the desk's monitors where they were while the host agent adds a virtual output for a
 // phone (docs/PHONE_APP.md §3). Pure: kscreen-doctor's JSON in, its argv out.
 //
@@ -68,5 +70,16 @@ QStringList repairArgs(const QList<OutputState> &before, const QList<OutputState
 // app with a large minimum (Elisa's is 612x459) opened on the desk instead of the phone. Never
 // below 0.5; infinity when there is nothing to fit.
 double fitScale(QSize pixels, QSize minLogical);
+
+struct ViewSize {
+    QSize pixels;
+    int dpi = 0;  // 0 = none given
+};
+
+// The output to use for a phone's view of `pixels` at `dpi`: 200 to 8192 pixels a side. A phone
+// held sideways with its keyboard open asks for less, so both sides and the density grow by one
+// factor until the short side is 200: the phone scales the picture to its view, and the app keeps
+// the shape and the apparent size asked for. Nothing for an empty view, or one that passes 8192.
+std::optional<ViewSize> outputForView(QSize pixels, int dpi);
 
 }  // namespace remora::outputs

@@ -685,19 +685,26 @@ StatusReport probeStatus(Backend backend, Spawner &sp, const QString &sshHost,
 // one; its only / has to match the only one in the name, so no * crosses it. set -f keeps a key from
 // turning into file names, and LC_ALL=C lets sed read any bytes. What is there but unreadable may
 // set the key, so it makes the answer unknown, not no.
+// In front of the key and a = goes the line's value, or nothing when that is no plain number: the
+// kernel takes a leading 0 for octal, and nine digits fit any shell's arithmetic. `m` is the highest
+// value of the lines that set the key, because tools differ in which line wins. A line without a
+// plain number, or anything unreadable, empties it for good, and the reply is then a bare yes.
 // sysctl reads only the first file of a name, in the order of the directories below. `seen` holds
 // the names found so far, between slashes, which no name contains. A link to /dev/null (-c) is how
 // a file is switched off, so it counts; a directory or a dangling link does not.
 QString watermarkProbeScript(const QString &root) {
     return QStringLiteral(
                "r=%1; v=$(cat \"$r/proc/sys/vm/watermark_scale_factor\" 2>/dev/null) || exit 1; "
-               "s=no; unsure() { [ \"$s\" = yes ] || s=unknown; }; "
+               "s=no; m=0; unsure() { m=; [ \"$s\" = yes ] || s=unknown; }; "
+               "e='^\\([^[:space:]=./]*\\)[./]\\([^[:space:]=./]*\\)[[:space:]]*=[[:space:]]*'; "
                "look() { [ -f \"$1\" ] || return 0; "
-               "k=$(LC_ALL=C sed -n 's|^[[:space:]]*-\\{0,1\\}[[:space:]]*||; "
-               "s|^\\([^[:space:]=./]*\\)[./]\\([^[:space:]=./]*\\)[[:space:]]*=[[:space:]]*[0-9].*"
-               "|\\1/\\2|p' \"$1\" 2>/dev/null) || unsure; "
-               "set -f; for k in $k; do "
-               "case vm/watermark_scale_factor in $k) s=yes ;; esac; done; set +f; }; "
+               "k=$(LC_ALL=C sed -n \"s|^[[:space:]]*-\\{0,1\\}[[:space:]]*||; "
+               "s|${e}\\([1-9][0-9]\\{0,8\\}\\)[[:space:]]*\\$|\\3=\\1/\\2|p; "
+               "s|${e}[0-9].*|=\\1/\\2|p\" \"$1\" 2>/dev/null) || unsure; "
+               "set -f; for k in $k; do n=${k%%=*}; k=${k#*=}; "
+               "case vm/watermark_scale_factor in $k) s=yes; "
+               "case $n in ''|*[!0-9]*) m= ;; "
+               "*) [ -z \"$m\" ] || [ \"$n\" -le \"$m\" ] || m=$n ;; esac ;; esac; done; set +f; }; "
                "look \"$r/etc/sysctl.conf\"; seen=/; "
                "for d in etc run usr/local/lib usr/lib lib; do d=\"$r/$d/sysctl.d\"; "
                "[ -d \"$d\" ] || continue; "
@@ -705,6 +712,7 @@ QString watermarkProbeScript(const QString &root) {
                "[ -f \"$f\" ] || [ -c \"$f\" ] || continue; n=${f##*/}; "
                "case $seen in *\"/$n/\"*) continue ;; esac; "
                "seen=$seen$n/; look \"$f\"; done; else unsure; fi; done; "
+               "[ \"$s\" != yes ] || s=${m:-yes}; "
                "printf 'vm.watermark_scale_factor=%s\\nset_by_file=%s\\n' \"$v\" \"$s\"")
         .arg(shellQuote(root));
 }
@@ -777,13 +785,16 @@ QString doctorReport(Spawner &sp, const RemoraConfig &cfg, Backend backend,
     if (!watermark) {
         ts << "unknown (could not be read)\n";
     } else {
+        const QString advice =
+            watermarkAdvice(watermark->value, watermark->setByFile, watermark->fileValue);
         ts << watermark->value;
         if (!watermark->setByFile)
             ts << " (a sysctl configuration file could not be read, so one may set this)";
+        else if (*watermark->setByFile && !advice.isEmpty())  // only a value above the files' own
+            ts << " (a sysctl configuration file sets " << *watermark->fileValue << ")";
         else if (*watermark->setByFile)
             ts << " (a sysctl configuration file sets this)";
         ts << "\n";
-        const QString advice = watermarkAdvice(watermark->value, watermark->setByFile);
         if (!advice.isEmpty()) ts << advice << "\n";
     }
 

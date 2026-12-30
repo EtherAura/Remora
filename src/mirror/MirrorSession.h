@@ -1,5 +1,6 @@
 #pragma once
 #include <QImage>
+#include <QList>
 #include <QObject>
 #include <QLocalSocket>
 #include <QProcess>
@@ -11,6 +12,7 @@
 #include <QTimer>
 #include <functional>
 #include <memory>
+#include <optional>
 
 class QLockFile;
 
@@ -86,6 +88,33 @@ bool listAppsWithForward(const QString &serial, QString *error, bool *absent,
                          const std::function<bool(quint16)> &canBind,
                          const std::function<bool(const QStringList &, QString &)> &adbRun,
                          const std::function<bool(quint16, const ListAppsFailure &)> &exchange);
+
+struct EarlyAudio {
+    static constexpr qsizetype kMaxPackets = 256;
+    static constexpr qsizetype kMaxBytes = 1024 * 1024;
+
+    std::optional<MediaPacket> config;
+    QList<MediaPacket> packets;
+    qsizetype bytes = 0;
+    bool warned = false;
+
+    void keep(const MediaPacket &pkt);
+};
+
+struct AudioStream {
+    StreamDemuxer demux{StreamDemuxer::Kind::Audio};
+    std::optional<EarlyAudio> early{std::in_place};
+    bool codecSeen = false;
+    bool playerStarted = false;
+    bool dead = false;
+
+    // START can precede the video codec that opens the recorder.
+    void drain(bool recordRequested, Recorder *recorder,
+               const std::function<bool(quint8, QString *)> &startPlayer,
+               const std::function<void(const MediaPacket &)> &submit);
+    // Consume once at recorder open, or discard on stop. A later write failure cannot rearm it.
+    void finishEarlyAudio(Recorder *recorder);
+};
 }  // namespace detail
 
 // One mirror session: push the server, open the tunnel, spawn app_process, then demux/decode the
@@ -162,6 +191,7 @@ private:
     void onExtVideoData();
     void onControlData();
     void drainVideoStream();
+    bool startVideo(quint8 codec, QString *error);
     // The external video socket's half of drainVideoStream(), fed by VideoReader from its own
     // thread instead of by a readAll() on this one (bd remora-10bt). Same handling, same order —
     // only the demuxing moved.
@@ -220,7 +250,6 @@ private:
     qint64 agentGraceUntilMs_ = 0;  // epoch ms: retry a refused agent connect until then
     bool agentWaitLogged_ = false;  // the waiting notice logs once, not once per retry
     quint32 sessionId_ = 0;     // agent-assigned
-    bool audioCodecSeen_ = false;  // audio announced before the recorder opened — replay it
     std::unique_ptr<QLockFile> tunnelLock_;  // ownership of our forwarded port (bd remora-6f92)
     // The agent's connections: QTcpSocket through the adb tunnel, QLocalSocket for agentSocket.
     QIODevice *video_ = nullptr;    // owned via parent
@@ -234,9 +263,8 @@ private:
     VideoReader *reader_ = nullptr;
     bool compose_ = false;
     StreamDemuxer demux_{StreamDemuxer::Kind::Video};
-    StreamDemuxer audioDemux_{StreamDemuxer::Kind::Audio};
+    detail::AudioStream audioStream_;
     AudioPlayer audioPlayer_;
-    bool audioDead_ = false;  // failed or server-disabled: reads stop, video is unaffected
     PacketMerger merger_;
     // REMORA_MIRROR_STATS accumulators, reset each reporting second.
     qint64 statsWindowMs_ = 0, statsBytes_ = 0, statsPackets_ = 0;

@@ -107,6 +107,22 @@ def props(path):
     return out
 
 
+def source_release(p):
+    """(security patch level, build id) from an image's build.prop: what a user asks first about an
+    update, which security bulletin and which Android source. An image that cannot say is refused,
+    because a release published without them has nothing a later one can be compared against."""
+    patch, build_id = p.get('ro.build.version.security_patch'), p.get('ro.build.id')
+    try:
+        # The pattern as well: fromisoformat alone also takes week dates and dates without dashes.
+        dated = (re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', patch or '')
+                 and dt.date.fromisoformat(patch))
+    except ValueError:
+        dated = None
+    require(dated, 'ro.build.version.security_patch is %r, not a YYYY-MM-DD date' % patch)
+    require(build_id, 'ro.build.id is %r, not a build id' % build_id)
+    return patch, build_id
+
+
 def project_paths(tree):
     return sorted((Path(tree) / '.repo/project.list').read_text().split(), key=len, reverse=True)
 
@@ -191,6 +207,32 @@ def cpu_avc_source(tree, public_tree, audit, out, name):
                            'licences': ['GPL-2.0-or-later']}]
 
 
+def release_record(*, image_id, version_tag, sdk, fingerprint, build_number, security_patch,
+                   build_id, labels, audit, public_commit, manifest_sha256, inputs_digest,
+                   revisions):
+    """The whole provenance, and everything the catalog entry says beside its assets."""
+    prov = {
+        'schema': 1, 'image_id': image_id, 'version_tag': version_tag,
+        'fingerprint': fingerprint, 'build_number': build_number, 'android_sdk': sdk,
+        'security_patch': security_patch, 'build_id': build_id,
+        'labels': labels,
+        'audit_component_inventory_sha256': audit['component_inventory_sha256'],
+        'remora_public_tree_commit': public_commit,
+        'pinned_manifest_sha256': manifest_sha256,
+        'inputs_sha256': inputs_digest,
+        'patched_projects': {p: r for p, r in revisions.items() if r['head'] != r['pinned']},
+        'source_projects': revisions,
+        'abi': ['x86_64'],
+        'limitations': 'x86_64 only: no ARM translation, so apps that ship only ARM native '
+                       'code refuse to install. No Google apps; `remora play-install` adds '
+                       'Google Play locally, as a private derivative that is never published.',
+    }
+    facts = {'android_sdk': sdk, 'abi': ['x86_64'], 'arch_variant': 'x86_64',
+             'fingerprint': fingerprint, 'public_audit_passed': True, 'google_payloads': False,
+             'security_patch': security_patch}
+    return prov, facts
+
+
 def build(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -216,12 +258,10 @@ def build(a):
         bp = Path(tmp) / 'build.prop'
         require(image_file(a.image, '/system/build.prop', bp), 'no /system/build.prop in the image')
         p = props(bp)
+    security_patch, build_id = source_release(p)
     sdk = int(p['ro.build.version.sdk'])
     fingerprint = p['ro.build.fingerprint']
     build_number = p['ro.build.version.incremental']
-    # What a user asks first about an update: which Android source and which security bulletin.
-    security_patch = p.get('ro.build.version.security_patch')
-    build_id = p.get('ro.build.id')
     manifest = Path(a.manifest) if a.manifest else (
         remora / 'vendor/source-build/pinned-manifest-a17.xml')
     require(manifest.is_file(), 'no repo manifest at %s' % manifest)
@@ -323,28 +363,15 @@ def build(a):
     entry['sources'] = sources
 
     # --- provenance --------------------------------------------------------------------------
-    prov = {
-        'schema': 1, 'image_id': image_id, 'version_tag': version_tag,
-        'fingerprint': fingerprint, 'build_number': build_number, 'android_sdk': sdk,
-        'security_patch': security_patch, 'build_id': build_id,
-        'labels': labels,
-        'audit_component_inventory_sha256': audit['component_inventory_sha256'],
-        'remora_public_tree_commit': public_commit,
-        'pinned_manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest(),
-        'inputs_sha256': a.inputs_digest,
-        'patched_projects': {p: r for p, r in revisions.items() if r['head'] != r['pinned']},
-        'source_projects': revisions,
-        'abi': ['x86_64'],
-        'limitations': 'x86_64 only: no ARM translation, so apps that ship only ARM native '
-                       'code refuse to install. No Google apps; `remora play-install` adds '
-                       'Google Play locally, as a private derivative that is never published.',
-    }
+    prov, facts = release_record(
+        image_id=image_id, version_tag=version_tag, sdk=sdk, fingerprint=fingerprint,
+        build_number=build_number, security_patch=security_patch, build_id=build_id, labels=labels,
+        audit=audit, public_commit=public_commit,
+        manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        inputs_digest=a.inputs_digest, revisions=revisions)
     (out / (name + '-provenance.json')).write_text(json.dumps(prov, indent=2, sort_keys=True) + '\n')
     entry['provenance'] = asset(out / (name + '-provenance.json'))
-    entry.update(android_sdk=sdk, abi=['x86_64'], arch_variant='x86_64', fingerprint=fingerprint,
-                 public_audit_passed=True, google_payloads=False)
-    if security_patch:
-        entry['security_patch'] = security_patch
+    entry.update(facts)
 
     previous = json.loads(Path(a.previous_index).read_text()) if a.previous_index else None
     sign_catalog(out, a.key, merged_images(entry, previous), (previous or {}).get('sequence', 0) + 1)

@@ -153,6 +153,21 @@ systemctl --user start remora-<profile>.service
 Characters in the profile name other than letters, digits, `_`, `.` and `-` become `-` in the unit
 name. The command prints the exact names it installed.
 
+Two profiles can end up with the same unit name: `my phone` and `my-phone` do, and so do `updater-x`
+and the update watcher of `x`. `remora service` then refuses, names the other profile, writes
+nothing and exits with status 2. It also refuses a name that is too long for a unit file.
+
+If a unit cannot be written or enabled, or systemd cannot be reached, `remora service` says what
+failed, lists only the units it did install and exits with status 1. Fix the cause and run it again.
+
+Units written by an older Remora can be wrong when the profile name contains `%`, `$`, `"` or `\`,
+or when the path of the `remora` program contains a space. Run `remora service <profile>` again to
+replace them with corrected ones.
+
+Renaming a profile in the workspace removes its login service and watchers, which also puts the
+device to sleep if it was running from that service. Run `remora service` with the new name to
+install them again.
+
 If the device is not up after a login, run `remora status <profile>`. Its `last_up` field says how
 the last `remora up` ended, and which step failed if one did. Below the JSON, a warning gives the
 `journalctl` command that shows that run's log.

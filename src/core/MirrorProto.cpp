@@ -3,7 +3,9 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QtEndian>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace remora::mirror {
 
@@ -245,6 +247,27 @@ QByteArray deskMessage(bool extend) {
 
 QByteArray taskbarMessage(bool shown) {
     return control(ControlRecord::Taskbar, QByteArray(1, char(shown ? 1 : 0)));
+}
+
+// Session launch ---------------------------------------------------------------------------------
+
+std::optional<int> parseVideoBitRate(const QString &text) {
+    QString number = text.trimmed().toUpper();
+    double unit = 1;
+    if (number.endsWith(QLatin1Char('M'))) {
+        unit = 1e6;
+        number.chop(1);
+    } else if (number.endsWith(QLatin1Char('K'))) {
+        unit = 1e3;
+        number.chop(1);
+    }
+    bool ok = false;
+    const double rate = number.toDouble(&ok) * unit;
+    // Checked as a double: converting one that is out of int's range is undefined, and a positive
+    // rate below 1 would become 0.
+    if (!ok || !std::isfinite(rate) || rate < 1 || rate > std::numeric_limits<int>::max())
+        return std::nullopt;
+    return int(rate);
 }
 
 // Tunnels ----------------------------------------------------------------------------------------

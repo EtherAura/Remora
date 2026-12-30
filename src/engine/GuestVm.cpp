@@ -292,10 +292,10 @@ void removeHalfMade(const QString &out) {
 // is the only start that makes or removes the keys and disks there, writes known_hosts and
 // state.json, or runs QEMU on them; the others wait, then look again at what it left. It is one
 // QLockFile's, not a process's, so two worker threads of the window exclude each other as the
-// window and the command line do.
+// window and the command line do. A system reset takes it as a start does.
 //
-// Empty once `lock` is held, else why it is not: the reason a failed start gives. The caller has
-// set its stale time to 0.
+// Empty once `lock` is held, else why it is not: the reason a failed start or reset gives. The
+// caller has set its stale time to 0.
 QString takeStartLock(QLockFile &lock, int limitMs, Spawner &sp, const LineSink &log) {
     const QString file = lock.fileName();
     const QString cannotMake =
@@ -1015,13 +1015,53 @@ int GuestVm::watchSessionEnd(const LineSink &log) {
 }
 
 StepResult GuestVm::resetSystem(const LineSink &log) {
-    const StepResult st = stop(log);
-    if (!st.ok) return st;
-    QFile::remove(path(QStringLiteral("system-overlay.qcow2")));
+    const auto notReset = [](const QString &why) {
+        return StepResult::fail(QStringLiteral("guest system not reset: %1").arg(why));
+    };
+    const bool nothingYet = !QFileInfo::exists(stateDir());
+    if (!QDir().mkpath(stateDir()))
+        return notReset(QStringLiteral("cannot create %1").arg(stateDir()));
+    // Held to the end, so no start makes or launches anything between the stop and the new
+    // state.json. stop() takes no lock: a start calls it with this one held.
+    QLockFile startLock(path(QStringLiteral("start.lock")));
+    startLock.setStaleLockTime(0);  // as in ensureRunning
+    const int lockLimitMs = startLockMs_ > 0 ? startLockMs_ : kGuestStartLockTimeoutMs;
+    if (const QString why = takeStartLock(startLock, lockLimitMs, sp_, log); !why.isEmpty())
+        return notReset(why);
+
+    const QString overlay = path(QStringLiteral("system-overlay.qcow2"));
     State s = readState();
+    bool running = qmp(s.qmpPort, nullptr, 1000);
+    // stop() would take a QEMU whose monitor is not open yet for a stopped guest. Without an overlay
+    // no start has launched one, whatever pid the last reset left in a state.json it just wrote.
+    if (!running && QFileInfo::exists(overlay) && stillOpening(sp_, s)) {
+        // Only the process is asked about from here: state.json can grow too old during the wait.
+        bool alive = true;
+        for (int waited = 0; !running && alive && waited < 10000; waited += 500) {
+            sp_.waitMs(500);
+            running = qmp(s.qmpPort, nullptr, 1000);
+            alive = running || sp_.detachedAlive({s.pid, s.qemuLog});
+        }
+        if (!running && alive)
+            return notReset(QStringLiteral("the guest's QEMU (pid %1) is running but does not "
+                                           "answer, so it cannot be stopped")
+                                .arg(s.pid));
+    }
+    if (const StepResult st = stop(log); !st.ok) return st;
+    // Windows keeps a file that QEMU still has open, and QEMU closes its monitor before its disks.
+    for (int waited = 0; !QFile::remove(overlay) && QFileInfo::exists(overlay); waited += 500) {
+        if (waited >= 10000)
+            return notReset(QStringLiteral("cannot remove %1").arg(QDir::toNativeSeparators(overlay)));
+        sp_.waitMs(500);
+    }
     s.imageSha.clear();
     s.qemuIrqchipFor.clear();
-    writeState(s);
+    // Where there was nothing, no state.json is made: it would pass for a provisioned guest's.
+    const bool haveState = !nothingYet || QFileInfo::exists(path(QStringLiteral("state.json")));
+    if (haveState && !writeState(s))
+        return StepResult::fail(QStringLiteral("the guest's system disk was removed, but its state "
+                                               "could not be saved in %1")
+                                    .arg(QDir::toNativeSeparators(stateDir())));
     return StepResult::good(QStringLiteral("guest system reset; the next start boots the shipped "
                                            "image, and the data disk is kept"));
 }

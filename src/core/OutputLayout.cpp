@@ -81,6 +81,19 @@ double fitScale(QSize pixels, QSize minLogical) {
     return std::max(std::min(widthSteps, heightSteps) / 120.0, 0.5);
 }
 
+std::optional<ViewSize> outputForView(QSize pixels, int dpi) {
+    constexpr int kMinSide = 200, kMaxSide = 8192;
+    const int shortSide = std::min(pixels.width(), pixels.height());
+    if (shortSide <= 0 || std::max(pixels.width(), pixels.height()) > kMaxSide) return std::nullopt;
+    if (shortSide >= kMinSide) return ViewSize{pixels, dpi};
+    // In integers: a rounded factor could leave the short side at 199, and then at 198 once even.
+    const auto grown = [shortSide](int side) { return (side * kMinSide / shortSide) & ~1; };
+    const QSize size(grown(pixels.width()), grown(pixels.height()));
+    if (std::max(size.width(), size.height()) > kMaxSide) return std::nullopt;
+    const qint64 density = (qint64(dpi) * kMinSide + shortSide / 2) / shortSide;  // to the nearest
+    return ViewSize{size, int(std::min<qint64>(density, std::numeric_limits<int>::max()))};
+}
+
 QStringList repairArgs(const QList<OutputState> &before, const QList<OutputState> &now,
                        const QList<VirtualPlacement> &ours) {
     QStringList args;

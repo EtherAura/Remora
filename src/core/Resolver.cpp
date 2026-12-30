@@ -10,6 +10,7 @@
 #include "core/Gating.h"
 #include "core/ImageBuild.h"
 #include "core/ImageLineage.h"
+#include "core/MirrorProto.h"
 
 namespace remora {
 
@@ -372,9 +373,11 @@ ResolvedConfig resolve(const RemoraConfig &c, Backend backend,
     // frequencies, real CPU membership, fewer entries. Off is for measuring the host's own cpufreq
     // from inside the guest, which is the one question the trimmed view cannot answer.
     r.cpufreqTopology = pick(inp.cpufreqTopology, true);
-    // Blank counts as unset: a `video_bit_rate=` line loads as an engaged empty string, which the
-    // mirror client would read as a rate of 0 (bd remora-oaf6).
-    r.videoBitRate = sc.videoBitRate && !sc.videoBitRate->trimmed().isEmpty()
+    // The setting is free text, and the mirror client refuses a rate it cannot read. So text that
+    // is no usable rate counts as unset, whether it is blank (a `video_bit_rate=` line loads as an
+    // engaged empty string, bd remora-oaf6) or something like "30Mbps" (bd remora-kb6c). A readable
+    // one is passed on exactly as written.
+    r.videoBitRate = sc.videoBitRate && mirror::parseVideoBitRate(*sc.videoBitRate)
                          ? *sc.videoBitRate
                          : QStringLiteral("30M");
     r.mirrorAudio = sc.audio.value_or(false);

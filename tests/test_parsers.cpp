@@ -2176,6 +2176,69 @@ private slots:
         QVERIFY(advice.contains(QLatin1String("can raise it again")));
     }
 
+    // What the files set is a number, or a bare yes when it is not known.
+    void watermarkProbeParsesTheFilesValue() {
+        const QString value = QStringLiteral("vm.watermark_scale_factor=961\n");
+        for (const char *whole : {"set_by_file=125\n", "set_by_file=125\r\n",
+                                  "set_by_file=125\nbye\n"}) {
+            const auto p = parseWatermarkProbe(value + QLatin1String(whole));
+            QVERIFY2(p.has_value(), whole);
+            QCOMPARE(p->value, 961);
+            QCOMPARE(p->setByFile, std::optional(true));
+            QCOMPARE(p->fileValue, std::optional(125));
+        }
+        for (const char *none : {"set_by_file=yes\n", "set_by_file=no\n", "set_by_file=unknown\n"})
+            QVERIFY2(!parseWatermarkProbe(value + QLatin1String(none))->fileValue, none);
+
+        // Too long for an int: a file sets the key, to what is not known.
+        for (const QString &digits : {QStringLiteral("2147483648"), QStringLiteral("4294967421"),
+                                      QStringLiteral("18446744073709551741"),
+                                      QString(5000, QLatin1Char('9'))}) {
+            const auto p = parseWatermarkProbe(value + "set_by_file=" + digits + '\n');
+            QVERIFY2(p.has_value(), qPrintable(digits.left(30)));
+            QCOMPARE(p->setByFile, std::optional(true));
+            QVERIFY(!p->fileValue.has_value());
+        }
+
+        // Without its newline a number may have lost digits: 12 is not what the files set.
+        for (const char *bad :
+             {"set_by_file=12", "set_by_file=125\r", "set_by_file=125 \n", "set_by_file=125x\n",
+              "set_by_file=-125\n", "set_by_file=yes125\n", "set_by_file=\n125\n"})
+            QVERIFY2(!parseWatermarkProbe(value + QLatin1String(bad)).has_value(), bad);
+    }
+
+    // A value above what the files set is not theirs, and the way back leads to theirs.
+    void watermarkAdviceAboveTheFilesValue() {
+        QVERIFY(watermarkAdvice(124, true, 125).isEmpty());
+        QVERIFY(watermarkAdvice(125, true, 125).isEmpty());
+        QVERIFY(!watermarkAdvice(126, true, 125).isEmpty());
+        QVERIFY(watermarkAdvice(100, true, 10).isEmpty());
+        QVERIFY(!watermarkAdvice(101, true, 10).isEmpty());
+        QVERIFY(!watermarkAdvice(101, true, 100).isEmpty());
+        QVERIFY(watermarkAdvice(961, true, std::nullopt).isEmpty());
+        QVERIFY(watermarkAdvice(961, std::nullopt, 125).isEmpty());
+
+        const QString advice = watermarkAdvice(961, true, 125);
+        for (const char *part :
+             {"Starting Android containers may have raised this", "too much memory free",
+              "configured value", "`sudo sysctl --system` on the docker host, or reboot it",
+              "A later container start can raise it again"})
+            QVERIFY2(advice.contains(QLatin1String(part)), qPrintable(advice));
+        QVERIFY(!advice.contains(QLatin1String("vm.watermark_scale_factor=")));
+        QVERIFY(!advice.contains(QLatin1String("default")));
+
+        // Where no file sets the key, the advice is this, word for word.
+        QCOMPARE(watermarkAdvice(961, false),
+                 QStringLiteral(
+                     "Starting Android containers may have raised this setting of the docker host, "
+                     "and it stays raised after they stop.\n"
+                     "At this value the host keeps too much memory free: it can swap and report "
+                     "little available memory.\n"
+                     "To restore the Linux default, 10, run `sudo sysctl "
+                     "vm.watermark_scale_factor=10` on the docker host, or reboot it.\n"
+                     "A later container start can raise it again."));
+    }
+
     // The host encoder's published shape (bd remora-e5x.18.3): the line the encoder writes at
     // <frame socket>.status must round-trip, and the note must speak only when something is
     // actually reduced — a false "degraded" would send the user chasing the note instead of

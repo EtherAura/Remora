@@ -352,15 +352,15 @@ void HostSession::onControlData() {
 }
 
 void HostSession::requestResize(QSize pixels, int dpi) {
-    if (!readyEmitted_ || ended_ || pixels.width() < 200 || pixels.height() < 200 ||
-        pixels.width() > 8192 || pixels.height() > 8192)
-        return;
-    wantedPixels_ = pixels;
+    if (!readyEmitted_ || ended_) return;
+    const auto view = outputs::outputForView(pixels, dpi);
+    if (!view) return;
+    wantedPixels_ = view->pixels;
     // A density given with the size is the client's own (the phone app's scale): it anchors the
     // long-side rule from here on, so a later resize without one keeps that scale.
-    if (dpi > 0) {
-        refPixels_ = pixels;
-        refScale_ = dpi / 160.0;
+    if (view->dpi > 0) {
+        refPixels_ = view->pixels;
+        refScale_ = view->dpi / 160.0;
     }
     reflowTimer_->start();
 }

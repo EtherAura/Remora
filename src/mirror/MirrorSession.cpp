@@ -650,14 +650,20 @@ void MirrorSession::startVideoReader() {
 }
 
 void MirrorSession::onReaderCodec(quint8 codec) {
-    videoCodec_ = codec;
+    if (stopping_) return;
     QString err;
-    if (!decoder_->init(codec, opts_.hwDecode, &err)) return fail(err);
-    if (opts_.recordPath.isEmpty()) return;
-    if (!recorder_.open(opts_.recordPath, codec, opts_.audio && !audioDead_, &err))
-        return fail(err);
+    if (!startVideo(codec, &err)) fail(err);
+}
+
+bool MirrorSession::startVideo(quint8 codec, QString *error) {
+    videoCodec_ = codec;
+    if (!decoder_->init(codec, opts_.hwDecode, error)) return false;
+    if (opts_.recordPath.isEmpty()) return true;
+    if (!recorder_.open(opts_.recordPath, codec, opts_.audio && !audioStream_.dead, error))
+        return false;
     recording_ = true;
-    if (audioCodecSeen_) recorder_.setAudioCodec(audioDemux_.codec());
+    audioStream_.finishEarlyAudio(&recorder_);
+    return true;
 }
 
 void MirrorSession::onReaderFormat(const FrameFormat &format) {
@@ -828,19 +834,8 @@ void MirrorSession::drainVideoStream() {
         }
         switch (e) {
             case StreamDemuxer::Event::Started: {
-                videoCodec_ = demux_.codec();
                 QString err;
-                if (!decoder_->init(demux_.codec(), opts_.hwDecode, &err)) return fail(err);
-                if (!opts_.recordPath.isEmpty()) {
-                    if (!recorder_.open(opts_.recordPath, demux_.codec(),
-                                        opts_.audio && !audioDead_, &err))
-                        return fail(err);
-                    recording_ = true;
-                    // The audio socket may have announced its codec before the video stream
-                    // opened the recorder — replay what it missed, or the header would wait
-                    // the full hold cap for news that already arrived.
-                    if (audioCodecSeen_) recorder_.setAudioCodec(audioDemux_.codec());
-                }
+                if (!startVideo(demux_.codec(), &err)) return fail(err);
                 break;
             }
             case StreamDemuxer::Event::Format: {
@@ -870,66 +865,102 @@ void MirrorSession::drainVideoStream() {
 }
 
 void MirrorSession::onAudioData() {
-    if (!audio_ || audioDead_) return;
-    audioDemux_.feed(audio_->readAll());
+    if (stopping_ || !audio_ || audioStream_.dead) return;
+    audioStream_.demux.feed(audio_->readAll());
     drainAudioStream();
 }
 
 void MirrorSession::drainAudioStream() {
-    for (;;) {
-        const auto e = audioDemux_.next();
-        if (e == StreamDemuxer::Event::NeedMoreData) return;
-        switch (e) {
+    audioStream_.drain(!opts_.recordPath.isEmpty(), recording_ ? &recorder_ : nullptr,
+                       [this](quint8 codec, QString *err) { return audioPlayer_.init(codec, err); },
+                       [this](const MediaPacket &pkt) { audioPlayer_.submit(pkt); });
+}
+
+void detail::EarlyAudio::keep(const MediaPacket &pkt) {
+    const auto warn = [this] {
+        if (!warned) qWarning("mirror: early audio buffer full — dropping audio from recording");
+        warned = true;
+    };
+    if (pkt.payload.size() > kMaxBytes) {
+        warn();
+        return;
+    }
+    if (pkt.config) {
+        if (config) bytes -= config->payload.size();
+        config = pkt;
+    } else {
+        packets.append(pkt);
+    }
+    bytes += pkt.payload.size();
+    while (packets.size() > kMaxPackets || bytes > kMaxBytes) {
+        bytes -= packets.front().payload.size();
+        packets.removeFirst();
+        warn();
+    }
+}
+
+static void recordAudio(Recorder &recorder, const MediaPacket &pkt) {
+    QString error;
+    if (!recorder.pushAudio(pkt, &error))
+        qWarning("mirror: %s — audio write skipped", qUtf8Printable(error));
+}
+
+void detail::AudioStream::finishEarlyAudio(Recorder *recorder) {
+    if (early && recorder) {
+        if (codecSeen) recorder->setAudioCodec(demux.codec());
+        if (early->config) recordAudio(*recorder, *early->config);
+        for (const MediaPacket &pkt : early->packets) recordAudio(*recorder, pkt);
+    }
+    early.reset();
+}
+
+void detail::AudioStream::drain(bool recordRequested, Recorder *recorder,
+                                const std::function<bool(quint8, QString *)> &startPlayer,
+                                const std::function<void(const MediaPacket &)> &submit) {
+    while (!dead) {
+        switch (demux.next()) {
+            case StreamDemuxer::Event::NeedMoreData: return;
             case StreamDemuxer::Event::Started: {
-                audioCodecSeen_ = true;
-                if (recording_) recorder_.setAudioCodec(audioDemux_.codec());
+                codecSeen = true;
+                if (recorder) recorder->setAudioCodec(demux.codec());
                 QString err;
-                if (!audioPlayer_.init(audioDemux_.codec(), &err)) {
+                playerStarted = startPlayer(demux.codec(), &err);
+                if (playerStarted) {
+                    qInfo("mirror: audio on (codec 0x%02x, 48 kHz stereo)", demux.codec());
+                } else if (recordRequested) {
+                    qWarning("mirror: audio playback disabled: %s", qUtf8Printable(err));
+                } else {
                     qWarning("mirror: audio disabled: %s", qUtf8Printable(err));
-                    audioDead_ = true;
-                    return;
+                    dead = true;
                 }
-                qInfo("mirror: audio on (codec 0x%02x, 48 kHz stereo)", audioDemux_.codec());
                 break;
             }
             case StreamDemuxer::Event::Packet: {
-                const MediaPacket pkt = audioDemux_.takePacket();
-                // The recorder taps the RAW stream here, before AudioPlayer's keep-it-live drop
-                // policy — a recording wants every packet with its original stamps, not the
-                // player's latency trims baked into the file (bd remora-28ix.2.5).
-                if (recording_) {
-                    QString rerr;
-                    if (!recorder_.pushAudio(pkt, &rerr))
-                        qWarning("mirror: %s — audio write skipped", qUtf8Printable(rerr));
-                }
-                audioPlayer_.submit(pkt);
+                const MediaPacket pkt = demux.takePacket();
+                // Record raw packets before playback can drop audio to catch up.
+                if (recorder) recordAudio(*recorder, pkt);
+                else if (recordRequested && early) early->keep(pkt);
+                if (playerStarted) submit(pkt);
                 break;
             }
-            // Audio failure never takes the session down — video is the load-bearing half. Not
-            // even a config error is fatal: an opt-in extra losing itself loudly beats losing
-            // the mirror (deliberate, bd remora-28ix.2.2).
-            // The recorder hears about it too, so a held header stops waiting for a stream
-            // that is not coming.
             case StreamDemuxer::Event::Unavailable:
             case StreamDemuxer::Event::Failed:
                 qWarning("mirror: the agent ended the audio stream (%s) — audio off",
-                         qUtf8Printable(audioDemux_.detail().isEmpty()
+                         qUtf8Printable(demux.detail().isEmpty()
                                             ? QStringLiteral("no reason given")
-                                            : audioDemux_.detail()));
-                audioDead_ = true;
-                if (recording_) recorder_.audioUnavailable();
-                return;
+                                            : demux.detail()));
+                dead = true;
+                break;
             case StreamDemuxer::Event::Error:
                 qWarning("mirror: audio framing error: %s — audio off",
-                         qUtf8Printable(audioDemux_.errorString()));
-                audioDead_ = true;
-                if (recording_) recorder_.audioUnavailable();
-                return;
+                         qUtf8Printable(demux.errorString()));
+                dead = true;
+                break;
             case StreamDemuxer::Event::Format:
-            case StreamDemuxer::Event::NeedMoreData:
                 break;  // audio carries no FORMAT
         }
     }
+    if (recorder) recorder->audioUnavailable();
 }
 
 void MirrorSession::onControlData() {
@@ -963,7 +994,9 @@ void MirrorSession::stop() {
     refreshTimeout_.stop();
     refreshSocket_.abort();
     videoDrain_.stop();
+    audioStream_.finishEarlyAudio(nullptr);
     recorder_.finalize();  // the container's moov lands here — every exit path runs stop()
+    recording_ = false;
     if (audioPlayer_.playedBytes() || audioPlayer_.droppedBytes())
         qInfo("mirror: audio played %lld bytes, dropped %lld",
               audioPlayer_.playedBytes(), audioPlayer_.droppedBytes());

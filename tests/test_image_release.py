@@ -3,7 +3,8 @@
 
 What these pin: a refreshed pin is only built when it is a pin every later build can sync; a
 patch the last good build applied may not go missing silently; the fallback never publishes an
-older Android than the one released; and the catalog can carry a second release at all.
+older Android than the one released; the catalog can carry a second release at all; and every
+release says which Android source and which security patch level it carries.
 """
 import datetime as dt
 import hashlib
@@ -236,6 +237,139 @@ class CatalogMerge(unittest.TestCase):
             index = json.loads((out / 'index.json').read_text())
             self.assertEqual([im['version_tag'] for im in index['images']], [new['version_tag']])
             self.assertEqual(index['sequence'], 2)
+
+
+PATCH, BUILD_ID = 'ro.build.version.security_patch', 'ro.build.id'
+BUILD_PROP = """\
+# begin build properties
+# ro.build.id=COMMENTED.OUT
+ro.build.id=CP2A.261205.007
+ro.system.build.id=OTHER.ID
+ro.build.version.incremental=20261122.063000
+ro.build.version.sdk=37
+ro.build.version.security_patch=2026-12-05
+ro.build.version.security_patch.vendor=2025-01-05
+ro.build.fingerprint=remora/remora_x86_64/remora:17/CP2A.261205.007/20261122.063000:user/release-keys
+"""
+
+
+def build_prop(prop=None, value=None):
+    """BUILD_PROP with one property's value replaced, or its line left out."""
+    rows = []
+    for row in BUILD_PROP.splitlines():
+        if prop and row.startswith(prop + '='):
+            if value is None:
+                continue
+            row = '%s=%s' % (prop, value)
+        rows.append(row + '\n')
+    return ''.join(rows)
+
+
+class SourceRelease(unittest.TestCase):
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'build.prop'
+            path.write_text(text)
+            return pkg.source_release(pkg.props(path))
+
+    def refused(self, text, prop, value):
+        with self.assertRaises(pkg.PackagingError) as e:
+            self.read(text)
+        self.assertIn('%s is %r,' % (prop, value), str(e.exception))
+
+    def test_both_are_read(self):
+        self.assertEqual(('2026-12-05', 'CP2A.261205.007'), self.read(BUILD_PROP))
+        self.assertEqual(('2028-02-29', 'CP2A.261205.007'),
+                         self.read(build_prop(PATCH, ' 2028-02-29 \r')))
+
+    def test_a_missing_property_is_refused(self):
+        # What is left still holds a longer name, another partition's id and a commented-out line.
+        self.refused(build_prop(PATCH), PATCH, None)
+        self.refused(build_prop(BUILD_ID), BUILD_ID, None)
+        self.refused('', PATCH, None)
+
+    def test_an_empty_property_is_refused(self):
+        for prop in (PATCH, BUILD_ID):
+            for value in ('', '   '):
+                with self.subTest(prop=prop, value=value):
+                    self.refused(build_prop(prop, value), prop, '')
+
+    def test_a_patch_level_that_is_no_date_is_refused(self):
+        for value in ('2026-13-01', '2026-02-29', '2026-12-00', '0000-12-05', '2026-12-5',
+                      '2026-12', '20261205', '2026-W49-6', '2026/12/05', '05-12-2026',
+                      '2026-12-05T00:00:00', '2026-12-055', '2026-12-05 2026-11-05', 'unknown',
+                      '\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0665'):
+            with self.subTest(value=value):
+                self.refused(build_prop(PATCH, value), PATCH, value)
+
+    def test_a_value_with_a_newline_is_refused(self):
+        with self.assertRaises(pkg.PackagingError):
+            pkg.source_release({PATCH: '2026-12-05\n', BUILD_ID: 'X'})
+
+    def test_build_refuses_before_it_tags_or_writes(self):
+        image_id = 'sha256:' + '1' * 64
+        labels = {'remora.public_release': 'true', 'remora.arch_variant': 'x86_64'}
+        for prop in (PATCH, BUILD_ID):
+            with self.subTest(prop=prop), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                (d / (image_id.replace(':', '-') + '.audit.json')).write_text(
+                    json.dumps({'passed': True, 'image_id': image_id, 'failures': []}))
+                docker = []
+
+                def sh(*argv):
+                    docker.append(argv[1:3])
+                    return json.dumps([{'Id': image_id, 'Config': {'Labels': labels}}])
+
+                def image_file(image, inner, dest):
+                    dest.write_text(build_prop(prop))
+                    return True
+
+                with patch.object(pkg, 'sh', sh), patch.object(pkg, 'image_file', image_file), \
+                        patch.object(pkg.catalog, 'image_id',
+                                     side_effect=AssertionError('went on to the version tag')), \
+                        self.assertRaisesRegex(pkg.PackagingError, prop + ' is None'):
+                    pkg.main(['build', '--image', 'x', '--tree', str(d), '--public-tree', str(d),
+                              '--out', str(d / 'out'), '--key', 'k', '--audit-dir', str(d)])
+                self.assertEqual([('image', 'inspect')], docker)
+                self.assertEqual([], list((d / 'out').iterdir()))
+
+
+class ReleaseRecord(unittest.TestCase):
+    def test_what_is_written_names_the_source_and_the_patch_level(self):
+        same, moved = {'head': SHA_A, 'pinned': SHA_A}, {'head': SHA_B, 'pinned': SHA_A}
+        prov, facts = pkg.release_record(
+            image_id='sha256:1', version_tag='v', sdk=37, fingerprint='f', build_number='n',
+            security_patch='2026-12-05', build_id='CP2A.261205.007', labels={'l': '1'},
+            audit={'component_inventory_sha256': 'c'}, public_commit=SHA_C, manifest_sha256='m',
+            inputs_digest=None, revisions={'a': same, 'b': moved})
+        self.assertIn('no ARM translation', prov.pop('limitations'))
+        self.assertEqual(prov, {
+            'schema': 1, 'image_id': 'sha256:1', 'version_tag': 'v', 'fingerprint': 'f',
+            'build_number': 'n', 'android_sdk': 37, 'security_patch': '2026-12-05',
+            'build_id': 'CP2A.261205.007', 'labels': {'l': '1'},
+            'audit_component_inventory_sha256': 'c', 'remora_public_tree_commit': SHA_C,
+            'pinned_manifest_sha256': 'm', 'inputs_sha256': None, 'patched_projects': {'b': moved},
+            'source_projects': {'a': same, 'b': moved}, 'abi': ['x86_64']})
+        self.assertEqual(facts, {
+            'android_sdk': 37, 'abi': ['x86_64'], 'arch_variant': 'x86_64', 'fingerprint': 'f',
+            'public_audit_passed': True, 'google_payloads': False, 'security_patch': '2026-12-05'})
+
+    def test_an_older_entry_without_a_patch_level_is_still_signed_and_re_signed(self):
+        older = entry('20261101.000000', tag='remora24:x86_64-public-lts')
+        new = entry('20261122.063000') | {'security_patch': '2026-12-05'}
+        self.assertNotIn('security_patch', older)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            priv = d / 'k.pem'
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(priv)],
+                           check=True, capture_output=True)
+            subprocess.run(['openssl', 'pkey', '-in', str(priv), '-pubout', '-out',
+                            str(d / 'image-signing-key.pem')], check=True, capture_output=True)
+            with patch.object(pkg, 'HERE', d):
+                pkg.sign_catalog(d, priv, pkg.merged_images(new, {'images': [older]}), 2)
+                pkg.main(['resign', '--out', str(d), '--key', str(priv)])
+            index = json.loads((d / 'index.json').read_text())
+            self.assertEqual((3, [new, older]), (index['sequence'], index['images']))
 
 
 class Prune(unittest.TestCase):

@@ -9,6 +9,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -942,6 +943,13 @@ static int countCalls(const FakeSpawner &sp, const QString &sub) {
     return n;
 }
 
+// Where the first call containing `sub` stands in the order of calls, -1 when there is none.
+static qsizetype firstCall(const FakeSpawner &sp, const QString &sub) {
+    for (qsizetype i = 0; i < sp.calls.size(); ++i)
+        if (sp.calls.at(i).contains(sub)) return i;
+    return -1;
+}
+
 // Nothing was asked of the machine in any form: no command, no wait, no look at open mirrors.
 static bool spawnerUntouched(const FakeSpawner &sp) {
     return sp.calls.isEmpty() && sp.timedCallsMs.isEmpty() && sp.stops.isEmpty() &&
@@ -1482,6 +1490,50 @@ static RemoraConfig venusConfig(const QTemporaryDir &dir) {
     cfg.gpu.venusLibDir = dir.filePath("lib");
     cfg.gpu.venusSocketDir = dir.filePath("socket");
     return cfg;
+}
+
+// A device put to sleep with its phantom keyboard running. While it is paused docker refuses every
+// exec, and so the expose pass, which is made of them, fails and prints nothing. `docker unpause`
+// ends that, unless a test makes it fail.
+struct SleepingSpawner : FakeSpawner {
+    std::optional<ProcResult> unpauseFailure;
+    std::optional<ProcResult> firstState;  // what the first look at the device's state answers
+    SleepingSpawner() {
+        containerPaused = true;
+        inputShareOut = QStringLiteral("SHARED event7 8BitDo Pad Pro\n");
+    }
+    ProcResult run(const QStringList &argv, const QMap<QString, QString> &env,
+                   const LineSink &log) override {
+        const QString cmd = argv.join(QLatin1Char(' '));
+        const auto answer = [&](const ProcResult &r) {
+            calls << cmd;
+            return r;
+        };
+        if (firstState && cmd.contains("{{.State.Running}} {{.State.Paused}}")) {
+            const ProcResult r = *firstState;
+            firstState.reset();
+            return answer(r);
+        }
+        if (unpauseFailure && cmd.contains("docker unpause ")) return answer(*unpauseFailure);
+        if (containerPaused && cmd.contains("docker exec "))
+            return answer({1, {}, "Error response from daemon: container is paused"});
+        if (containerPaused && cmd.contains("remora-input-share.py expose ")) return answer({1, {}, {}});
+        if (cmd.contains("pidof uinput-kbd")) return answer({0, {}, {}});
+        return FakeSpawner::run(argv, env, log);
+    }
+};
+
+// One shared input, on a config either target can use.
+static RemoraConfig withSharedPad() {
+    RemoraConfig c = withGuest();
+    c.input.sharedInputs = QStringList{QStringLiteral("8BitDo Pad Pro")};
+    return c;
+}
+
+static void addDeployTargetRows() {
+    QTest::addColumn<Backend>("backend");
+    for (const Backend b : deployTargets())
+        QTest::newRow(b == Backend::Bare ? "bare" : "remote") << b;
 }
 
 struct VenusProbeSpawner : FakeSpawner {
@@ -2325,6 +2377,84 @@ esac
                 QCOMPARE(base, -1);
             QVERIFY(hasCall(sp, "docker run -d"));
         }
+    }
+
+    void frameSocketDirectoryFailureStopsDeploy_data() {
+        QTest::addColumn<bool>("replace");
+        QTest::addColumn<bool>("hostEncode");
+        QTest::addColumn<ProcResult>("mkdirResult");
+
+        for (bool replace : {false, true}) {
+            const QByteArray prefix = replace ? "replace-" : "new-";
+            const auto row = [&](const char *name, const ProcResult &result, bool enabled = true) {
+                QTest::newRow(prefix + name) << replace << enabled << result;
+            };
+            row("file", {1, {}, "File exists"});
+            row("dangling-symlink", {1, {}, "No such file or directory"});
+            row("permission", {1, {}, "Permission denied"});
+            row("silent", {124, {}, {}});
+            row("blank-stderr", {2, {}, " \r\n"});
+            row("partial-error", {1, {}, "mkdir: cannot create"});
+            row("multiline", {1, {}, "mkdir: cannot create directory\nPermission denied\n"});
+            row("success", {});
+            row("disabled", {1, {}, "Permission denied"}, false);
+        }
+    }
+
+    void frameSocketDirectoryFailureStopsDeploy() {
+        QFETCH(bool, replace);
+        QFETCH(bool, hostEncode);
+        QFETCH(ProcResult, mkdirResult);
+        const ScopedLocalDockerIsGuest daemon(false);
+        RemoraConfig cfg;
+        // hostPrereqs inspects the real path before asking the fake spawner to create it.
+        cfg.backend.containerName =
+            QStringLiteral("test-frames-") + QUuid::createUuid().toString(QUuid::Id128);
+        cfg.gpu.mode = GpuMode::Host;
+        cfg.mirror.hostEncode = hostEncode;
+        const auto resolved = resolve(cfg, Backend::Bare);
+        QCOMPARE(resolved.containerName, *cfg.backend.containerName);
+        QCOMPARE(resolved.hostEncode, hostEncode);
+        QCOMPARE(!resolved.hostEncodeFrameSocket.isEmpty(), hostEncode);
+        const QString dir = hostEncodeFrameSocketDirFor(resolved.containerName);
+        const QString ready = QStringLiteral("frame socket dir %1").arg(dir);
+
+        FakeSpawner sp;
+        sp.containerRunning = replace;
+        sp.containerStale = replace;
+        if (replace) sp.localPs = resolved.containerName + '\n';
+        sp.mkdirResults[dir] = mkdirResult;
+        RecordingSink sink;
+        const bool ok = smartRun(Backend::Bare, cfg, sink, sp);
+        QCOMPARE(sink.of("preflight"), StepState::Ok);
+        const int prepare = sp.calls.indexOf("mkdir -p " + dir);
+        if (hostEncode && mkdirResult.rc != 0) {
+            QVERIFY(prepare >= 0);
+            QCOMPARE(sink.of("host-prereqs"), StepState::Failed);
+            QVERIFY(!ok);
+            QCOMPARE(sink.of("provision"), StepState::Skipped);
+            QString detail =
+                QStringLiteral("host-prereqs: could not create the frame socket directory %1").arg(dir);
+            if (mkdirResult.stderrTail.trimmed().isEmpty())
+                detail += QStringLiteral(" (exit status %1)").arg(mkdirResult.rc);
+            QVERIFY2(sink.details.contains(detail), qPrintable(sink.details.join('\n')));
+            QCOMPARE(sink.failureStderr, mkdirResult.stderrTail);
+            QVERIFY(sink.details.filter(ready).isEmpty());
+            for (const char *cmd : {"docker rm", "docker start", "docker run"})
+                QVERIFY2(!hasCall(sp, QLatin1String(cmd)), cmd);
+            return;
+        }
+
+        QVERIFY2(ok, qPrintable(sink.details.join('\n')));
+        QCOMPARE(sink.of("host-prereqs"), StepState::Ok);
+        QCOMPARE(sink.of("provision"), StepState::Ok);
+        const int run = sp.calls.indexOf(QRegularExpression(QStringLiteral("^docker run .*")));
+        QVERIFY(run >= 0);
+        QCOMPARE(!sink.details.filter(ready).isEmpty(), hostEncode);
+        if (hostEncode)
+            QVERIFY(prepare >= 0 && prepare < run);
+        else
+            QCOMPARE(prepare, -1);
     }
 
     void venusProbeDiagnostics_data() {
@@ -7250,6 +7380,57 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         }
     }
 
+    // A file sets the value, but not one as high as this: the containers are the likely cause again,
+    // and the way back leads to what the file says.
+    void doctorReportWatermarkAboveTheFile_data() {
+        QTest::addColumn<QString>("live");
+        QTest::addColumn<QString>("setByFile");  // the second line of the reply, with its newline
+        QTest::addColumn<QString>("line");
+        QTest::addColumn<bool>("advice");
+        const auto row = [](const char *name, const char *live, const char *setByFile,
+                            const char *line, bool advice) {
+            QTest::newRow(name) << QString::fromLatin1(live) << QString::fromLatin1(setByFile)
+                                << QString::fromLatin1(line) << advice;
+        };
+        row("far above", "961", "125\n", "961 (a sysctl configuration file sets 125)", true);
+        row("one above", "126", "125\n", "126 (a sysctl configuration file sets 125)", true);
+        row("equal", "125", "125\n", "125 (a sysctl configuration file sets this)", false);
+        row("below", "124", "125\n", "124 (a sysctl configuration file sets this)", false);
+        row("just above the limit", "101", "10\n", "101 (a sysctl configuration file sets 10)",
+            true);
+        row("at the limit", "100", "10\n", "100 (a sysctl configuration file sets this)", false);
+        row("not known", "961", "yes\n", "961 (a sysctl configuration file sets this)", false);
+        row("over-long", "961", "99999999999999999999\n",
+            "961 (a sysctl configuration file sets this)", false);
+        row("cut short", "125", "12", "unknown (could not be read)", false);
+    }
+
+    void doctorReportWatermarkAboveTheFile() {
+        QFETCH(QString, live);
+        QFETCH(QString, setByFile);
+        QFETCH(QString, line);
+        QFETCH(bool, advice);
+        for (Backend backend : deployTargets()) {
+            FakeSpawner sp;
+            sp.watermarkResult = {
+                0, "vm.watermark_scale_factor=" + live + "\nset_by_file=" + setByFile, {}};
+            const QString rep = doctorReport(sp, withMacvlan(), backend, QStringLiteral("default"));
+            const QString section = rep.section(QStringLiteral("\n## docker host settings\n"), 1, 1)
+                                        .section(QStringLiteral("\n\n## "), 0, 0);
+            const QStringList rows = section.trimmed().split(QLatin1Char('\n'));
+            QCOMPARE(rows.first(), "vm.watermark_scale_factor: " + line);
+            QCOMPARE(rows.size() > 1, advice);
+            QCOMPARE(rep.contains(QLatin1String("sudo sysctl")), advice);
+            if (advice)
+                for (const char *part :
+                     {"Starting Android containers may have raised this", "too much memory free",
+                      "`sudo sysctl --system` on the docker host, or reboot it",
+                      "A later container start can raise it again"})
+                    QVERIFY2(section.contains(QLatin1String(part)), qPrintable(section));
+            QVERIFY(!rep.contains(QLatin1String("vm.watermark_scale_factor=10")));
+        }
+    }
+
     // The value that counts is the one on the machine docker runs on.
     void doctorReadsTheWatermarkOverSshForRemote() {
         FakeSpawner sp;
@@ -7531,6 +7712,147 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
         // A file of another name still counts.
         writeUnder(root, QStringLiteral("usr/lib/sysctl.d/60-y.conf"), "vm.watermark_* = 125\n");
         QCOMPARE(setByFile(bin.path()), std::optional(true));
+    }
+
+    // What the files set, as the reply gives it: the highest value of the lines that count, or a
+    // bare yes when one of those is not a plain number.
+    void watermarkScriptReportsTheFilesValue_data() {
+        QTest::addColumn<QByteArray>("first");
+        QTest::addColumn<QByteArray>("second");
+        QTest::addColumn<QString>("setByFile");
+        const auto row = [](const char *name, const QByteArray &first, const QByteArray &second,
+                            const char *setByFile) {
+            QTest::newRow(name) << first << second << QString::fromLatin1(setByFile);
+        };
+        const QByteArray key = "vm.watermark_scale_factor", low = key + " = 125\n",
+                         high = key + " = 300\n", other = "vm.swappiness = 900\n";
+        row("one file", low, other, "125");
+        row("no newline at the end", key + "=125", other, "125");
+        row("two files, the first higher", high, low, "300");
+        row("two files, the second higher", low, high, "300");
+        row("more digits are higher", key + "=99\n", low, "125");
+        row("two lines, the first higher", high + low, other, "300");
+        row("two lines, the second higher", low + high, other, "300");
+        row("wildcard", "vm.watermark_* = 125\n", other, "125");
+        row("wildcard above the key", low + "vm/*=300\n", other, "300");
+        row("other keys are higher", other + low + "vm.*.x = 900\n#" + high, other, "125");
+        row("CRLF", key + " = 125\r\n" + key + "=80\r\n", other, "125");
+        row("trailing blanks", key + " = 125 \t \n", other, "125");
+        row("nine digits", key + " = 999999999\n", other, "999999999");
+        row("no file sets it", other, other, "no");
+
+        // The line sets the key all the same, and no other line makes up for it.
+        const auto notANumber = [&](const char *name, const QByteArray &value) {
+            row(name, key + " = " + value + "\n", other, "yes");
+            QTest::addRow("%s, before a number", name)
+                << key + " = " + value + "\n" + high << low << QStringLiteral("yes");
+            QTest::addRow("%s, after a number", name)
+                << low << high + key + " = " + value + "\n" << QStringLiteral("yes");
+        };
+        notANumber("text", "125 # raised");
+        notANumber("text at once", "125x");
+        notANumber("a second number", "125 126");
+        notANumber("the key again", "125 " + key + "=126");
+        notANumber("fraction", "125.5");
+        notANumber("line ends in a backslash", "125\\");
+        notANumber("not UTF-8", "125 \xe9");
+        notANumber("CR inside", "125\r126");
+        notANumber("hexadecimal", "0x7d");
+        notANumber("octal", "0175");
+        notANumber("zero", "0");  // the kernel refuses it
+        notANumber("ten digits", "2147483648");
+        notANumber("beyond 64 bits", "18446744073709551741");
+        notANumber("5000 digits", QByteArray(5000, '9'));
+    }
+
+    void watermarkScriptReportsTheFilesValue() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QFETCH(QByteArray, first);
+        QFETCH(QByteArray, second);
+        QFETCH(QString, setByFile);
+        QTemporaryDir tmp;
+        const QString root = tmp.path();
+        writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("etc/sysctl.conf"), first);
+        writeUnder(root, QStringLiteral("usr/lib/sysctl.d/50-x.conf"), second);
+        const ProcResult r = runWatermarkScript(root);
+        QCOMPARE(r.rc, 0);
+        QCOMPARE(r.stderrTail, QString());
+        QCOMPARE(r.out, "vm.watermark_scale_factor=961\nset_by_file=" + setByFile + '\n');
+    }
+
+    // A file sysctl never reads has no say in the value, and one nobody could read may have had it.
+    void watermarkScriptValueKnowsWhichFilesCount() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp, bin;
+        const QString root = tmp.path(), conf = root + "/etc/sysctl.d/50-x.conf";
+        const auto fileValue = [&](const QString &firstInPath = {}) {
+            const auto p = parseWatermarkProbe(runWatermarkScript(root, firstInPath).out);
+            return p && p->setByFile == std::optional(true) ? p->fileValue.value_or(-1) : 0;
+        };
+        writeUnder(root, kWatermarkProc, "961\n");
+        writeUnder(root, QStringLiteral("etc/sysctl.d/50-x.conf"), "vm.watermark_* = 125\n");
+        writeUnder(root, QStringLiteral("usr/lib/sysctl.d/50-x.conf"), "vm.watermark_* = 300\n");
+        QCOMPARE(fileValue(), 125);  // the later file of the same name is replaced
+        writeUnder(root, QStringLiteral("etc/sysctl.d/70-z.conf"), "vm.watermark_* = 80\n");
+        QVERIFY(QFile::link(QStringLiteral("/dev/null"), root + "/etc/sysctl.d/80-off.conf"));
+        writeUnder(root, QStringLiteral("lib/sysctl.d/80-off.conf"), "vm.watermark_* = 400\n");
+        QCOMPARE(fileValue(), 125);
+
+        // The real sed for every file but one, read before or after those that set the key. It
+        // fails at once, or after it printed a value.
+        for (const char *name : {"40-early.conf", "90-late.conf"}) {
+            const QString path = QStringLiteral("etc/sysctl.d/") + QLatin1String(name);
+            for (const QByteArray read : {"", "echo 90=vm/watermark_scale_factor; "}) {
+                writeUnder(root, path, "vm.swappiness = 10\n");
+                writeExec(bin.filePath("sed"), "#!/bin/sh\ncase \"$*\" in */" + QByteArray(name) +
+                                                   ") " + read +
+                                                   "exit 2 ;; esac\nPATH=${PATH#*:}; exec sed \"$@\"\n");
+                QCOMPARE(fileValue(), 125);
+                QCOMPARE(fileValue(bin.path()), -1);
+            }
+            // The same without a stand-in, and with a directory. Root reads both all the same.
+            for (const QString &locked : {root + '/' + path, root + "/run/sysctl.d"}) {
+                QVERIFY(QDir(root).mkpath(QStringLiteral("run/sysctl.d")));
+                const auto perms = QFile::permissions(locked);
+                QVERIFY(QFile::setPermissions(locked, QFileDevice::Permissions()));
+                const bool readable = QFileInfo(locked).isReadable();
+                const int found = fileValue();
+                QVERIFY(QFile::setPermissions(locked, perms));
+                QCOMPARE(found, readable ? 125 : -1);
+            }
+            QVERIFY(QFile::remove(root + '/' + path));
+        }
+        QVERIFY(QFile::remove(conf));
+        QCOMPARE(fileValue(), 300);  // with nothing in its place, the later file counts
+    }
+
+    // From the files to the report: what the script finds on the host is what doctor says.
+    void doctorGivesTheWayBackToTheFilesWatermark() {
+        SKIP_ON_WINDOWS(kRunsSh);
+        QTemporaryDir tmp;
+        const QString root = tmp.path();
+        writeUnder(root, QStringLiteral("etc/sysctl.d/99-a.conf"),
+                   "vm.watermark_scale_factor = 125\n");
+        for (Backend backend : deployTargets()) {
+            const auto report = [&](const QByteArray &live) {
+                writeUnder(root, kWatermarkProc, live);
+                FakeSpawner sp;
+                sp.watermarkResult = runWatermarkScript(root);
+                return doctorReport(sp, withMacvlan(), backend, QStringLiteral("default"))
+                    .section(QStringLiteral("\n## docker host settings\n"), 1, 1)
+                    .section(QStringLiteral("\n\n## "), 0, 0);
+            };
+            const QString raised = report("961\n");
+            QVERIFY2(raised.startsWith(QLatin1String("vm.watermark_scale_factor: 961 (a sysctl "
+                                                     "configuration file sets 125)\n")),
+                     qPrintable(raised));
+            QVERIFY2(raised.contains(QLatin1String("`sudo sysctl --system`")), qPrintable(raised));
+            QVERIFY(!raised.contains(QLatin1String("vm.watermark_scale_factor=10")));
+            QCOMPARE(report("125\n").trimmed(),
+                     QStringLiteral("vm.watermark_scale_factor: 125 (a sysctl configuration file "
+                                    "sets this)"));
+        }
     }
 
     // The auto-sleep idle signal: every local client on the target — mirror, splash, PIP, app and
@@ -7843,6 +8165,212 @@ case "$step" in mkdir|chmod|rm) exec "/bin/$step" "$@" ;; esac
             QCOMPARE(overSsh, rc.backend == Backend::Remote);
         }
         forgetImageRoots();
+    }
+
+    // remora-hqtm. The keyboard and shared-input steps reach into the container, and docker refuses
+    // that while it is paused, so a sleeping device is woken before them and not in connect: they
+    // used to report failures on every wake and leave the replug watcher dead.
+    void reconnectWakesBeforeItsDeviceSteps_data() { addDeployTargetRows(); }
+
+    void reconnectWakesBeforeItsDeviceSteps() {
+        QFETCH(Backend, backend);
+        const RemoraConfig cfg = withSharedPad();
+        SleepingSpawner sp;
+        RecordingSink sink;
+        QVERIFY(reconnectRun(backend, cfg, sink, sp));
+
+        const auto unpause = firstCall(sp, "docker unpause ");
+        const auto exec = firstCall(sp, "docker exec ");
+        const auto expose = firstCall(sp, "remora-input-share.py expose ");
+        const auto watcher = firstCall(sp, backend == Backend::Bare ? "DETACH python3 " : "nohup python3 ");
+        const QString order = sp.calls.join(QLatin1Char('\n'));
+        QVERIFY2(unpause >= 0 && exec >= 0 && expose >= 0, qPrintable(order));
+        QVERIFY2(unpause < exec, qPrintable("docker exec came before the wake:\n" + order));
+        QVERIFY2(unpause < expose, qPrintable("the expose pass came before the wake:\n" + order));
+        QVERIFY2(watcher > expose, qPrintable("no replug watcher was started:\n" + order));
+        QVERIFY(sp.calls.at(watcher).contains("remora-input-share.py watch "));
+        QVERIFY(sp.calls.at(watcher).contains("8BitDo Pad Pro"));
+        QCOMPARE(countCalls(sp, "docker unpause "), 1);  // connect finds it awake
+
+        QCOMPARE(sink.of("phantom-kbd"), StepState::Ok);
+        QCOMPARE(sink.of("shared-inputs"), StepState::Ok);
+        QVERIFY(sink.details.contains("phantom-kbd: phantom keyboard already running"));
+        QVERIFY(sink.details.contains("shared-inputs: sharing 8BitDo Pad Pro"));
+        QVERIFY(sink.details.filter("could not start the phantom keyboard").isEmpty());
+        QVERIFY(sink.details.filter("could not run remora-input-share.py").isEmpty());
+        QVERIFY(hasCall(sp, "mirror -s"));
+    }
+
+    // The case above on its missing watcher alone, whatever the order of the calls was.
+    void reconnectRestartsTheReplugWatcherOnAWake_data() { addDeployTargetRows(); }
+
+    void reconnectRestartsTheReplugWatcherOnAWake() {
+        QFETCH(Backend, backend);
+        SleepingSpawner sp;
+        RecordingSink sink;
+        QVERIFY(reconnectRun(backend, withSharedPad(), sink, sp));
+        QVERIFY(hasCall(sp, "pkill -f \"remora-input-share.py watch "));  // the old one is gone
+        QVERIFY2(firstCall(sp, backend == Backend::Bare ? "DETACH python3 " : "nohup python3 ") >= 0,
+                 qPrintable("no replug watcher was started; the steps said:\n"
+                            + sink.details.join(QLatin1Char('\n'))));
+    }
+
+    void reconnectLeavesAnAwakeDeviceAlone_data() { addDeployTargetRows(); }
+
+    void reconnectLeavesAnAwakeDeviceAlone() {
+        QFETCH(Backend, backend);
+        SleepingSpawner sp;
+        sp.containerPaused = false;
+        RecordingSink sink;
+        QVERIFY(reconnectRun(backend, withSharedPad(), sink, sp));
+        QVERIFY(!hasCall(sp, "docker unpause"));
+        QVERIFY(sink.details.contains("phantom-kbd: phantom keyboard already running"));
+        QVERIFY(sink.details.contains("shared-inputs: sharing 8BitDo Pad Pro"));
+        QVERIFY(hasCall(sp, "mirror -s"));
+    }
+
+    // The one new way for a reconnect to end early. The watcher of a device that stayed asleep is
+    // left alone, since nothing would start another.
+    void reconnectStopsWhenTheWakeFails_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("reply");
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            QTest::newRow(prefix + "refused") << b << ProcResult{1, {}, "Error response from daemon"};
+            QTest::newRow(prefix + "timeout") << b << ProcResult{124, {}, "Timed out"};
+            QTest::newRow(prefix + "ssh") << b << ProcResult{255, {}, "Connection closed"};
+            QTest::newRow(prefix + "silent") << b << ProcResult{1, {}, {}};
+            QTest::newRow(prefix + "after-output") << b << ProcResult{1, "remora\n", "lost"};
+        }
+    }
+
+    void reconnectStopsWhenTheWakeFails() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, reply);
+        const RemoraConfig cfg = withSharedPad();
+        SleepingSpawner sp;
+        sp.unpauseFailure = reply;
+        RecordingSink sink;
+        QVERIFY(!reconnectRun(backend, cfg, sink, sp));
+        const QString message = QStringLiteral("could not wake %1 (docker unpause failed)")
+                                    .arg(resolve(cfg, backend).containerName);
+        QCOMPARE(sink.details.filter("could not wake").size(), 1);
+        QVERIFY(sink.details.last().endsWith(": " + message));
+        QCOMPARE(sink.failureStderr, reply.stderrTail);
+        QCOMPARE(sink.of("connect"), StepState::Skipped);
+        QCOMPARE(countCalls(sp, "docker unpause "), 1);
+        QVERIFY(!hasCall(sp, "docker exec "));
+        QVERIFY(!hasCall(sp, "remora-input-share.py"));
+        QVERIFY(!hasCall(sp, "mirror -s"));
+        QVERIFY(!spawnsProgram(sp, "adb"));
+    }
+
+    // A device that cannot be woken because it is not there, or did not answer, ends as it always
+    // has: in connect, in connect's words. The wake must not claim anything about it either.
+    void reconnectReportsAnAbsentDeviceInConnect_data() {
+        QTest::addColumn<Backend>("backend");
+        QTest::addColumn<ProcResult>("state");
+        QTest::addColumn<bool>("down");
+        for (const Backend b : deployTargets()) {
+            const QByteArray prefix = b == Backend::Bare ? "bare-" : "remote-";
+            const QString name = resolve(withSharedPad(), b).containerName;
+            QTest::newRow(prefix + "stopped") << b << ProcResult{0, "false false\n", {}} << true;
+            QTest::newRow(prefix + "stopped-paused") << b << ProcResult{0, "false true\n", {}} << true;
+            QTest::newRow(prefix + "missing")
+                << b << ProcResult{1, {}, "Error: No such object: " + name} << true;
+            QTest::newRow(prefix + "other-container")
+                << b << ProcResult{1, {}, "Error: No such object: " + name + "-old"} << false;
+            QTest::newRow(prefix + "daemon")
+                << b << ProcResult{1, {}, "Cannot connect to the Docker daemon"} << false;
+            QTest::newRow(prefix + "failed-paused")
+                << b << ProcResult{1, "true true\n", "connection reset"} << false;
+            QTest::newRow(prefix + "timeout") << b << ProcResult{124, "true true\n", {}} << false;
+            QTest::newRow(prefix + "empty") << b << ProcResult{0, {}, {}} << false;
+            QTest::newRow(prefix + "truncated") << b << ProcResult{0, "true", {}} << false;
+            QTest::newRow(prefix + "extra-line") << b << ProcResult{0, "true true\nx\n", {}} << false;
+        }
+    }
+
+    void reconnectReportsAnAbsentDeviceInConnect() {
+        QFETCH(Backend, backend);
+        QFETCH(ProcResult, state);
+        QFETCH(bool, down);
+        const RemoraConfig cfg = withSharedPad();
+        SleepingSpawner sp;
+        sp.sleepInspectResult = state;
+        RecordingSink sink;
+        QVERIFY(!reconnectRun(backend, cfg, sink, sp));
+        const auto ctx = makeContext(cfg, backend);
+        QCOMPARE(sink.of("connect"), StepState::Failed);
+        QCOMPARE(sink.details.last(),
+                 down ? QStringLiteral("connect: container %1 is not running%2 — it exited or was "
+                                       "removed; Connect again to redeploy it")
+                            .arg(ctx.rc.containerName,
+                                 backend == Backend::Bare ? QString()
+                                                          : QStringLiteral(" on %1").arg(ctx.guest))
+                      : QStringLiteral("connect: Could not read the device's state (docker inspect "
+                                       "failed)."));
+        QCOMPARE(sink.failureStderr, state.stderrTail);
+        QVERIFY(!hasCall(sp, "docker unpause"));
+        QVERIFY(!hasCall(sp, "mirror -s"));
+        QVERIFY(sink.details.filter("awake").isEmpty());
+    }
+
+    // One unreadable reply is not a failure of its own: connect asks again, and wakes the device
+    // if the second reply says it sleeps.
+    void reconnectOutlivesOneUnreadableState_data() { addDeployTargetRows(); }
+
+    void reconnectOutlivesOneUnreadableState() {
+        QFETCH(Backend, backend);
+        for (const bool asleep : {false, true}) {
+            SleepingSpawner sp;
+            sp.containerPaused = asleep;
+            sp.firstState = ProcResult{1, {}, "connection reset"};
+            RecordingSink sink;
+            QVERIFY(reconnectRun(backend, withSharedPad(), sink, sp));
+            QCOMPARE(countCalls(sp, "docker unpause "), asleep ? 1 : 0);
+            QCOMPARE(sink.of("connect"), StepState::Ok);
+            QVERIFY(hasCall(sp, "mirror -s"));
+        }
+    }
+
+    // A container that runs against a dead render socket can hang in its boot animation, so the
+    // server is looked after before the device wakes. Its failure is not the reconnect's.
+    void reconnectChecksTheRenderServerBeforeTheWake_data() {
+        QTest::addColumn<bool>("alive");
+        QTest::addColumn<bool>("starts");
+        QTest::newRow("healthy") << true << true;
+        QTest::newRow("dead") << false << true;
+        QTest::newRow("will-not-start") << false << false;
+    }
+
+    void reconnectChecksTheRenderServerBeforeTheWake() {
+        SKIP_ON_WINDOWS(kBareDeploy);
+        QFETCH(bool, alive);
+        QFETCH(bool, starts);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const RemoraConfig cfg = venusConfig(dir);
+        QVERIFY(resolve(cfg, Backend::Bare).venus);
+        SleepingSpawner sp;
+        sp.venusProcAlive = sp.venusSocketPresent = alive;
+        sp.venusSocketAppears = starts;
+        RecordingSink sink;
+        QVERIFY(reconnectRun(Backend::Bare, cfg, sink, sp));
+        const auto unpause = firstCall(sp, "docker unpause ");
+        const auto check = firstCall(sp, "ps -C virgl_test_server");
+        const auto start = firstCall(sp, "DETACH " + dir.filePath("bin/virgl_test_server"));
+        const QString order = sp.calls.join(QLatin1Char('\n'));
+        QVERIFY2(unpause >= 0 && check >= 0 && check < unpause, qPrintable(order));
+        QVERIFY2(alive ? start < 0 : start > check && start < unpause, qPrintable(order));
+        QVERIFY2(unpause < firstCall(sp, "docker exec "), qPrintable(order));
+        QVERIFY(hasCall(sp, "mirror -s"));
+
+        // A device that is awake keeps the single check connect has always made.
+        SleepingSpawner awake;
+        awake.containerPaused = false;
+        QVERIFY(reconnectRun(Backend::Bare, cfg, sink, awake));
+        QCOMPARE(countCalls(awake, "ps -C virgl_test_server"), 1);
     }
 
     void reconnectRunsOnlyConnect() {
@@ -14311,6 +14839,151 @@ esac
     }
 
     // ── app transfer (bd remora-4ei.75) — engine-level so the GUI worker runs tested code ──
+
+    void appTransferArgs_data() {
+        QTest::addColumn<QString>("command");
+        QTest::addColumn<QStringList>("args");
+        QTest::addColumn<AppTransferRequest>("expected");
+        const auto row = [](const char *tag, const QString &command, const QStringList &args,
+                            const AppTransferRequest &expected) {
+            QTest::newRow(tag) << command << args << expected;
+        };
+        const QString transfer = QStringLiteral("transfer-apps");
+        const QString save = QStringLiteral("export-apks");
+        const QString load = QStringLiteral("import-apks");
+        const QString from = QStringLiteral("Old profile");
+        const QString to = QStringLiteral("192.0.2.1:5555");
+        const QString dir = QStringLiteral("Saved APKs");
+        row("transfer-all", transfer, {from, to}, {from, to});
+        row("transfer-preview", transfer, {from, to, "--dry-run"}, {from, to, true});
+        row("transfer-data", transfer, {"--with-data", from, to}, {from, to, false, true});
+        row("transfer-selection", transfer, {from, to, "--packages", "a, b"},
+            {from, to, false, false, QStringList{"a", "b"}});
+        row("transfer-selected-data", transfer, {"--packages", "com.x", from, to, "--with-data"},
+            {from, to, false, true, QStringList{"com.x"}});
+        row("transfer-mixed", transfer,
+            {"--dry-run", from, "--packages", ", com.a, \n ,com.a.extra\t,,", to, "--with-data"},
+            {from, to, true, true, QStringList{"com.a", "com.a.extra"}});
+        row("export-all", save, {from, dir}, {from, dir});
+        row("export-before", save, {"--packages", "a, b", from, dir},
+            {from, dir, false, false, QStringList{"a", "b"}});
+        row("export-after", save, {from, dir, "--packages", " , com.x , "},
+            {from, dir, false, false, QStringList{"com.x"}});
+        row("import", load, {to, dir}, {to, dir});
+        row("import-before", load, {"--dry-run", to, dir}, {to, dir, true});
+        row("import-after", load, {to, dir, "--dry-run"}, {to, dir, true});
+    }
+
+    void appTransferArgs() {
+        QFETCH(QString, command);
+        QFETCH(QStringList, args);
+        QFETCH(AppTransferRequest, expected);
+        const auto parsed = parseAppTransferArgs(command, args);
+        if (const auto *error = std::get_if<QString>(&parsed)) QFAIL(qPrintable(*error));
+        const auto &request = std::get<AppTransferRequest>(parsed);
+        QCOMPARE(request.first, expected.first);
+        QCOMPARE(request.second, expected.second);
+        QCOMPARE(request.dryRun, expected.dryRun);
+        QCOMPARE(request.withData, expected.withData);
+        QCOMPARE(request.packages, expected.packages);
+    }
+
+    void invalidAppTransferArgs_data() {
+        QTest::addColumn<QString>("command");
+        QTest::addColumn<QStringList>("args");
+        QTest::addColumn<QString>("offender");
+        for (const char *cmd : {"transfer-apps", "export-apks", "import-apks"}) {
+            const QString command = QString::fromLatin1(cmd);
+            const auto row = [&](const char *tag, const QStringList &args, const QString &offender) {
+                QTest::addRow("%s-%s", cmd, tag) << command << args << offender;
+            };
+            row("typo", {"a", "b", "--dryrun"}, "--dryrun");
+            row("short-option", {"-n", "a", "b"}, "-n");
+            row("separator", {"a", "b", "--"}, "--");
+            row("longer-option", {"a", "--dry-run-extra", "b"}, "--dry-run-extra");
+            row("equals", {"a", "b", "--packages=com.x"}, "--packages=com.x");
+            row("singular", {"a", "b", "--package", "com.x"}, "--package");
+            row("extra-name", {"a", "b", "extra name"}, "extra name");
+            row("missing-name", {"a"}, "two names");
+            row("empty-name", {"a", ""}, "empty name");
+            if (command == QLatin1String("export-apks"))
+                row("no-preview", {"a", "b", "--dry-run"}, "--dry-run");
+            else
+                row("repeat-preview", {"--dry-run", "a", "b", "--dry-run"}, "--dry-run");
+            if (command == QLatin1String("transfer-apps"))
+                row("repeat-data", {"a", "--with-data", "b", "--with-data"}, "--with-data");
+            else
+                row("no-data", {"a", "b", "--with-data"}, "--with-data");
+            if (command == QLatin1String("import-apks")) {
+                row("no-selection", {"a", "b", "--packages", "com.x"}, "--packages");
+                continue;
+            }
+            row("missing-value", {"a", "b", "--packages"}, "--packages");
+            row("empty-value", {"a", "b", "--packages", ""}, "--packages");
+            row("comma", {"a", "b", "--packages", ","}, "--packages");
+            row("commas", {"a", "b", "--packages", ",,"}, "--packages");
+            row("spaces", {"a", "b", "--packages", "   "}, "--packages");
+            row("blank-entries", {"a", "b", "--packages", " , \n,\t"}, "--packages");
+            row("next-option", {"a", "b", "--packages", "--dry-run"}, "--packages");
+            row("next-short-option", {"a", "b", "--packages", "-n"}, "--packages");
+            row("repeat-selection", {"--packages", "a", "a", "b", "--packages", "b"}, "--packages");
+        }
+    }
+
+    void invalidAppTransferArgs() {
+        QFETCH(QString, command);
+        QFETCH(QStringList, args);
+        QFETCH(QString, offender);
+        const auto parsed = parseAppTransferArgs(command, args);
+        const auto *error = std::get_if<QString>(&parsed);
+        QVERIFY(error);
+        QVERIFY2(error->contains(offender), qPrintable(*error));
+    }
+
+    void appTransferCliErrors_data() {
+        QTest::addColumn<QStringList>("args");
+        QTest::addColumn<QByteArray>("detail");
+        QTest::newRow("transfer-typo")
+            << QStringList{"transfer-apps", "a", "b", "--with-data", "--dryrun"}
+            << QByteArray("--dryrun");
+        QTest::newRow("export-empty")
+            << QStringList{"export-apks", "a", "saved", "--packages", ""} << QByteArray("--packages");
+        QTest::newRow("import-unsupported")
+            << QStringList{"import-apks", "b", "saved", "--packages", "com.x"}
+            << QByteArray("--packages");
+        QTest::newRow("qt-option")
+            << QStringList{"import-apks", "b", "saved", "-qmljsdebugger="}
+            << QByteArray("-qmljsdebugger=");
+        QTest::newRow("same-profile")
+            << QStringList{"transfer-apps", "a", "a"} << QByteArray("source and target are the same");
+        for (const char *cmd : {"transfer-apps", "export-apks", "import-apks"})
+            QTest::addRow("%s-usage", cmd) << QStringList{QString::fromLatin1(cmd), "a"}
+                                           << (QByteArray("usage: remora ") + cmd);
+    }
+
+    void appTransferCliErrors() {
+        QFETCH(QStringList, args);
+        QFETCH(QByteArray, detail);
+        // No profiles, adb or APK directory. Argument errors must come before any of those checks.
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QProcessEnvironment env;
+        env.insert("HOME", home.path());
+        env.insert("XDG_CONFIG_HOME", home.path());
+        env.insert("PATH", home.path());
+        QProcess cli;
+        cli.setProcessEnvironment(env);
+        cli.setWorkingDirectory(home.path());
+        cli.start(QCoreApplication::applicationDirPath() + QStringLiteral("/remora"), args);
+        QVERIFY2(cli.waitForFinished(10000), qPrintable(cli.errorString()));
+        QCOMPARE(cli.exitStatus(), QProcess::NormalExit);
+        const QByteArray err = cli.readAllStandardError();
+        QVERIFY2(err.contains("remora " + args.first().toUtf8() + ": "), err.constData());
+        QVERIFY2(err.contains(detail), err.constData());
+        QCOMPARE(cli.exitCode(), 2);
+        QVERIFY(cli.readAllStandardOutput().isEmpty());
+        QVERIFY(!QFileInfo::exists(home.filePath("saved")));
+    }
 
     void thirdPartyPackageListing_data() {
         QTest::addColumn<int>("rc");

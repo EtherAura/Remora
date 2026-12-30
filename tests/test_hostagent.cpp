@@ -4,6 +4,7 @@
 #include <QtTest>
 
 #include <cmath>
+#include <limits>
 #include <memory>
 
 #include "core/CapturePath.h"
@@ -560,6 +561,58 @@ private slots:
         QVERIFY(std::isinf(outputs::fitScale({}, elisa)));
         // A desktop-sized minimum is not followed below half scale.
         QCOMPARE(outputs::fitScale({1344, 2992}, {3000, 2000}), 0.5);
+    }
+
+    // A phone held sideways with its keyboard open, at a reduced session size, asks for 720x148.
+    void smallViewsGrowToWhatTheComputerCanShow_data() {
+        QTest::addColumn<QSize>("asked");
+        QTest::addColumn<int>("askedDpi");
+        QTest::addColumn<QSize>("used");  // invalid: nothing
+        QTest::addColumn<int>("usedDpi");
+        constexpr int huge = std::numeric_limits<int>::max();
+        const QSize nothing;
+        QTest::newRow("sideways") << QSize(720, 148) << 129 << QSize(972, 200) << 174;
+        QTest::newRow("upright") << QSize(148, 720) << 129 << QSize(200, 972) << 174;
+        QTest::newRow("no density") << QSize(720, 148) << 0 << QSize(972, 200) << 0;
+        QTest::newRow("both sides small") << QSize(150, 150) << 100 << QSize(200, 200) << 133;
+        QTest::newRow("one pixel short") << QSize(199, 200) << 160 << QSize(200, 200) << 161;
+        QTest::newRow("grows to the limit") << QSize(4096, 100) << 160 << QSize(8192, 200) << 320;
+        QTest::newRow("huge density") << QSize(720, 148) << huge << QSize(972, 200) << huge;
+        QTest::newRow("a phone") << QSize(1080, 2400) << 420 << QSize(1080, 2400) << 420;
+        QTest::newRow("smallest") << QSize(200, 200) << 160 << QSize(200, 200) << 160;
+        QTest::newRow("largest") << QSize(8192, 8192) << 0 << QSize(8192, 8192) << 0;
+        QTest::newRow("odd sides") << QSize(1081, 2401) << 420 << QSize(1081, 2401) << 420;
+        QTest::newRow("grows past the limit") << QSize(8192, 100) << 160 << nothing << 0;
+        QTest::newRow("just past the limit") << QSize(4097, 100) << 160 << nothing << 0;
+        QTest::newRow("too wide") << QSize(9000, 1000) << 160 << nothing << 0;
+        QTest::newRow("too tall") << QSize(1000, 8193) << 160 << nothing << 0;
+        QTest::newRow("huge") << QSize(huge, 148) << 129 << nothing << 0;
+        QTest::newRow("no width") << QSize(0, 500) << 160 << nothing << 0;
+        QTest::newRow("no height") << QSize(500, 0) << 160 << nothing << 0;
+        QTest::newRow("negative") << QSize(-720, 148) << 160 << nothing << 0;
+    }
+
+    void smallViewsGrowToWhatTheComputerCanShow() {
+        QFETCH(QSize, asked);
+        QFETCH(int, askedDpi);
+        QFETCH(QSize, used);
+        QFETCH(int, usedDpi);
+        const auto view = outputs::outputForView(asked, askedDpi);
+        QCOMPARE(view.has_value(), used.isValid());
+        if (!view) return;
+        QCOMPARE(view->pixels, used);
+        QCOMPARE(view->dpi, usedDpi);
+    }
+
+    // No short side may round to 199, and then to 198 once even.
+    void grownViewsAreExactlyTheSmallestSide() {
+        for (int side = 1; side < 200; ++side) {
+            const auto sideways = outputs::outputForView({side * 3, side}, 0);
+            const auto upright = outputs::outputForView({side, side * 3}, 0);
+            QVERIFY(sideways && upright);
+            QCOMPARE(sideways->pixels, QSize(600, 200));
+            QCOMPARE(upright->pixels, QSize(200, 600));
+        }
     }
 
     void secondVirtualOutputStacks() {

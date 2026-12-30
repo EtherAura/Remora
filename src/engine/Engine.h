@@ -272,6 +272,12 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
                      int bootWaitMs = 240000, bool waitLit = false,
                      int bootStableMs = 0, int mirrorHoldMs = 0);
 
+// Wake the device if it is asleep (paused), for the steps of a reconnect that reach into the
+// container before doConnect does: docker refuses every exec in a paused one. On bare the Venus
+// render server is checked first, as in doConnect. Fails only when the unpause does. A device that
+// is stopped, missing or unreadable passes, and doConnect reports it.
+StepResult wakeDevice(Spawner &sp, const RunContext &ctx, LogSink &sink);
+
 // Ensure the phantom keyboard is up (bd remora-gf7). Idempotent — it checks for a running helper
 // first — because it runs on every path that can leave a container without one: a deploy creates
 // it, but a RECONNECT attaches to a container whose helper may have died, and watch-boot restarts
@@ -674,8 +680,8 @@ bool smartRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &
 // Freeze the device in place (docker pause): zero CPU, full session state preserved — the
 // instant-resume counterpart to a ~50s cold boot. Closes the local mirror and the device-side
 // session first (a frozen session leaks its encoder context; a frozen mirror shows a dead
-// frame). Waking is implicit: any Connect against a paused container unpauses it (~1s) inside
-// doConnect and attaches.
+// frame). Waking is implicit: any Connect against a paused container unpauses it (~1s) and
+// attaches — a reconnect in its first step (wakeDevice), every other path inside doConnect.
 bool sleepRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawner &sp,
               const std::optional<HostCapabilities> &caps = std::nullopt,
               const QString &windowTitle = {});
@@ -948,8 +954,8 @@ inline QString playCertRegistrationUrl() {
 }
 
 // The sh script that reads vm.watermark_scale_factor on the docker host and looks for a sysctl
-// configuration file that sets it; parseWatermarkProbe reads its reply. It only reads. `root` goes
-// in front of every path, so a test can run it against files of its own.
+// configuration file that sets it, and to what; parseWatermarkProbe reads its reply. It only reads.
+// `root` goes in front of every path, so a test can run it against files of its own.
 QString watermarkProbeScript(const QString &root = QString());
 
 // remora doctor: one shareable text bundle for triage — resolved config, the status probe,

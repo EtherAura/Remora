@@ -1334,7 +1334,13 @@ private:
             if (fi.exists() && fi.isDir() && !fi.isWritable())
                 if (const QString err = clearDockerCreatedDir(fdir); !err.isEmpty())
                     return StepResult::fail(err);
-            sp_.run({"mkdir", "-p", fdir}, {}, log);
+            if (const auto r = sp_.run({"mkdir", "-p", fdir}, {}, log); r.rc != 0) {
+                QString detail = QStringLiteral("could not create the frame socket directory %1")
+                                     .arg(fdir);
+                if (r.stderrTail.trimmed().isEmpty())
+                    detail += QStringLiteral(" (exit status %1)").arg(r.rc);
+                return StepResult::fail(detail, r.stderrTail);
+            }
             notes << QStringLiteral("frame socket dir %1").arg(fdir);
         }
         if (ctx.rc.venus) {

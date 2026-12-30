@@ -298,6 +298,106 @@ class InstallerTests(unittest.TestCase):
             docker.assert_any_call('image', 'rm', '--no-prune', 'remora-local:play')
 
 
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = Path(tmp.name)
+        self.body = b'pinned archive'
+        self.m = MANIFEST | {'archive_bytes': len(self.body),
+                             'archive_sha256': hashlib.sha256(self.body).hexdigest()}
+        self.archive = self.cache / (self.m['archive_sha256'] + '.zip')
+
+    def download(self):
+        with patch.object(play.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value = io.BytesIO(self.body)
+            self.assertEqual(play.download(self.m, self.cache), self.archive)
+        self.assertEqual(self.archive.read_bytes(), self.body)
+
+    def test_new_download_removes_only_top_level_partial_files(self):
+        keep = ['install.lock', 'e' * 64 + '.json', 'f' * 64 + '.zip', 'download', 'old-download-x']
+        for name in keep:
+            (self.cache / name).write_bytes(b'keep')
+        folder = self.cache / 'download-dir'
+        folder.mkdir()
+        nested = folder / 'download-nested'
+        nested.write_bytes(b'nested')
+        pipe = self.cache / 'download-pipe'
+        os.mkfifo(pipe)
+        for name in ('download-old', 'download-', 'download-with\nnewline'):
+            (self.cache / name).write_bytes(b'partial')
+
+        self.download()
+        self.assertEqual({p.name for p in self.cache.iterdir()},
+                         {*keep, folder.name, pipe.name, self.archive.name})
+        for name in keep:
+            self.assertEqual((self.cache / name).read_bytes(), b'keep')
+        self.assertEqual(nested.read_bytes(), b'nested')
+        self.assertTrue(pipe.is_fifo())
+
+    def test_new_download_unlinks_links_without_touching_their_targets(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / 'download-target'
+            target.write_bytes(b'keep')
+            (self.cache / 'download-x').symlink_to(target)
+            (self.cache / 'download-dir').symlink_to(d)
+            (self.cache / 'download-dangling').symlink_to(Path(d) / 'missing')
+            (self.cache / 'download-loop').symlink_to('download-loop')
+            self.download()
+            self.assertEqual(list(self.cache.iterdir()), [self.archive])
+            self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_unremovable_partial_does_not_prevent_a_new_download(self):
+        stuck = self.cache / 'download-stuck'
+        stuck.write_bytes(b'partial')
+        (self.cache / 'download-other').touch()
+        real_unlink, refused = os.unlink, []
+
+        def unlink(path, **kwargs):
+            if Path(path).name == stuck.name:
+                refused.append(path)
+                raise PermissionError('cannot remove partial')
+            return real_unlink(path, **kwargs)
+
+        with patch.object(os, 'unlink', unlink):
+            self.download()
+        self.assertTrue(refused)
+        self.assertEqual(stuck.read_bytes(), b'partial')
+        self.assertEqual(set(self.cache.iterdir()), {stuck, self.archive})
+
+    def test_old_partials_are_cleared_before_allocating_the_new_file(self):
+        (self.cache / 'download-old').touch()
+        with patch.object(tempfile, 'mkstemp', side_effect=OSError('no space')), \
+                self.assertRaisesRegex(OSError, 'no space'):
+            self.download()
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_cleanup_skips_a_file_or_link_in_place_of_the_cache(self):
+        partial = self.cache / 'download-old'
+        partial.write_bytes(b'keep')
+        link = self.cache / 'linked-cache'
+        link.symlink_to(self.cache)
+        for path in (partial, link):
+            with self.subTest(path=path):
+                play.remove_partial_downloads(path)
+                self.assertEqual(partial.read_bytes(), b'keep')
+
+    def test_unreadable_directory_listing_does_not_prevent_a_new_download(self):
+        with patch.object(os, 'scandir', side_effect=PermissionError) as listing:
+            self.download()
+        listing.assert_called_once()
+        self.assertEqual(list(self.cache.iterdir()), [self.archive])
+
+    def test_cached_archive_leaves_partial_files_alone(self):
+        self.archive.write_bytes(self.body)
+        partial = self.cache / 'download-old'
+        partial.write_bytes(b'partial')
+        with patch.object(play.urllib.request, 'build_opener') as opener:
+            self.assertEqual(play.download(self.m, self.cache), self.archive)
+        opener.assert_not_called()
+        self.assertEqual(partial.read_bytes(), b'partial')
+
+
 class FakeHost:
     """A Docker host for the real install(). Only the docker command, the base inspection and the
     HTTP download are replaced; `steps` records what ran, in order. A built image carries the

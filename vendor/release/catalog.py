@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Authenticate the image catalog and archive before Docker import/promotion."""
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -9,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tarfile
@@ -246,6 +248,22 @@ class ProgressFile:
             os.close(d)
 
 
+def remove_partial_downloads(cache):
+    """Under the cache lock no download is active. Cleanup is best effort."""
+    with contextlib.suppress(OSError):
+        directory = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.name.startswith('download-'):
+                        continue
+                    with contextlib.suppress(OSError):
+                        if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                            os.unlink(entry.name, dir_fd=directory)
+        finally:
+            os.close(directory)
+
+
 def download(base, item, cache, progress=None):
     path = cache/item['sha256']
     if path.exists():
@@ -257,6 +275,7 @@ def download(base, item, cache, progress=None):
         print('Discarding a corrupted cached copy of ' + item['file'], flush=True)
         path.unlink()
     print('Downloading verified artifact ' + item['file'], flush=True)
+    remove_partial_downloads(cache)
     fd, temp = tempfile.mkstemp(dir=cache, prefix='download-')
     try:
         url = base + '/' + item['file']
@@ -840,6 +859,10 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    def interrupted(signum, frame):
+        # An interruption must escape even the best-effort cleanup after an import.
+        raise KeyboardInterrupt('Interrupted')
+    signal.signal(signal.SIGTERM, interrupted)
     try:
         sys.exit(main())
     except (VerificationError, OSError, ValueError, KeyError, tarfile.TarError, KeyboardInterrupt) as e:

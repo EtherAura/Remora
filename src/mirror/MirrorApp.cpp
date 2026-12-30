@@ -176,12 +176,15 @@ int runMirrorMain(QApplication &app) {
     // refusal: their device is supposed to be up already.
     if (p.isSet(QStringLiteral("boot-animation"))) opts.agentWaitMs = 45000;
     if (p.isSet(QStringLiteral("video-bit-rate"))) {
-        // Accept the inherited unit suffixes the remorarc carries ("30M", "800K").
-        QString v = p.value(QStringLiteral("video-bit-rate")).trimmed().toUpper();
-        int mult = 1;
-        if (v.endsWith(QLatin1Char('M'))) { mult = 1000000; v.chop(1); }
-        else if (v.endsWith(QLatin1Char('K'))) { mult = 1000; v.chop(1); }
-        opts.videoBitRate = int(v.toDouble() * mult);
+        // Refused, not defaulted: read as 0, a typo here would ask the encoder for no bits at all.
+        const QString spec = p.value(QStringLiteral("video-bit-rate"));
+        const auto parsed = parseVideoBitRate(spec);
+        if (!parsed) {
+            qCritical("mirror: --video-bit-rate=%s is not a bit rate such as 30M, 800K or 2500000",
+                      qUtf8Printable(spec));
+            return 2;
+        }
+        opts.videoBitRate = *parsed;
     }
     if (p.isSet(QStringLiteral("max-size")))
         opts.maxSize = p.value(QStringLiteral("max-size")).toInt();

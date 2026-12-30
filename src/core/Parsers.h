@@ -157,12 +157,17 @@ ArchVariantProbe parseArchVariantProbe(const QString &probeOut);
 struct WatermarkProbe {
     int value = 0;
     std::optional<bool> setByFile;  // nullopt = a configuration file could not be read
+    std::optional<int> fileValue;   // the highest one the files set; nullopt = none, or not known
 };
 // nullopt unless both lines of the reply are there and the value is a number: UNKNOWN, never fine.
+// The second line is `set_by_file=` and no, unknown, the files' value, or yes when a file sets the
+// key and that value is not known.
 std::optional<WatermarkProbe> parseWatermarkProbe(const QString &probeOut);
-// What to tell the user about that value, or empty. Only a value above 100 that no file sets gets
-// advice: one a file sets is somebody's choice, and where that is unknown so is the advice.
-QString watermarkAdvice(int value, std::optional<bool> setByFile);
+// What to tell the user about that value, or empty. Only a value above 100 that no file explains
+// gets advice: none sets the key, or `fileValue` is lower than the value. What a file sets is
+// somebody's choice, so the way back leads there, and where that is unknown so is the advice.
+QString watermarkAdvice(int value, std::optional<bool> setByFile,
+                        std::optional<int> fileValue = std::nullopt);
 
 // The host encoder's published shape, one line of key=value it rewrites atomically at
 // <frame socket>.status on every (re)build (vendor/native/remora-frame-encoder.c). Exists because

@@ -7,6 +7,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ## [Unreleased]
 
+## [2026.12.9] - 2026-12-30
+
 ### Changed
 
 - Host-encoded H.264 and H.265 mirrors now release the NVIDIA decoder and video
@@ -14,9 +16,33 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   The NVIDIA encoder also releases its buffers when all viewers are hidden and
   nobody is recording. Audio and controls stay connected. The picture may take
   a moment to refresh when you return.
+- The Arch package now depends on `libgcc` and `libstdc++` instead of `gcc-libs`,
+  which Arch is replacing with separate packages.
+- `remora doctor` now also helps when a sysctl configuration file sets the docker host's
+  `vm.watermark_scale_factor` but the current value is above 100 and higher than the file's, as it
+  can be after many container starts. It shows the file's value and says how to get it back: run
+  `sudo sysctl --system` on the docker host, or reboot it.
 
 ### Fixed
 
+- After you wake a sleeping device, its shared gamepads and keyboards work again when they
+  disconnect and reconnect. Until the next connect they stayed missing, also after the wake at
+  login. Waking a device no longer reports that the on-screen keyboard will show while the
+  device still has its hardware keyboard.
+- Mirror recordings no longer lose the opening sound or have unplayable audio
+  when the device sends sound before the first picture.
+- With host encoding enabled, Remora could start a local container even when it
+  could not create the frame socket directory, leaving the mirror without video.
+  Remora now stops before starting or replacing the container and reports which
+  directory it could not create.
+- `remora transfer-apps`, `export-apks` and `import-apks` now stop on unknown or
+  repeated options and extra names. A typo like `--dryrun` could start a real
+  transfer. A missing or empty value for `--packages` now stops a transfer or
+  export before it can copy every third-party app.
+- Mirror recordings now keep the device's sound even when this computer has
+  no working audio output.
+- When a session has no sound, the phone app now says so and gives the computer's
+  reason, instead of staying silent. The picture and controls go on.
 - With wider fonts, the Apps table now shows the full account heading and the
   Image page fits the default window. Missing add-on paths wrap below the
   checkboxes, and build priority and job count sit above the two memory limits.
@@ -29,6 +55,45 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
   failed, even to a running device. Remora now builds the image again from the pinned
   package, downloading the package again if needed. If the new image differs, `up`
   recreates the device on it and keeps its Android data.
+- Settings of the target profile that change while the workspace transfers apps to it are
+  now kept. Finishing the transfer could put the old values back, replace a window mode just
+  chosen for one of the apps, or bring back a target you had renamed or deleted.
+- `remora guest reset-system` no longer removes the system disk of Remora's Linux guest while a
+  start is preparing or launching it. It now waits for that start, powers the guest down and then
+  resets it. If the start is still not done after five minutes, or the guest cannot be stopped, it
+  says so and changes nothing. It also reports an error when it cannot remove the old system disk
+  or save the change, where it used to report success.
+- An app from your Linux computer is no longer squashed above the phone's keyboard when little
+  room is left for it, for example with the phone held sideways and the session size on Fast,
+  or with a small Window setting. The app kept its old shape there. It now changes its layout
+  to fit the room left, as it already did in larger views.
+- Interrupted image and Google Play downloads no longer leave large partial files in the
+  cache. The next download of the same kind also clears old partial files, including those
+  left after a power cut.
+- After a failed Magisk download or copy, Remora could use incomplete files to build the
+  root add-on. It now removes those files and downloads Magisk again on the next try.
+- A decimal video bit rate typed on the Viewer page, such as 2.5, is now saved as 2.5 Mbit/s.
+  It was saved without its unit, so the mirror asked the device for 2 bits per second and
+  nothing on screen said why. If a profile already has such a rate, click into the field and
+  press Return once to save it correctly.
+- Renaming a profile in the workspace no longer leaves its login service and watchers on the
+  old name, which kept the device from starting at the next login without any warning. They are
+  now removed, which puts the device to sleep if it was running from that service, and the
+  workspace shows the `remora service` command that installs them again under the new name.
+- A `video_bit_rate` that Remora cannot read, such as `30Mbps`, `2,5M` or `fast`, no longer makes
+  the mirror ask the device for 0 bits per second. The mirror now uses the default of 30M, as it
+  does when the setting is blank or a rate is zero, negative or too large, such as `3000M`. Write
+  the rate as `30M`, `2.5M`, `800K` or `2500000`. The `remora mirror` command now stops with an
+  error when its `--video-bit-rate` is such a value.
+- `remora service` no longer says that all three units are installed when one could not be written
+  or enabled, or when systemd could not be reached. It now reports what failed, lists only the units
+  it installed and exits with an error.
+- `remora service` no longer overwrites the login service or a watcher of another profile whose
+  unit names are the same, such as `my phone` and `my-phone`, or `updater-x` and `x`. It now
+  refuses, names the other profile and writes nothing.
+- `remora service` now escapes `%`, `$`, `"` and `\` in a profile name, and a space in the path of
+  the `remora` program. systemd misread the login service and watchers it wrote for these. If you
+  already installed them, run `remora service <profile>` again to get the corrected ones.
 
 ## [2026.12.8] - 2026-12-26
 
@@ -1445,7 +1510,8 @@ First public release.
   then mirror with Remora's own Qt/FFmpeg client and an agent baked into the image — video, audio,
   input, clipboard, desktop-mode displays and app listing.
 
-[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.8...HEAD
+[Unreleased]: https://github.com/EtherAura/Remora/compare/v2026.12.9...HEAD
+[2026.12.9]: https://github.com/EtherAura/Remora/compare/v2026.12.8...v2026.12.9
 [2026.12.8]: https://github.com/EtherAura/Remora/compare/v2026.12.7...v2026.12.8
 [2026.12.7]: https://github.com/EtherAura/Remora/compare/v2026.12.6...v2026.12.7
 [2026.12.6]: https://github.com/EtherAura/Remora/compare/v2026.12.5...v2026.12.6

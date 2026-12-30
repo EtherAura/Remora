@@ -144,68 +144,63 @@ final class Streams {
         return new VideoOutput(() -> VideoOutput.present(decoder), socket);
     }
 
-    /** The audio connection to the speaker, until it ends. Opus only: what the agents send. */
-    static void audio(InputStream socket, Ended ended) {
-        DataInputStream in = new DataInputStream(socket);
-        MediaCodec codec = null;
-        AudioTrack track = null;
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+    /**
+     * The audio connection to the speaker, until it ends. Opus only: what the agents send.
+     * `noSound` gets the sentence for the user when the session is left without sound.
+     */
+    static void audio(InputStream socket, Ended noSound) {
+        OpusPlayer player = new OpusPlayer();
         try {
-            for (Proto.Record r; (r = Proto.readRecord(in, Proto.STREAM_LIMIT)) != null; ) {
-                switch (r.type) {
-                    case Proto.START:
-                        if ((r.body[0] & 0xff) != Proto.CODEC_OPUS) {
-                            ended.ended("audio in a codec this app does not play");
-                            return;
-                        }
-                        break;
-                    case Proto.CONFIG: {
-                        // OpusHead (RFC 7845); MediaCodec also wants the pre-skip and the seek
-                        // pre-roll as nanoseconds, little-endian.
-                        int preSkip = (r.body[10] & 0xff) | ((r.body[11] & 0xff) << 8);
-                        MediaFormat f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, 2);
-                        f.setByteBuffer("csd-0", ByteBuffer.wrap(r.body));
-                        f.setByteBuffer("csd-1", nanos(preSkip * 1_000_000_000L / 48000));
-                        f.setByteBuffer("csd-2", nanos(80_000_000L));
-                        codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS);
-                        codec.configure(f, null, null, 0);
-                        codec.start();
-                        track = new AudioTrack.Builder()
-                                .setAudioAttributes(new AudioAttributes.Builder()
-                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                                .setAudioFormat(new AudioFormat.Builder()
-                                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                        .setSampleRate(48000)
-                                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                                .setBufferSizeInBytes(AudioTrack.getMinBufferSize(48000,
-                                        AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 2)
-                                .setTransferMode(AudioTrack.MODE_STREAM)
-                                .build();
-                        track.play();
-                        break;
-                    }
-                    case Proto.FRAME: {
-                        if (codec == null) break;
-                        long pts = ByteBuffer.wrap(r.body).getLong();
-                        int idx;
-                        while ((idx = codec.dequeueInputBuffer(10_000)) < 0) play(codec, track, info);
-                        ByteBuffer buf = codec.getInputBuffer(idx);
-                        buf.clear();
-                        buf.put(r.body, 9, r.body.length - 9);
-                        codec.queueInputBuffer(idx, 0, r.body.length - 9, pts, 0);
-                        play(codec, track, info);
-                        break;
-                    }
-                    case Proto.END:
-                        return;  // no audio from this source: the session goes on without it
-                    default:
-                        break;
-                }
-            }
+            AudioStream.play(new DataInputStream(socket), player, noSound::ended);
         } catch (IOException | RuntimeException e) {
             // Losing the sound never costs the picture.
         } finally {
+            player.release();
+        }
+    }
+
+    private static final class OpusPlayer implements AudioStream.Player {
+        private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        private MediaCodec codec;
+        private AudioTrack track;
+
+        public void configure(byte[] opusHead) throws IOException {
+            // OpusHead (RFC 7845); MediaCodec also wants the pre-skip and the seek
+            // pre-roll as nanoseconds, little-endian.
+            int preSkip = (opusHead[10] & 0xff) | ((opusHead[11] & 0xff) << 8);
+            MediaFormat f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, 2);
+            f.setByteBuffer("csd-0", ByteBuffer.wrap(opusHead));
+            f.setByteBuffer("csd-1", nanos(preSkip * 1_000_000_000L / 48000));
+            f.setByteBuffer("csd-2", nanos(80_000_000L));
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS);
+            codec.configure(f, null, null, 0);
+            codec.start();
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(48000)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                    .setBufferSizeInBytes(AudioTrack.getMinBufferSize(48000,
+                            AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            track.play();
+        }
+
+        public void frame(byte[] data, int off, int len, long pts) {
+            int idx;
+            while ((idx = codec.dequeueInputBuffer(10_000)) < 0) play(codec, track, info);
+            ByteBuffer buf = codec.getInputBuffer(idx);
+            buf.clear();
+            buf.put(data, off, len);
+            codec.queueInputBuffer(idx, 0, len, pts, 0);
+            play(codec, track, info);
+        }
+
+        void release() {
             if (codec != null) codec.release();
             if (track != null) track.release();
         }

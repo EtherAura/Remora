@@ -315,15 +315,21 @@ bool reconnectRun(Backend backend, const RemoraConfig &cfg, LogSink &sink, Spawn
     if (managed && !guestUp(sp, ctx, sink)) return false;
     if (learnImageRoot(sp, ctx.rc) || managed)
         ctx = makeContext(cfg, backend, caps, windowTitle, fullscreenDisplay);
-    // Before the mirror, not after: the helper is what makes Android report a hardware keyboard,
-    // and a reconnect is exactly the case where the container is up but its helper is not (it died,
-    // or the container predates the feature). Idempotent, so the usual warm reconnect pays one
-    // `pidof` for it and moves on.
-    QVector<Step> steps{{"phantom-kbd", "Phantom keyboard (hide the on-screen IME)",
+    // First, because the two steps after it run `docker exec`, which docker refuses in a paused
+    // container. Left to connect, the wake came too late for them: a sleeping device lost its
+    // replug watcher and was reported without its keyboard (remora-hqtm).
+    QVector<Step> steps{{"wake", "Wake the device if it is asleep",
+                         [&sp, ctx](LogSink &s) { return wakeDevice(sp, ctx, s); }},
+                        // Before the mirror, not after: the helper is what makes Android report a
+                        // hardware keyboard, and a reconnect is exactly the case where the container
+                        // is up but its helper is not (it died, or the container predates the
+                        // feature). Idempotent, so the usual warm reconnect pays one `pidof` for it
+                        // and moves on.
+                        {"phantom-kbd", "Phantom keyboard (hide the on-screen IME)",
                          [&sp, ctx](LogSink &s) { return phantomKeyboard(sp, ctx, s); }},
                         // A reconnect is exactly when a share was just ticked in the GUI: the
                         // container is up, so no deploy chain will ever run for it. Also the
-                        // wake-from-pause path — a paused container fails the watcher's docker
+                        // wake-from-pause path — a paused container failed the watcher's docker
                         // execs, so the watcher may have exited and needs restarting (found by
                         // the first real `up` over a running container, bd remora-4ei.36).
                         {"shared-inputs", "Share host input devices",

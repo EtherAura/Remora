@@ -10,6 +10,8 @@
 #include <QFontInfo>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -19,8 +21,12 @@
 #include <QTreeWidget>
 #include <QtTest>
 
+#include <functional>
+#include <optional>
+
 #include "core/PublicImage.h"
 #include "ui/MainWindow.h"
+#include "ui/Workers.h"
 
 using namespace remora;
 
@@ -81,6 +87,128 @@ class TestGuiPages : public QObject {
                 QVERIFY2(header->sectionSize(c) >= header->sectionSizeHint(c),
                          qPrintable(tree->headerItem()->text(c)));
         }
+    }
+
+    inline static const QString kTransferSource = QStringLiteral("Transfer source");
+    inline static const QString kTransferTarget = QStringLiteral("Transfer target");
+    inline static const QString kTransferApp = QStringLiteral("org.example.app");
+
+    inline static const QString kUnsetRate = QStringLiteral("(unset)");
+
+    static QByteArray contents(const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }
+
+    static bool writeProgram(const QString &path, const QByteArray &script) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+               && file.write(script) == script.size()
+               && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+
+    // Transfers one app between two saved profiles, with stand-ins for adb, docker and ssh. The
+    // stand-in's install waits until `change` has edited the settings file, so the edit always
+    // lands after the worker took its copy of the target and before it can save. `check` sees the
+    // file as the finished transfer left it.
+    static void transferApp(const std::function<void(const QString &path)> &change,
+                            const std::function<void(const QString &path,
+                                                     const QStringList &log)> &check) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString adb = dir.filePath(QStringLiteral("adb"));
+        const QString installing = dir.filePath(QStringLiteral("installing"));
+        const QString changed = dir.filePath(QStringLiteral("changed"));
+        const QString unexpected = dir.filePath(QStringLiteral("unexpected"));
+        const QByteArray adbScript =
+            "#!/bin/sh\n"
+            "dir=${0%/*}\n"
+            "case \"$*\" in\n"
+            "'connect localhost:47001' | 'connect localhost:47002') ;;\n"
+            "'-s localhost:47001 get-state' | '-s localhost:47002 get-state') echo device ;;\n"
+            "'-s localhost:47001 shell pm list packages -3') echo package:org.example.app ;;\n"
+            "'-s localhost:47001 shell pm path org.example.app')\n"
+            "    echo package:/data/app/org.example.app/base.apk ;;\n"
+            "'-s localhost:47001 pull /data/app/org.example.app/base.apk '*) echo apk > \"$5\" ;;\n"
+            "'-s localhost:47002 install-multiple -r -g '*)\n"
+            "    [ -s \"$6\" ] || exit 1\n"
+            "    : > \"$dir/installing\"\n"
+            "    tries=0\n"
+            "    while [ ! -e \"$dir/changed\" ]; do\n"
+            "        tries=$((tries + 1))\n"
+            "        [ \"$tries\" -le 300 ] || exit 1\n"
+            "        sleep 0.1\n"
+            "    done ;;\n"
+            "*)\n"
+            "    echo \"adb $*\" >> \"$dir/unexpected\"\n"
+            "    exit 1 ;;\n"
+            "esac\n";
+        const QByteArray refusal =
+            "#!/bin/sh\n"
+            "echo \"$0 $*\" >> \"${0%/*}/unexpected\"\n"
+            "exit 1\n";
+        QVERIFY(writeProgram(adb, adbScript));
+        for (const char *name : {"docker", "ssh", "scp"})
+            QVERIFY(writeProgram(dir.filePath(QLatin1String(name)), refusal));
+
+        const QByteArray searched = qgetenv("PATH");
+        const auto restorePath = qScopeGuard([&] { qputenv("PATH", searched); });
+        qputenv("PATH", QFile::encodeName(dir.path()) + ':' + searched);
+        QCOMPARE(QStandardPaths::findExecutable(QStringLiteral("adb")), adb);
+
+        const QString path = defaultRemorarcPath();
+        const QByteArray before = contents(path);
+        QVERIFY(!before.isEmpty());
+        const auto restoreSettings = qScopeGuard([&] {
+            deleteInstance(path, kTransferSource);
+            deleteInstance(path, kTransferTarget);
+            QCOMPARE(contents(path), before);
+        });
+        RemoraConfig source;
+        source.backend.hostAdbPort = 47001;
+        setAppMode(source, kTransferApp, QStringLiteral("freeform"));
+        saveInstance(path, kTransferSource, source);
+        RemoraConfig target;
+        target.backend.hostAdbPort = 47002;
+        target.display.dpi = 320;
+        target.display.fps = 30;
+        target.display.timezone = QStringLiteral("Etc/UTC");
+        saveInstance(path, kTransferTarget, target);
+
+        source = loadInstance(path, kTransferSource);
+        target = loadInstance(path, kTransferTarget);
+        TransferAppsWorker worker(TransferAppsWorker::Op::Transfer, inferBackend(source), source,
+                                  kTransferSource, inferBackend(target), target, kTransferTarget,
+                                  {}, {}, false);
+        // Both arrive on this thread, through its event loop.
+        QStringList log;
+        std::optional<bool> done;
+        QString detail;
+        connect(&worker, &TransferAppsWorker::sigLine, &worker,
+                [&](const QString &line) { log << line; });
+        connect(&worker, &TransferAppsWorker::sigDone, &worker, [&](bool ok, const QString &text) {
+            done = ok;
+            detail = text;
+        });
+        const auto release = [&] { return QFile(changed).open(QIODevice::WriteOnly); };
+        // A failed check must not leave the thread running: the install gives up by itself.
+        const auto stop = qScopeGuard([&] {
+            release();
+            worker.wait(60000);
+        });
+        worker.start();
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(installing) || done.has_value(), 20000);
+        QVERIFY2(QFileInfo::exists(installing), qPrintable(detail));
+        change(path);
+        if (QTest::currentTestFailed()) return;
+        QVERIFY(!done.has_value());
+        QVERIFY(release());
+        QTRY_VERIFY_WITH_TIMEOUT(done.has_value(), 20000);
+        QVERIFY(worker.wait(20000));
+        QVERIFY2(*done, qPrintable(detail + QLatin1Char('\n') + log.join(QLatin1Char('\n'))));
+        QVERIFY2(detail.startsWith(QStringLiteral("1 transferred, 0 failed")), qPrintable(detail));
+        QCOMPARE(QString::fromUtf8(contents(unexpected)), QString());
+        check(path, log);
     }
 
 private slots:
@@ -212,6 +340,123 @@ private slots:
         QVERIFY(widths->overflows());
         auto *page = window.findChild<QScrollArea *>(QStringLiteral("Apps"));
         QVERIFY(page && page->horizontalScrollBar()->isVisible());
+    }
+
+    void videoBitRate_data() {
+        QTest::addColumn<QString>("typed");
+        QTest::addColumn<QString>("stored");
+        QTest::addColumn<QString>("shown");
+        QTest::newRow("decimal") << QStringLiteral("2.5") << QStringLiteral("2.5M")
+                                 << QStringLiteral("2.5");
+        QTest::newRow("whole") << QStringLiteral("30") << QStringLiteral("30M")
+                               << QStringLiteral("30");
+        QTest::newRow("other unit") << QStringLiteral("8000K") << QStringLiteral("8000K")
+                                    << QStringLiteral("8000K");
+        QTest::newRow("unit typed too") << QStringLiteral("2.5M") << QStringLiteral("2.5M")
+                                        << QStringLiteral("2.5");
+        QTest::newRow("spaces around") << QStringLiteral(" 2.5 ") << QStringLiteral("2.5M")
+                                       << QStringLiteral("2.5");
+        QTest::newRow("blank") << QString() << kUnsetRate << QString();
+    }
+
+    // The number in the field is Mbit/s, as the M beside it says. Stored without a unit it would be
+    // read as bits per second.
+    void videoBitRate() {
+        QFETCH(QString, typed);
+        QFETCH(QString, stored);
+        QFETCH(QString, shown);
+        const QString path = defaultRemorarcPath();
+        const QString name = activeInstance(path);
+        const auto storedRate = [&] {
+            return loadInstance(path, name).mirror.videoBitRate.value_or(kUnsetRate);
+        };
+        const RemoraConfig before = loadInstance(path, name);
+        const auto restore = qScopeGuard([&] {
+            saveInstance(path, name, before);
+            QCOMPARE(storedRate(), before.mirror.videoBitRate.value_or(kUnsetRate));
+        });
+        // Every row starts from a rate none of them ends with, so an edit that is not saved shows.
+        const QString old = QStringLiteral("12M");
+        QVERIFY(stored != old);
+        RemoraConfig profile = before;
+        profile.mirror.videoBitRate = old;
+        saveInstance(path, name, profile);
+        QCOMPARE(storedRate(), old);
+        {
+            MainWindow window;
+            window.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+            QVERIFY(window.selectPage(QStringLiteral("Viewer")));
+            auto *field = window.findChild<QLineEdit *>(QStringLiteral("videoBitRate"));
+            QVERIFY(field && field->isVisible());
+            QCOMPARE(field->text(), QStringLiteral("12"));
+            QTest::keyClick(field, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClick(field, Qt::Key_Delete);
+            QTest::keyClicks(field, typed);
+            QCOMPARE(field->text(), typed);
+            QCOMPARE(storedRate(), old);  // only the Return ends the edit
+            QTest::keyClick(field, Qt::Key_Return);
+            QCOMPARE(storedRate(), stored);
+        }
+        MainWindow reopened;
+        auto *field = reopened.findChild<QLineEdit *>(QStringLiteral("videoBitRate"));
+        QVERIFY(field);
+        QCOMPARE(field->text(), shown);
+    }
+
+    // Settings stay editable while a transfer runs, and are saved at once.
+    void transferKeepsChangedSettings() {
+        transferApp(
+            [](const QString &path) {
+                RemoraConfig target = loadInstance(path, kTransferTarget);
+                target.display.dpi = 240;
+                target.display.timezone.reset();
+                target.mirror.audio = false;
+                saveInstance(path, kTransferTarget, target);
+            },
+            [](const QString &path, const QStringList &) {
+                const RemoraConfig target = loadInstance(path, kTransferTarget);
+                QCOMPARE(target.display.dpi.value_or(0), 240);
+                QVERIFY(!target.display.timezone.has_value());
+                QCOMPARE(target.mirror.audio.value_or(true), false);
+                QCOMPARE(target.display.fps.value_or(0), 30);  // and what nobody changed
+                QCOMPARE(appModeFor(target, kTransferApp), QStringLiteral("freeform"));
+            });
+    }
+
+    // `remora app` stores its answer from a process of its own.
+    void transferKeepsTargetWindowMode() {
+        transferApp(
+            [](const QString &path) {
+                // Replace the file behind this process's QSettings cache, as another one would.
+                const QString other = path + QStringLiteral(".other");
+                QVERIFY(QFile::copy(path, other));
+                const auto remove = qScopeGuard([&] { QFile::remove(other); });
+                RemoraConfig target = loadInstance(other, kTransferTarget);
+                setAppMode(target, kTransferApp, QStringLiteral("desktop"));
+                saveInstance(other, kTransferTarget, target);
+                QSaveFile file(path);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write(contents(other));
+                QVERIFY(file.commit());
+            },
+            [](const QString &path, const QStringList &log) {
+                const RemoraConfig target = loadInstance(path, kTransferTarget);
+                QCOMPARE(target.integration.appModes,
+                         QStringList{kTransferApp + QStringLiteral("=desktop")});
+                QCOMPARE(target.display.dpi.value_or(0), 320);
+                QVERIFY(log.filter(QStringLiteral("window-mode")).isEmpty());
+            });
+    }
+
+    // Profiles can be renamed or deleted meanwhile too, and the old name must not come back.
+    void transferLeavesDeletedTargetDeleted() {
+        transferApp(
+            [](const QString &path) { QVERIFY(deleteInstance(path, kTransferTarget)); },
+            [](const QString &path, const QStringList &) {
+                QVERIFY(listInstances(path).contains(kTransferSource));
+                QVERIFY(!listInstances(path).contains(kTransferTarget));
+            });
     }
 };
 

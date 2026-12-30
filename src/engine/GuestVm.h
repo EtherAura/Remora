@@ -16,7 +16,8 @@ namespace remora {
 // executable in guest/, QEMU in qemu/; per-user state under the generic data dir in
 // remora/guest: the two disks, the keys, known_hosts, the console log, state.json (ports, the
 // running QEMU's pid, the image it was provisioned from) and, while a start prepares and launches
-// the guest, start.lock, which keeps a second start out of all of them.
+// the guest or a reset throws its system away, start.lock, which keeps every other start and reset
+// out of all of them.
 //
 // REMORA_GUEST_IMAGE_DIR and REMORA_GUEST_QEMU point a development build elsewhere: the image
 // guest/build.sh produced, and a qemu-system-x86_64 (or a wrapper around one).
@@ -70,7 +71,8 @@ public:
     // for the same guest leaves at once.
     int watchSessionEnd(const LineSink &log);
     // Throw away the system overlay so the next start boots the shipped image fresh. The data
-    // disk — every image, container and Android /data — is untouched.
+    // disk — every image, container and Android /data — is untouched. It waits for a start under way,
+    // as a second start does, and stops the guest first; when either fails, nothing is changed.
     StepResult resetSystem(const LineSink &log);
     // `remora guest diagnose`: one plain-text file, diagnose.txt in stateDir(), with what a bug
     // report about a failed start needs — Remora's version, the OS and its build, each check a

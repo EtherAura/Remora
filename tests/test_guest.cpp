@@ -87,6 +87,7 @@ public:
         while (state_.load() == Listening && !d.hasExpired()) QThread::msleep(1);
     }
     std::function<void()> onConnect;  // on its thread, before the greeting; set before it listens
+    bool staysUp = false;  // a powerdown or quit is answered and ignored; set before it listens
     bool listening() const { return state_.load() == Listening; }
     QStringList commands() const {
         QMutexLocker l(&mu_);
@@ -121,8 +122,8 @@ protected:
                             commands_ << cmd;
                         }
                         s->write("{\"return\": {}}\r\n");
-                        off = off || cmd == QLatin1String("system_powerdown") ||
-                              cmd == QLatin1String("quit");
+                        off = off || (!staysUp && (cmd == QLatin1String("system_powerdown") ||
+                                                   cmd == QLatin1String("quit")));
                     }
                     s->flush();
                     if (off) close();
@@ -375,7 +376,8 @@ class TestGuest : public QObject {
     int qmpPort_ = 0, sshPort_ = 0, adbPort_ = 0;
 
     // A free block for this test, recorded where a previous start would have left it, so no test
-    // depends on the default ports being free on the machine running the suite.
+    // depends on the default ports being free on the machine running the suite. A QVERIFY that fails
+    // in a helper leaves only the helper, so every caller of this and of the seed helpers checks.
     void reserveBlock(qint64 pid = 0, const QString &accel = QString()) {
         qmpPort_ = freePort();
         sshPort_ = freePort();
@@ -403,6 +405,7 @@ class TestGuest : public QObject {
     // and QEMU's monitor answering on the recorded port.
     void seedRunningGuest(GuestSpawner &sp, qint64 pid, const QString &accel) {
         reserveBlock(pid, accel);
+        if (QTest::currentTestFailed()) return;
         for (const char *f : {"data.qcow2", "system-overlay.qcow2", "client", "client.pub"}) {
             QFile file(GuestVm::stateDir() + QLatin1Char('/') + QLatin1String(f));
             QVERIFY(file.open(QIODevice::WriteOnly));
@@ -450,6 +453,7 @@ private slots:
     void stoppedGuestReportsStoppedWithoutProbing() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         GuestVm vm(sp);
         const GuestVm::Status st = vm.status();
         QVERIFY(st.shipped);
@@ -467,6 +471,7 @@ private slots:
     void stoppedGuestStartsOnceAndWaitsForDocker() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         int asked = 0;
         sp.probe = [&asked](int) { return ++asked <= 2 ? kRefused : kDockerUp; };
         Log log;
@@ -502,6 +507,7 @@ private slots:
     void reopenedRunnerReusesTheRunningGuest() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         GuestVm::registerFromState();
         const auto h = managedHost(guestAlias());
         QVERIFY(h.has_value());
@@ -561,6 +567,7 @@ private slots:
         GuestSpawner sp;
         sp.console = kBootedConsole;
         seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kNoDaemon; };
         GuestVm vm(sp, 400);
         QVERIFY(!vm.isReady());
@@ -594,6 +601,7 @@ private slots:
     void hungSshProbeIsBoundedByTheBudget() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return ProcResult{124, {}, {}}; };
         const int budget = 600;
         QElapsedTimer t;
@@ -646,6 +654,7 @@ private slots:
         QFETCH(QString, expected);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.qemuOpensMonitor = false;
         sp.alive = {false};
         sp.qemuLogTail = qemuLog;
@@ -670,6 +679,7 @@ private slots:
     void guestThatStopsWhileBootingEndsTheWait() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: terminating on signal 15\n");
         sp.console = QStringLiteral("[    0.912345] EXT4-fs (vda): mounted filesystem\n");
@@ -696,6 +706,7 @@ private slots:
     void xsavePanicRetriesOnceWithXsaveDisabled() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
         sp.consoleAfterRetry = kBootedConsole;
         sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
@@ -725,6 +736,7 @@ private slots:
     void xsavePanicThatRecursFailsAfterOneRetry() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
         sp.probe = [](int) { return kRefused; };
         const StepResult r =
@@ -742,6 +754,7 @@ private slots:
     void xsavePanicUnderKvmIsNotRetried() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
         sp.probe = [](int) { return kRefused; };
         const StepResult r = GuestVm(sp, 300).ensureRunning(guestConfig(), {});
@@ -757,6 +770,7 @@ private slots:
     void whpxGuestThatNeverAnswersRetriesWithQemusInterruptController() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
         Log log;
         const StepResult r =
@@ -794,6 +808,7 @@ private slots:
         // A system reset forgets it, as an updated image does: the next start tries WHPX's own
         // controller again.
         GuestSpawner reset;
+        reset.alive = {false, true};  // the guest was powered off above, and its QEMU went with it
         QVERIFY(GuestVm(reset, 400).resetSystem({}).ok);
         QVERIFY(!stateJson().contains(QStringLiteral("qemuIrqchipFor")));
         const StepResult third =
@@ -809,6 +824,7 @@ private slots:
     void whpxGuestThatStopsWhileBootingRetriesWithQemusInterruptController() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
         sp.alive = {true, false, true};  // the start check, the first probe's, then the retry
         sp.onProbe = [&sp](int n) {
@@ -830,6 +846,7 @@ private slots:
     void whpxThatRefusesItsInterruptControllerRetriesWithQemus() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.qemuLogTail = QStringLiteral(
             "qemu-system-x86_64: WHPX: Failed to enable nested virtualization, hr=80070057\n"
             "qemu-system-x86_64: -accel whpx: failed to initialize whpx: Invalid argument\n");
@@ -852,6 +869,7 @@ private slots:
     void whpxGuestThatAnswersOnNeitherControllerFails() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         const StepResult r =
             GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
@@ -869,6 +887,7 @@ private slots:
     void whpxGuestWhoseDockerIsSlowIsNotRestarted() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kNoDaemon; };
         const StepResult r =
             GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
@@ -882,6 +901,7 @@ private slots:
     void runningWhpxGuestIsNotRestartedForItsInterruptController() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         const StepResult r =
             GuestVm(sp, 400).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
@@ -894,6 +914,7 @@ private slots:
     void kvmGuestThatNeverAnswersIsNotRetried() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         const StepResult r = GuestVm(sp, 400).ensureRunning(guestConfig(), {});
         QVERIFY(!r.ok);
@@ -920,6 +941,7 @@ private slots:
     void movedPortsAreWhereAReopenedRunnerLooks() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QTcpServer squatter;  // answers no QMP, so it is not mistaken for the guest
         QVERIFY(squatter.listen(QHostAddress::LocalHost, quint16(qmpPort_)));
         const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
@@ -950,6 +972,7 @@ private slots:
         // Each data row models its own platform, independent of the test runner's OS.
         sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         int asked = 0;
         sp.probe = [&asked](int) { return ++asked <= 2 ? kRefused : kDockerUp; };
         Log log;
@@ -978,6 +1001,7 @@ private slots:
         GuestSpawner sp;
         sp.os = LocalOs::Unix;
         seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r = GuestVm(sp).ensureRunning(guestConfig(), log.sink());
         QVERIFY2(r.ok, qPrintable(r.detail));
@@ -1033,6 +1057,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact(platform), HostFact(cpu)};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), log.sink());
         QVERIFY(!r.ok);
@@ -1078,6 +1103,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact(fact), HostFact(fact)};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r =
             GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
@@ -1112,6 +1138,7 @@ private slots:
         sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
         sp.virt = {HostFact::Off, HostFact::Off};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(accel), log.sink());
         QVERIFY2(r.ok, qPrintable(r.detail + QLatin1Char('\n') + r.stderrTail));
@@ -1127,6 +1154,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r = GuestVm(sp).ensureRunning(guestConfig(QStringLiteral("whpx")), log.sink());
         QVERIFY2(r.ok, qPrintable(r.detail));
@@ -1205,6 +1233,7 @@ private slots:
         sp.os = windows ? LocalOs::Windows : LocalOs::Unix;
         sp.virt = {HostFact(fact), HostFact(fact)};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const StepResult r = GuestVm(sp).writeDiagnostics();
         QVERIFY2(r.ok, qPrintable(r.detail));
         const QString text = diagnoseText();
@@ -1237,6 +1266,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact(cpu)};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(accel), {});
         QVERIFY(!r.ok);
         QCOMPARE(r.detail,
@@ -1257,6 +1287,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::On, HostFact::On};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.qemuOpensMonitor = false;
         sp.alive = {false};
         sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: No accelerator found!\n");
@@ -1303,6 +1334,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact(platform), HostFact(cpu)};
         reserveBlock(4242, accel);
+        if (QTest::currentTestFailed()) return;
         const StepResult r = GuestVm(sp).writeDiagnostics();
         QVERIFY2(r.ok, qPrintable(r.detail));
         QCOMPARE(diagnoseLines(QStringLiteral("Hypervisor Platform on")), QStringList{platformSays});
@@ -1332,6 +1364,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact(platform), HostFact(cpu)};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const auto tcgStart = [&sp] {
             return GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("tcg")), {});
         };
@@ -1358,6 +1391,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(QStringLiteral("tcg")), {}).ok);
         QCOMPARE(GuestVm(sp).status().failedStep, QStringLiteral("SSH reachable"));
@@ -1382,6 +1416,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const StepResult tcg =
             GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("tcg")), {});
         QVERIFY2(tcg.ok, qPrintable(tcg.detail + QLatin1Char('\n') + tcg.stderrTail));
@@ -1402,6 +1437,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::On, HostFact::On};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const StepResult whpx =
             GuestVm(sp, 30000).ensureRunning(guestConfig(QStringLiteral("whpx")), {});
         QVERIFY2(whpx.ok, qPrintable(whpx.detail + QLatin1Char('\n') + whpx.stderrTail));
@@ -1425,6 +1461,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.hasSsh = false;
         QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
         QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("whpx"));
@@ -1481,6 +1518,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         reserveBlock(4242, QStringLiteral("tcg"));
+        if (QTest::currentTestFailed()) return;
         writeFile(GuestVm::stateDir() + QStringLiteral("/last-start-failure.json"), record);
         QVERIFY(GuestVm(sp).writeDiagnostics().ok);
         QCOMPARE(hypervisorLines(), bothOff(says));
@@ -1508,6 +1546,7 @@ private slots:
         GuestSpawner sp;
         sp.os = LocalOs::Windows;
         reserveBlock(4242, QStringLiteral("tcg"));
+        if (QTest::currentTestFailed()) return;
         QTemporaryDir empty;
         QVERIFY(empty.isValid());
         if (step == QLatin1String("OpenSSH Client present")) sp.hasSsh = false;
@@ -1539,6 +1578,7 @@ private slots:
         GuestSpawner sp;
         sp.os = LocalOs::Unix;
         reserveBlock(4242, QStringLiteral("tcg"));
+        if (QTest::currentTestFailed()) return;
         sp.qemuSpawns = false;
         QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
         QCOMPARE(failureJson().value(QStringLiteral("accel")).toString(), QStringLiteral("kvm"));
@@ -1561,6 +1601,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.virt = {HostFact::Off, HostFact::Off};
         seedRunningGuest(sp, 7331, QStringLiteral("tcg"));
+        if (QTest::currentTestFailed()) return;
         sp.hasSsh = hasSsh;
         sp.probe = [](int) { return kRefused; };
         QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(QStringLiteral("auto")), {}).ok);
@@ -1578,6 +1619,7 @@ private slots:
         GuestSpawner sp;
         sp.os = LocalOs::Windows;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.qemuOpensMonitor = false;
         sp.alive = {false};
         sp.qemuLogTail = QStringLiteral("qemu-system-x86_64: No accelerator found!\n");
@@ -1625,6 +1667,7 @@ private slots:
         qputenv("REMORA_GUEST_IMAGE_DIR", dir.toLocal8Bit());
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         Log log;
         const StepResult r = GuestVm(sp, 5000).ensureRunning(guestConfig(), log.sink());
         QVERIFY(!r.ok);
@@ -1661,6 +1704,7 @@ private slots:
         QFETCH(QString, step);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [rc, err](int) { return ProcResult{rc, {}, err}; };
         Log log;
         const int budget = 300;
@@ -1687,6 +1731,7 @@ private slots:
         sp.os = LocalOs::Windows;
         sp.hasSsh = false;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QTemporaryDir empty;
         QVERIFY(empty.isValid());
         qputenv("REMORA_GUEST_IMAGE_DIR", empty.path().toLocal8Bit());
@@ -1724,6 +1769,7 @@ private slots:
         GuestSpawner sp;
         sp.os = LocalOs::Windows;
         reserveBlock(4242, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         QStringList qemu, console;
         for (int i = 1; i <= 50; ++i) qemu << QStringLiteral("qemu line %1").arg(i);
         qemu << QStringLiteral("qemu-system-x86_64: -accel whpx: No accelerator found");
@@ -1759,6 +1805,7 @@ private slots:
     void diagnoseLeavesARunningGuestRunning() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         const StepResult r = GuestVm(sp).writeDiagnostics();
         QVERIFY2(r.ok, qPrintable(r.detail));
         const QString text = diagnoseText();
@@ -1781,6 +1828,7 @@ private slots:
     void diagnoseNamesAnSshFailure() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         QVERIFY(GuestVm(sp).writeDiagnostics().ok);
         const QString text = diagnoseText();
@@ -1793,6 +1841,7 @@ private slots:
     void diagnoseThatCannotWriteFails() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const QString out = GuestVm::stateDir() + QStringLiteral("/diagnose.txt");
         QVERIFY(QDir().mkpath(out));
         const StepResult r = GuestVm(sp).writeDiagnostics();
@@ -1802,6 +1851,7 @@ private slots:
     void diagnoseReplacesASymlinkWithoutFollowingIt() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QTemporaryDir elsewhere;
         QVERIFY(elsewhere.isValid());
         const QString target = elsewhere.filePath(QStringLiteral("victim"));
@@ -1821,6 +1871,7 @@ private slots:
     void failedStartIsRecordedForStatus() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QCOMPARE(GuestVm(sp).status().failedStep, QString());
         sp.qemuOpensMonitor = false;
         sp.alive = {false};
@@ -1834,6 +1885,7 @@ private slots:
     void sshTimeLimitIsRecordedForStatus() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [](int) { return kRefused; };
         QVERIFY(!GuestVm(sp, 300).ensureRunning(guestConfig(), {}).ok);
         const GuestVm::Status st = GuestVm(sp).status();
@@ -1875,6 +1927,7 @@ private slots:
         QFETCH(QStringList, removed);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.hangsProvision = [&](const QStringList &argv) {
             return argv.value(0) == tool && argv.contains(argMarker);
         };
@@ -1911,6 +1964,7 @@ private slots:
     void failedProvisioningIsNotCalledATimeLimit() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.hangsProvision = [](const QStringList &argv) {
             return argv.value(0) == kQemuImg && argv.contains(QStringLiteral("256G"));
         };
@@ -1956,6 +2010,7 @@ private slots:
         QFETCH(QStringList, outputs);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.hangsProvision = [&](const QStringList &argv) {
             return argv.value(0) == tool && argv.contains(argMarker);
         };
@@ -1983,6 +2038,7 @@ private slots:
     void failedProvisioningKeepsWhatWasThere() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const QStringList kept{QStringLiteral("data.qcow2"), QStringLiteral("client"),
                                QStringLiteral("client.pub"), QStringLiteral("ssh_host_ed25519_key"),
                                QStringLiteral("ssh_host_ed25519_key.pub")};
@@ -2013,6 +2069,7 @@ private slots:
         SKIP_ON_WINDOWS("QFile::link makes a shortcut file on Windows, not a symbolic link");
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QTemporaryDir drive;
         QVERIFY(drive.isValid());
         const QString mount = drive.filePath(QStringLiteral("mount"));
@@ -2046,6 +2103,7 @@ private slots:
         {
             GuestSpawner sp;
             reserveBlock();
+            if (QTest::currentTestFailed()) return;
             sp.qemuOpensMonitor = false;
             sp.alive = {false};
             QVERIFY(!GuestVm(sp, 5000).ensureRunning(guestConfig(), {}).ok);
@@ -2053,6 +2111,7 @@ private slots:
         }
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const StepResult r = GuestVm(sp, 30000).ensureRunning(guestConfig(), {});
         QVERIFY2(r.ok, qPrintable(r.detail));
         const GuestVm::Status st = GuestVm(sp).status();
@@ -2067,6 +2126,7 @@ private slots:
     void recordedFailureReadsOnlyWhatItShould() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const QString rec = GuestVm::stateDir() + QStringLiteral("/last-start-failure.json");
         writeFile(rec, QStringLiteral("{\"step\": \"\", \"reason\": \"x\"}"));
         QCOMPARE(GuestVm(sp).status().failedStep, QString());
@@ -2098,6 +2158,7 @@ private slots:
         QCOMPARE(GuestVm(sp).status().failedStep, QString());
         GuestSpawner again;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         again.qemuOpensMonitor = false;
         again.alive = {false};
         QVERIFY(!GuestVm(again, 5000).ensureRunning(guestConfig(), {}).ok);
@@ -2112,6 +2173,7 @@ private slots:
     // while the first is making the first key, and waits: one set of keys and disks, one QEMU.
     void twoStartsAtOnceMakeOneGuest() {
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         GuestSpawner first, second;
         QSemaphore secondWaitsOrIsDone;
         Log secondLog;
@@ -2160,6 +2222,7 @@ private slots:
         QFETCH(bool, monitorAnswers);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QLockFile holder(lockPath());
         QVERIFY(holder.tryLock(0));
         std::unique_ptr<FakeQmp> monitor;
@@ -2170,11 +2233,16 @@ private slots:
             if (!text.contains(kUnderWay) || ++waits != 1) return;
             for (const QString &f : guestFiles()) writeFile(statePath(f), QStringLiteral("first's ") + f);
             reserveBlock(7331, QStringLiteral("tcg"));
+            if (QTest::currentTestFailed()) {
+                holder.unlock();  // or the start below waits out its whole limit
+                return;
+            }
             monitor = std::make_unique<FakeQmp>(qmpPort_);
             if (monitorAnswers) QVERIFY(monitor->startListening());
             holder.unlock();
         };
         const StepResult r = GuestVm(sp, 30000, 60000).ensureRunning(guestConfig(), sink);
+        if (QTest::currentTestFailed()) return;
         QVERIFY2(r.ok, qPrintable(r.detail));
         QCOMPARE(r.detail, QStringLiteral("guest running (tcg)"));
         QCOMPARE(waits, 1);
@@ -2208,6 +2276,7 @@ private slots:
         QFETCH(int, commands);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QLockFile holder(lockPath());
         QVERIFY(holder.tryLock(0));
         const LineSink sink = [&](const QString &, const QString &text) {
@@ -2236,6 +2305,7 @@ private slots:
         QFETCH(bool, provisioned);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         if (provisioned)
             for (const QString &f : guestFiles()) writeFile(statePath(f), QStringLiteral("kept ") + f);
         QLockFile holder(lockPath());
@@ -2267,6 +2337,7 @@ private slots:
     void startHoldsTheLockOnlyWhileItPreparesAndLaunches() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         const auto held = [] {
             QLockFile l(lockPath());
             l.setStaleLockTime(0);
@@ -2295,6 +2366,7 @@ private slots:
     void nextStartDoesNotWait() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.hangsProvision = [](const QStringList &argv) {
             return argv.value(0) == kQemuImg && argv.contains(QStringLiteral("256G"));
         };
@@ -2323,6 +2395,7 @@ private slots:
         QFETCH(bool, exitsAtOnce);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         if (exitsAtOnce) {
             sp.qemuLogTail = QStringLiteral("-accel whpx: failed to initialize whpx: Invalid argument\n");
             sp.qemuOpensMonitor = false;
@@ -2345,6 +2418,7 @@ private slots:
     void runningGuestNeedsNoLock() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
         QLockFile holder(lockPath());
         QVERIFY(holder.tryLock(0));
         Log log;
@@ -2358,6 +2432,7 @@ private slots:
     void joinedGuestIsTheOneThatAnswered() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         FakeQmp monitor(qmpPort_);
         monitor.onConnect = [] { recordPid(7331, QStringLiteral("tcg")); };
         QVERIFY(monitor.startListening());
@@ -2386,6 +2461,7 @@ private slots:
         QFETCH(int, started);
         GuestSpawner sp;
         reserveBlock(7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
         if (old) QVERIFY(age(statePath(QStringLiteral("state.json")), 3600));
         sp.alive = {alive, true};
         std::unique_ptr<FakeQmp> monitor;
@@ -2407,6 +2483,7 @@ private slots:
     void retryDoesNotStopTheGuestThatReplacedItsOwn() {
         GuestSpawner sp;
         seedRunningGuest(sp, 7331, QStringLiteral("whpx"));
+        if (QTest::currentTestFailed()) return;
         sp.console = fixture(QStringLiteral("guest_console_xsave_panic.txt"));
         sp.writeConsole();
         int asked = 0;
@@ -2430,6 +2507,7 @@ private slots:
     void lateStateGoesOnlyToItsOwnGuest() {
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         sp.probe = [&sp](int) { return sp.qemuStarts.size() >= 2 ? kDockerUp : kRefused; };
         sp.onProbe = [&](int) {
             if (sp.qemuStarts.size() == 2) recordPid(8442);
@@ -2455,11 +2533,15 @@ private slots:
         QFETCH(QString, inTheWay);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QTemporaryDir elsewhere;
         QVERIFY(elsewhere.isValid());
         const QString target = elsewhere.filePath(QStringLiteral("victim"));
+        // Empty when the folder is not there; setting that would lock one made further down.
         const QFile::Permissions was = QFile::permissions(GuestVm::stateDir());
-        const auto restore = qScopeGuard([&] { QFile::setPermissions(GuestVm::stateDir(), was); });
+        const auto restore = qScopeGuard([&] {
+            if (was) QFile::setPermissions(GuestVm::stateDir(), was);
+        });
         if (inTheWay == QLatin1String("folder")) QVERIFY(QDir().mkpath(lockPath()));
         if (inTheWay == QLatin1String("link")) writeFile(target, QStringLiteral("untouched"));
         if (inTheWay == QLatin1String("link") || inTheWay == QLatin1String("dangling"))
@@ -2503,6 +2585,7 @@ private slots:
         QFETCH(QByteArray, body);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         {
             QFile f(lockPath());
             QVERIFY(f.open(QIODevice::WriteOnly));
@@ -2525,6 +2608,7 @@ private slots:
         QFETCH(bool, old);
         GuestSpawner sp;
         reserveBlock();
+        if (QTest::currentTestFailed()) return;
         QLockFile holder(lockPath());
         holder.setStaleLockTime(0);
         if (old) {
@@ -2542,6 +2626,340 @@ private slots:
                  qPrintable(r.detail));
         QVERIFY(sp.calls.isEmpty());
         QVERIFY(QFileInfo::exists(lockPath()));
+    }
+
+    // `remora guest reset-system` beside a start that is still preparing the guest: nothing is
+    // touched while the start has the lock, and once it let go without a guest the reset does its
+    // work.
+    void resetWaitsForTheStartUnderWay() {
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        sp.alive = {false};
+        QLockFile holder(lockPath());
+        QVERIFY(holder.tryLock(0));
+        const QMap<QString, QByteArray> before = stateFiles();
+        int polls = 0, changed = 0;
+        sp.onWait = [&](int) {
+            if (!holder.isLocked()) return;
+            if (stateFiles() != before) ++changed;
+            if (++polls == 3) holder.unlock();
+        };
+        Log log;
+        const StepResult r = GuestVm(sp, 0, 60000).resetSystem(log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(polls, 3);
+        QCOMPARE(changed, 0);
+        QCOMPARE(log.lines.filter(kUnderWay).size(), 1);
+        QCOMPARE(resetFault(), QString());
+    }
+
+    // The same with a real start, met while it makes the first key: the reset waits, then powers
+    // down the guest that start launched before its disk goes.
+    void resetBesideAStartStopsTheGuestItLaunched() {
+        reserveBlock();
+        if (QTest::currentTestFailed()) return;
+        GuestSpawner starting, resetting;
+        QSemaphore resetWaitsOrIsDone;
+        StepResult started, reset;
+        const std::unique_ptr<QThread> other(QThread::create([&] {
+            reset = GuestVm(resetting, 0, 60000)
+                        .resetSystem([&](const QString &, const QString &text) {
+                            if (text.contains(kUnderWay)) resetWaitsOrIsDone.release();
+                        });
+            resetWaitsOrIsDone.release();
+        }));
+        bool met = false;
+        starting.hangsProvision = [&](const QStringList &) {
+            if (!met) {
+                other->start();
+                met = resetWaitsOrIsDone.tryAcquire(1, 60000);
+            }
+            return false;
+        };
+        started = GuestVm(starting, 30000, 60000).ensureRunning(guestConfig(), {});
+        QVERIFY(other->wait(120000));
+        QVERIFY(met);
+        QVERIFY2(started.ok, qPrintable(started.detail));
+        QVERIFY2(reset.ok, qPrintable(reset.detail));
+        QCOMPARE(starting.qemuStarts.size(), 1);
+        QVERIFY(starting.monitorCommands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(!starting.monitors.back()->listening());
+        QVERIFY(!QFileInfo::exists(statePath(QStringLiteral("system-overlay.qcow2"))));
+        QVERIFY(QFileInfo::exists(statePath(QStringLiteral("data.qcow2"))));
+        QCOMPARE(stateJson().value(QStringLiteral("imageSha")).toString(), QString());
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // The start never lets go: the reset gives up on the same limit as a second start, says whose
+    // start it was, and leaves every file and a running guest alone.
+    void resetWaitForAStartHasALimit_data() {
+        QTest::addColumn<bool>("running");
+        QTest::newRow("no guest yet") << false;
+        QTest::newRow("its guest answers already") << true;
+    }
+    void resetWaitForAStartHasALimit() {
+        QFETCH(bool, running);
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        FakeQmp monitor(qmpPort_);
+        if (running) QVERIFY(monitor.startListening());
+        QLockFile holder(lockPath());
+        holder.setStaleLockTime(0);
+        QVERIFY(holder.tryLock(0));
+        const QMap<QString, QByteArray> before = stateFiles();
+        Log log;
+        const StepResult r = GuestVm(sp, 0, 300).resetSystem(log.sink());
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest system not reset: another start of Remora's Linux "
+                                          "guest is still running (process %1)")
+                               .arg(QCoreApplication::applicationPid()));
+        QCOMPARE(log.lines.filter(kUnderWay).size(), 1);
+        QCOMPARE(stateFiles(), before);
+        QCOMPARE(monitor.listening(), running);
+        QVERIFY(!monitor.commands().contains(QStringLiteral("system_powerdown")));
+        QLockFile again(lockPath());
+        again.setStaleLockTime(0);
+        QVERIFY(!again.tryLock(0));  // still the holder's
+    }
+
+    // A start let go of the lock with its QEMU alive and the monitor not open yet. That is a running
+    // guest: it is waited for and told to power down, and its disk goes only after that.
+    void resetStopsAGuestWhoseMonitorOpensLate() {
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        FakeQmp monitor(qmpPort_);
+        int polls = 0, stopping = 0, diskGone = 0;
+        sp.onWait = [&](int ms) {
+            if (!QFileInfo::exists(statePath(QStringLiteral("system-overlay.qcow2")))) ++diskGone;
+            if (ms == 1000) ++stopping;
+            if (ms == 500 && ++polls == 3) QVERIFY(monitor.startListening());
+        };
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(polls, 3);
+        QVERIFY(monitor.commands().contains(QStringLiteral("system_powerdown")));
+        QVERIFY(!monitor.listening());
+        QVERIFY(stopping >= 1);
+        QCOMPARE(diskGone, 0);
+        QCOMPARE(resetFault(), QString());
+    }
+
+    // The same QEMU, and its monitor never opens: nobody can stop it, so its disk stays. That holds
+    // too when the wait carries state.json past the age at which its pid is no longer asked about.
+    void resetLeavesAQemuThatNeverAnswers_data() {
+        QTest::addColumn<bool>("growsOld");
+        QTest::newRow("launched just now") << false;
+        QTest::newRow("launched almost a minute ago") << true;
+    }
+    void resetLeavesAQemuThatNeverAnswers() {
+        QFETCH(bool, growsOld);
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        const QMap<QString, QByteArray> before = stateFiles();
+        int polls = 0;
+        sp.onWait = [&](int) {
+            if (++polls == 3 && growsOld) QVERIFY(age(statePath(QStringLiteral("state.json")), 3600));
+        };
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest system not reset: the guest's QEMU (pid 7331) is "
+                                          "running but does not answer, so it cannot be stopped"));
+        QCOMPARE(polls, 20);
+        QCOMPARE(stateFiles(), before);
+    }
+
+    // A guest that answers and ignores both the power button and the quit.
+    void resetOfAGuestThatWillNotStopChangesNothing() {
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        FakeQmp monitor(qmpPort_);
+        monitor.staysUp = true;
+        QVERIFY(monitor.startListening());
+        const QMap<QString, QByteArray> before = stateFiles();
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("the guest's QEMU (pid 7331) would not stop"));
+        QVERIFY(monitor.commands().contains(QStringLiteral("quit")));
+        QCOMPARE(stateFiles(), before);
+    }
+
+    // What only looks like such a QEMU holds a reset up no longer than it takes to tell.
+    void resetDoesNotWaitForAQemuThatIsGone_data() {
+        QTest::addColumn<QList<bool>>("alive");
+        QTest::addColumn<bool>("old");
+        QTest::addColumn<int>("waits");
+        QTest::newRow("stopped") << QList<bool>{false} << false << 0;
+        QTest::newRow("exits while it is waited for") << QList<bool>{true, true, false} << false << 2;
+        QTest::newRow("an old pid somebody else has now") << QList<bool>{true} << true << 0;
+    }
+    void resetDoesNotWaitForAQemuThatIsGone() {
+        QFETCH(QList<bool>, alive);
+        QFETCH(bool, old);
+        QFETCH(int, waits);
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        if (old) QVERIFY(age(statePath(QStringLiteral("state.json")), 3600));
+        sp.alive = alive;
+        int polls = 0;
+        sp.onWait = [&](int) { ++polls; };
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(polls, waits);
+        QCOMPARE(resetFault(), QString());
+
+        // The reset wrote state.json just now, with that pid in it. A second one is not fooled.
+        sp.alive = {true};
+        polls = 0;
+        const StepResult second = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY2(second.ok, qPrintable(second.detail));
+        QCOMPARE(polls, 0);
+        QCOMPARE(resetFault(), QString());
+    }
+
+    // No state directory: there is nothing to reset, and none of a guest's files is made up.
+    void resetWithoutAStateDirectory() {
+        {
+            // With no state.json the default port is asked. A guest somebody really runs there is
+            // not this test's to stop.
+            QTcpServer defaultPort;
+            if (!defaultPort.listen(QHostAddress::LocalHost, 47021))
+                QSKIP("the guest's default control port is in use on this machine");
+        }
+        QVERIFY(!QFileInfo::exists(GuestVm::stateDir()));
+        GuestSpawner sp;
+        Log log;
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem(log.sink());
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QVERIFY2(stateFiles().isEmpty(), qPrintable(stateFiles().keys().join(QLatin1Char(' '))));
+        QVERIFY(log.lines.isEmpty());
+        QVERIFY(sp.calls.isEmpty());
+    }
+
+    // A file where the state directory belongs is not one that was reset.
+    void resetWithAFileForAStateDirectory() {
+        const QString dir = GuestVm::stateDir();
+        QVERIFY(QDir().mkpath(QFileInfo(dir).path()));
+        writeFile(dir, QStringLiteral("not a folder"));
+        const auto remove = qScopeGuard([&dir] { QFile::remove(dir); });
+        GuestSpawner sp;
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("guest system not reset: cannot create ") + dir);
+        QCOMPARE(readFile(dir), QByteArray("not a folder"));
+    }
+
+    // A state directory that was moved to another drive, with a link left in its place.
+    void resetFollowsALinkedStateDirectory() {
+        SKIP_ON_WINDOWS("QFile::link makes a shortcut file on Windows, not a symbolic link");
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        sp.alive = {false};
+        const QString moved = GuestVm::stateDir() + QStringLiteral("-moved");
+        const auto restore = qScopeGuard([&moved] {
+            if (QFileInfo(GuestVm::stateDir()).isSymLink()) QFile::remove(GuestVm::stateDir());
+            QDir(moved).removeRecursively();
+        });
+        QVERIFY(QDir().rename(GuestVm::stateDir(), moved));
+        QVERIFY(QFile::link(moved, GuestVm::stateDir()));
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY2(r.ok, qPrintable(r.detail));
+        QCOMPARE(resetFault(), QString());
+        QVERIFY(QFileInfo(GuestVm::stateDir()).isSymLink());
+        QVERIFY(!QFileInfo::exists(moved + QStringLiteral("/system-overlay.qcow2")));
+    }
+
+    // The old disk cannot be removed, as on Windows while QEMU still has it open; a folder stands in
+    // for that here. The reset tries again for a while, and does not claim what did not happen.
+    void resetNeedsTheOldDiskGone_data() {
+        QTest::addColumn<bool>("comesFree");
+        QTest::newRow("let go of a little later") << true;
+        QTest::newRow("never let go of") << false;
+    }
+    void resetNeedsTheOldDiskGone() {
+        QFETCH(bool, comesFree);
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        sp.alive = {false};
+        const QString overlay = statePath(QStringLiteral("system-overlay.qcow2"));
+        QVERIFY(QFile::remove(overlay));
+        QVERIFY(QDir().mkpath(overlay));
+        const QMap<QString, QByteArray> before = stateFiles();
+        int polls = 0;
+        sp.onWait = [&](int) {
+            if (++polls != 3 || !comesFree) return;
+            QVERIFY(QDir().rmdir(overlay));
+            writeFile(overlay, QStringLiteral("free"));
+        };
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QCOMPARE(r.ok, comesFree);
+        QCOMPARE(polls, comesFree ? 3 : 20);
+        if (comesFree) {
+            QCOMPARE(resetFault(), QString());
+            return;
+        }
+        QCOMPARE(r.detail, QStringLiteral("guest system not reset: cannot remove ") +
+                               QDir::toNativeSeparators(overlay));
+        QCOMPARE(stateFiles(), before);
+    }
+
+    // state.json cannot be written, so what it says of the old system disk stands.
+    void resetThatCannotSaveTheStateSaysSo() {
+        GuestSpawner sp;
+        for (const QString &f : guestFiles()) {
+            QVERIFY(QDir().mkpath(GuestVm::stateDir()));
+            writeFile(statePath(f), QStringLiteral("kept ") + f);
+        }
+        {
+            QTcpServer defaultPort;  // as in resetWithoutAStateDirectory
+            if (!defaultPort.listen(QHostAddress::LocalHost, 47021))
+                QSKIP("the guest's default control port is in use on this machine");
+        }
+        QVERIFY(QDir().mkpath(statePath(QStringLiteral("state.json"))));
+        const StepResult r = GuestVm(sp, 0, 100).resetSystem({});
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("the guest's system disk was removed, but its state could "
+                                          "not be saved in %1")
+                               .arg(QDir::toNativeSeparators(GuestVm::stateDir())));
+        QCOMPARE(readFile(statePath(QStringLiteral("data.qcow2"))), QByteArray("kept data.qcow2"));
+        QVERIFY(!QFileInfo::exists(lockPath()));
+    }
+
+    // A lock left by a start that died does not hold a reset up, and one that cannot be made is said
+    // at once.
+    void resetAndALockNoStartHolds_data() {
+        QTest::addColumn<bool>("folder");
+        QTest::newRow("its process is gone") << false;
+        QTest::newRow("a folder in its place") << true;
+    }
+    void resetAndALockNoStartHolds() {
+        QFETCH(bool, folder);
+        GuestSpawner sp;
+        seedStoppedGuest();
+        if (QTest::currentTestFailed()) return;
+        sp.alive = {false};
+        if (folder) QVERIFY(QDir().mkpath(lockPath()));
+        else writeFile(lockPath(), QStringLiteral("2147483000\nremora\n\n"));
+        const QMap<QString, QByteArray> before = stateFiles();
+        Log log;
+        const StepResult r = GuestVm(sp, 0, 60000).resetSystem(log.sink());
+        QCOMPARE(r.ok, !folder);
+        QVERIFY(!log.says(kUnderWay));
+        if (!folder) {
+            QCOMPARE(resetFault(), QString());
+            return;
+        }
+        QCOMPARE(r.detail, QStringLiteral("guest system not reset: cannot make the lock file %1: a "
+                                          "folder or a link is in its place")
+                               .arg(QDir::toNativeSeparators(lockPath())));
+        QCOMPARE(stateFiles(), before);
     }
 
     // The Runners tab's chip for the guest's row.
@@ -2676,6 +3094,29 @@ private:
                 QStringLiteral("ssh_host_ed25519_key"),
                 QStringLiteral("ssh_host_ed25519_key.pub"),
                 QStringLiteral("known_hosts")};
+    }
+    // A provisioned guest whose monitor does not answer, recorded a moment ago as pid 7331.
+    void seedStoppedGuest() {
+        reserveBlock(7331, QStringLiteral("kvm"));
+        if (QTest::currentTestFailed()) return;
+        for (const QString &f : guestFiles()) writeFile(statePath(f), QStringLiteral("kept ") + f);
+    }
+    // What a reset of that guest left undone or did too much of; empty when it is as it should be.
+    QString resetFault() const {
+        for (const QString &f : guestFiles()) {
+            const bool overlay = f == QLatin1String("system-overlay.qcow2");
+            if (overlay && QFileInfo::exists(statePath(f))) return f + QStringLiteral(" is still there");
+            if (!overlay && readFile(statePath(f)) != (QStringLiteral("kept ") + f).toUtf8())
+                return f + QStringLiteral(" was touched");
+        }
+        const QJsonObject s = stateJson();
+        if (!s.value(QStringLiteral("imageSha")).toString().isEmpty())
+            return QStringLiteral("state.json still names the image");
+        if (s.value(QStringLiteral("qmpPort")).toInt() != qmpPort_ ||
+            s.value(QStringLiteral("sshPort")).toInt() != sshPort_ ||
+            s.value(QStringLiteral("adbLocalFirst")).toInt() != adbPort_)
+            return QStringLiteral("state.json has other ports");
+        return QFileInfo::exists(lockPath()) ? QStringLiteral("start.lock is still there") : QString();
     }
     // Everything in the state directory, by name. A held lock's file has a name and no contents:
     // Windows need not let another handle read it.

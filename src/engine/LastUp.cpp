@@ -18,8 +18,8 @@ constexpr qint64 kMaxRecordBytes = 256;
 
 const QStringList &upStepNames() {
     // In the order a run meets them: the refusal before anything runs, Remora's own Linux guest,
-    // the two overlays, then the deploy chain both deployers share. A reconnect runs three of its
-    // steps (phantom-kbd, shared-inputs, connect) and nothing else.
+    // the two overlays, then the deploy chain both deployers share. A reconnect runs a step of its
+    // own, wake, then three of that chain's (phantom-kbd, shared-inputs, connect) and nothing else.
     static const QStringList names{
         QStringLiteral("conflict"),      QStringLiteral("guest"),
         QStringLiteral("play-overlay"),  QStringLiteral("addon-overlay"),
@@ -28,8 +28,9 @@ const QStringList &upStepNames() {
         QStringLiteral("spoof-arm"),     QStringLiteral("boot-wait"),
         QStringLiteral("netfix"),        QStringLiteral("ashmem-node"),
         QStringLiteral("camera-nodes"),  QStringLiteral("audio-nodes"),
-        QStringLiteral("phantom-kbd"),   QStringLiteral("shared-inputs"),
-        QStringLiteral("play-spoof"),    QStringLiteral("connect")};
+        QStringLiteral("wake"),          QStringLiteral("phantom-kbd"),
+        QStringLiteral("shared-inputs"), QStringLiteral("play-spoof"),
+        QStringLiteral("connect")};
     return names;
 }
 

@@ -61,6 +61,31 @@ const Spec *specFor(const QString &feature) {
     return nullptr;
 }
 
+StepResult failedFetch(const AddonPayload &p, const QString &root, const ProcResult &r,
+                       const QString &host = {}) {
+    QString detail = QStringLiteral("could not fetch the %1 payload for %2").arg(p.name, p.feature);
+    if (!host.isEmpty()) detail += QStringLiteral(" on ") + host;
+
+    // Even a truncated last file gives locateAddonPayload every name it looks for.
+    const Spec *s = specFor(p.feature);
+    if (!s || root.isEmpty()) return StepResult::fail(detail, r.stderrTail);
+    for (const QString &key : s->keys) {
+        QString path = root + QLatin1Char('/') + s->name;
+        // A link below the chosen root could send cleanup into another payload.
+        bool linked = false;
+        for (const QString &part : key.split(QLatin1Char('/'))) {
+            const QFileInfo dir(path);
+            linked = linked || dir.isSymLink() || dir.isJunction();
+            path += QLatin1Char('/') + part;
+        }
+        const QFileInfo file(path);
+        if (!file.exists() && !file.isSymLink()) continue;
+        if (linked || file.isDir() || !QFile::remove(path))
+            detail += QStringLiteral("\ncould not remove %1").arg(path);
+    }
+    return StepResult::fail(detail, r.stderrTail);
+}
+
 // Remora's own files (or whole directories) each add-on stages beside its payload. In the
 // fingerprint, so a change to how the layer is made rebuilds it, as a change to the payload does.
 // The Play spoof stack's are the vendored zygisk_pif tree its payload is laid under, and nb_sigfix,
@@ -294,10 +319,7 @@ StepResult ensureAddonOverlay(Spawner &sp, RemoraConfig &cfg, Backend backend,
                 QDir().mkpath(root);
                 fr = scratch.copy(d + QStringLiteral("/fetched/") + p.name, root, false);
             }
-            if (fr.rc != 0)
-                return StepResult::fail(QStringLiteral("could not fetch the %1 payload for %2 on %3")
-                                            .arg(p.name, f, host),
-                                        fr.stderrTail);
+            if (fr.rc != 0) return failedFetch(p, root, fr, host);
             p = locateAddonPayload(f, paths);
         } else if (p.dir.isEmpty() && p.fetchable && !paths.payloadRoots.isEmpty()) {
             if (log) log(QStringLiteral("stdout"),
@@ -305,10 +327,7 @@ StepResult ensureAddonOverlay(Spawner &sp, RemoraConfig &cfg, Backend backend,
             const ProcResult fr =
                 sp.run({QStringLiteral("sh"), paths.vendorDir + QStringLiteral("/fetch-payloads.sh"), p.name},
                        {{QStringLiteral("REMORA_PAYLOAD_DIR"), paths.payloadRoots.first()}}, log);
-            if (fr.rc != 0)
-                return StepResult::fail(QStringLiteral("could not fetch the %1 payload for %2")
-                                            .arg(p.name, f),
-                                        fr.stderrTail);
+            if (fr.rc != 0) return failedFetch(p, paths.payloadRoots.first(), fr);
             p = locateAddonPayload(f, paths);
         }
         if (p.dir.isEmpty())

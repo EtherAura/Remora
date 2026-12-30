@@ -87,7 +87,8 @@ QStringList serviceUnitNames(const QString &profile);
 // collide: "a b" and "a-b" share units, and profile "updater-x" is x's watcher).
 QString serviceRemovalRefusal(const QString &name, const QStringList &knownProfiles);
 
-// The systemctl call behind removal, injected so the store suite runs it against a fake manager.
+// The systemctl call behind installation and removal, injected so the store suite runs both
+// against a fake manager.
 struct UnitCommandResult {
     int rc = 0;
     QString out;
@@ -116,6 +117,21 @@ inline constexpr int kNoServiceManagerRc = 127;
 UnitRemovalResult removeServiceUnits(const QString &unitDir, const QString &profile,
                                      const UnitCommandRunner &run);
 
+struct UnitInstallResult {
+    bool ok = false;        // every unit was written, loaded and enabled
+    QString refusal;        // set when nothing was attempted, because of the profile's name
+    QStringList installed;  // unit names whose file was written AND whose enable succeeded
+    QStringList errors;     // one line per unit or step that failed
+};
+// Write the profile's three units into unitDir, daemon-reload once, then enable each. `program` is
+// the absolute path the units run. Refused before anything is touched: a name removal would refuse
+// too, that is one too long for a unit file, or one that shares a unit name with a DIFFERENT
+// profile in knownProfiles. A unit that could not be written in full is not enabled, and the others
+// still are. Without a successful reload nothing is enabled, since systemd has not read the files.
+UnitInstallResult installServiceUnits(const QString &unitDir, const QString &profile,
+                                      const QStringList &knownProfiles, const QString &program,
+                                      const UnitCommandRunner &run);
+
 struct ProfileDeletionResult {
     bool deleted = false;  // true only after the section removal was saved
     QString error;  // empty on success, otherwise includes any paths already removed
@@ -127,5 +143,19 @@ struct ProfileDeletionResult {
 ProfileDeletionResult deleteProfileAndServices(
     const QString &path, const QString &unitDir, const QString &profile,
     const UnitCommandRunner &run, const std::function<void(const QString &)> &beforeSectionDelete);
+
+struct ProfileServicesRenameResult {
+    bool renamed = false;  // true only after the new name was saved
+    QString error;  // empty on success, otherwise includes any paths already removed
+    UnitRemovalResult units;  // units.removed lists the service files that went, if there were any
+};
+// The units run `remora up "<old name>"` and the like, so a rename has to take them away. When the
+// old name has a unit file or drop-in directory, everything renameProfile and `service --remove`
+// would refuse is checked first, then the units go while the old section still exists, and only
+// after the reload succeeded does renameProfile run, with beforeRename. No units are installed for
+// the new name. Without such a file this is renameProfile alone, and the manager is never asked.
+ProfileServicesRenameResult renameProfileAndServices(
+    const QString &path, const QString &unitDir, const QString &oldName, const QString &newName,
+    const UnitCommandRunner &run, const std::function<void(const QString &)> &beforeRename);
 
 }  // namespace remora

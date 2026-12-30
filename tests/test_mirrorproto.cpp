@@ -43,6 +43,10 @@ static constexpr char kH264ConfigHex[] =
     "000000016742c00aa611116c0440000003004000000c83c48984600000000168c842044b20";
 static constexpr char kH264PictureHex[] = "0000016588821f9314000437efbc500011d2bebaebaf";
 
+// Stereo, 48 kHz, no pre-skip.
+static const QByteArray kOpusHead = QByteArray("OpusHead") + hex("0102000080bb0000000000");
+static const QByteArray kOpusSilence = hex("f8fffe");
+
 // Keep even the sweep's competing probes away from real mirrors. Restore an unset variable
 // as unset, including when a test assertion returns early.
 class TunnelRuntime {
@@ -221,6 +225,8 @@ class TestMirrorProto : public QObject {
 public: // some Qt versions' moc names the enum from outside the class
     enum class AudioReply { Waiting, Unavailable, OpusConfig, Opus };
     Q_ENUM(AudioReply)
+    enum class AudioCase { Normal, PlayerFailed, Ended, Off, Stopped, Twice, Overflow };
+    Q_ENUM(AudioCase)
 
 private slots:
     // Records ---------------------------------------------------------------------------------
@@ -1516,6 +1522,43 @@ esac
         QCOMPARE(agentSessionParams(c), (QStringList{"video=false", "video_compose=true"}));
     }
 
+    // The reader the resolver and the client share (bd remora-kb6c).
+    void videoBitRateText() {
+        const QList<std::pair<QString, int>> readable{
+            {QStringLiteral("8M"), 8000000},        {QStringLiteral(" 8M "), 8000000},
+            {QStringLiteral("8m"), 8000000},        {QStringLiteral("8000K"), 8000000},
+            {QStringLiteral("800k"), 800000},       {QStringLiteral("2.5M"), 2500000},
+            {QStringLiteral("2500000"), 2500000},   {QStringLiteral("30M"), 30000000},
+            {QStringLiteral("8M\n"), 8000000},      {QStringLiteral("1"), 1},
+            {QStringLiteral("0.001K"), 1},          {QStringLiteral("2147M"), 2147000000},
+            {QStringLiteral("2147483647"), 2147483647}};
+        for (const auto &[text, rate] : readable) {
+            const std::optional<int> read = parseVideoBitRate(text);
+            QVERIFY2(read, qPrintable(text));
+            QCOMPARE(*read, rate);
+        }
+
+        const QStringList unreadable{
+            // Not a number with at most one unit.
+            QStringLiteral("30Mbps"), QStringLiteral("30 Mbit"), QStringLiteral("2,5M"),
+            QStringLiteral("2,500K"), QStringLiteral("fast"), QStringLiteral("30MM"),
+            QStringLiteral("30KM"), QStringLiteral("30G"), QStringLiteral("8M\n9M"),
+            // Blank, or a unit on its own.
+            QString(), QStringLiteral(""), QStringLiteral("  "), QStringLiteral("\t\n"),
+            QStringLiteral("M"), QStringLiteral(" k "),
+            // Zero, negative, and positive but under one bit per second.
+            QStringLiteral("0"), QStringLiteral("0M"), QStringLiteral("-0"), QStringLiteral("-5M"),
+            QStringLiteral("0.0001K"), QStringLiteral("0.9"),
+            // Not finite.
+            QStringLiteral("nan"), QStringLiteral("NaNM"), QStringLiteral("inf"),
+            QStringLiteral("-inf"), QStringLiteral("infM"), QStringLiteral("1e400"),
+            QStringLiteral("1e308M"),
+            // Above the int range.
+            QStringLiteral("3000M"), QStringLiteral("2148M"), QStringLiteral("2147483648")};
+        for (const QString &text : unreadable)
+            QVERIFY2(!parseVideoBitRate(text), qPrintable(text));
+    }
+
     void agentSessionParamsNewDisplay() {
         ServerOptions o;
         o.audio = true;
@@ -2515,16 +2558,14 @@ esac
             *picture.ptsUs += 40000;
         }
 
-        // Stereo, 48 kHz, no pre-skip. The sound arrives later but starts 20 ms earlier.
-        const QByteArray opusHead = QByteArray("OpusHead") + hex("0102000080bb0000000000");
-        const QByteArray silence = hex("f8fffe");
+        // The sound arrives later but starts 20 ms earlier.
         const bool opus = audio == AudioReply::OpusConfig || audio == AudioReply::Opus;
         if (audio == AudioReply::Unavailable) recorder.audioUnavailable();
         if (opus) {
             recorder.setAudioCodec(kCodecOpus);
-            QVERIFY(recorder.pushAudio({std::nullopt, true, false, opusHead}, &error));
+            QVERIFY(recorder.pushAudio({std::nullopt, true, false, kOpusHead}, &error));
             if (audio == AudioReply::Opus)
-                QVERIFY(recorder.pushAudio({1000000, false, false, silence}, &error));
+                QVERIFY(recorder.pushAudio({1000000, false, false, kOpusSilence}, &error));
         }
         if (anotherPicture) QVERIFY2(recorder.push(picture, &error), qPrintable(error));
         recorder.finalize();
@@ -2535,22 +2576,33 @@ esac
             return;
         }
 
+        QList<QByteArray> expectedAudio;
+        if (audio == AudioReply::Opus) expectedAudio << kOpusSilence;
+        checkRecording(path, held + int(anotherPicture), opus, expectedAudio);
+    }
+
+private:
+    static void checkRecording(const QString &path, int expectedVideos, bool opus,
+                               const QList<QByteArray> &expectedAudio) {
         AVFormatContext *input = nullptr;
         QCOMPARE(avformat_open_input(&input, path.toLocal8Bit().constData(), nullptr, nullptr), 0);
         const auto close = qScopeGuard([&] { avformat_close_input(&input); });
         QCOMPARE(input->nb_streams, opus ? 2U : 1U);
         QCOMPARE(input->streams[0]->codecpar->codec_id, AV_CODEC_ID_H264);
+        QCOMPARE(input->streams[0]->codecpar->width, 64);
+        QCOMPARE(input->streams[0]->codecpar->height, 32);
         if (opus) {
             const auto *par = input->streams[1]->codecpar;
             QCOMPARE(par->codec_id, AV_CODEC_ID_OPUS);
             QCOMPARE(QByteArray(reinterpret_cast<const char *>(par->extradata), par->extradata_size),
-                     opusHead);
+                     kOpusHead);
         }
 
         // Matroska can replace the single NAL's three-byte start code with a four-byte length.
+        const QByteArray picture = hex(kH264PictureHex);
         QByteArray avcc(4, '\0');
-        qToBigEndian(quint32(picture.payload.size() - 3), avcc.data());
-        avcc += picture.payload.mid(3);
+        qToBigEndian(quint32(picture.size() - 3), avcc.data());
+        avcc += picture.mid(3);
         AVPacket *pkt = av_packet_alloc();
         QVERIFY(pkt);
         const auto freePacket = qScopeGuard([&] { av_packet_free(&pkt); });
@@ -2560,20 +2612,317 @@ esac
             const auto *stream = input->streams[pkt->stream_index];
             const qint64 ms = av_rescale_q(pkt->pts, stream->time_base, {1, 1000});
             if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                QVERIFY(data == picture.payload || data == avcc);
-                QCOMPARE(ms, videos * 40 + (audio == AudioReply::Opus ? 20 : 0));
+                QVERIFY(data == picture || data == avcc);
+                QCOMPARE(ms, videos * 40 + (expectedAudio.isEmpty() ? 0 : 20));
                 ++videos;
             } else {
                 QCOMPARE(stream->codecpar->codec_type, AVMEDIA_TYPE_AUDIO);
-                QCOMPARE(data, silence);
-                QCOMPARE(ms, 0);
+                QVERIFY(audios < expectedAudio.size());
+                QCOMPARE(data, expectedAudio[audios]);
+                QCOMPARE(ms, audios * 20);
                 ++audios;
             }
             av_packet_unref(pkt);
         }
         QCOMPARE(rc, AVERROR_EOF);
-        QCOMPARE(videos, held + int(anotherPicture));
-        QCOMPARE(audios, audio == AudioReply::Opus ? 1 : 0);
+        QCOMPARE(videos, expectedVideos);
+        QCOMPARE(audios, expectedAudio.size());
+    }
+
+private slots:
+    void recordingAudioBeforeVideoStart_data() {
+        QTest::addColumn<AudioCase>("mode");
+        QTest::addColumn<QByteArray>("before");
+        QTest::addColumn<QByteArray>("after");
+        QTest::addColumn<QList<QByteArray>>("played");
+        QTest::addColumn<QList<QByteArray>>("saved");
+
+        const QByteArray start = streamStartRecord(kCodecOpus), config = streamConfigRecord(kOpusHead);
+        const QByteArray second = hex("fcfffe"), last = hex("f8fffd");
+        const QByteArray frames = streamFrameRecord(1000000, false, kOpusSilence)
+                                  + streamFrameRecord(1020000, false, second);
+        const QByteArray early = start + config + frames;
+        const QByteArray live = streamFrameRecord(1040000, false, last);
+        const QList<QByteArray> all{kOpusHead, kOpusSilence, second, last};
+        const QList<QByteArray> audio{kOpusSilence, second, last}, none;
+        QTest::newRow("audio-first") << AudioCase::Normal << early << live << all << audio;
+        QTest::newRow("player-failed") << AudioCase::PlayerFailed << early << live << none << audio;
+        QTest::newRow("audio-ended") << AudioCase::Ended
+            << early + streamEndRecord(kEndFailed, QStringLiteral("input lost\nretry failed"))
+            << QByteArray() << all.mid(0, 3) << audio.mid(0, 2);
+        QTest::newRow("codec-only") << AudioCase::Normal << start << config + frames + live
+                                    << all << audio;
+        QTest::newRow("video-first") << AudioCase::Normal << QByteArray() << early + live
+                                     << all << audio;
+        QTest::newRow("recording-off") << AudioCase::Off << early << live << all << none;
+        QTest::newRow("stopped") << AudioCase::Stopped << early << live << all << none;
+        QTest::newRow("second-hand-off") << AudioCase::Twice << early << live << all << audio.mid(0, 2);
+        QTest::newRow("partial-config") << AudioCase::Normal << start + config.chopped(1)
+                                        << config.right(1) + frames + live << all << audio;
+
+        QByteArray burst = start + config;
+        QList<QByteArray> heard{kOpusHead}, kept;
+        for (int i = -2; i < 256; ++i) {
+            const QByteArray data = kOpusSilence + QByteArray::number(i);
+            burst += streamFrameRecord(1000000 + i * 20000, false, data);
+            heard << data;
+            if (i >= 0) kept << data;
+        }
+        QTest::newRow("packet-bound") << AudioCase::Overflow << burst << QByteArray() << heard << kept;
+
+        // The two small frames fit alongside the large one until the header counts too.
+        const QByteArray large(1024 * 1024 - kOpusHead.size(), 'x');
+        const QByteArray prefix = streamFrameRecord(980000, false, large);
+        QTest::newRow("byte-bound") << AudioCase::Overflow << start + config + prefix + frames << live
+            << QList<QByteArray>{kOpusHead, large, kOpusSilence, second, last} << audio;
+        QTest::newRow("config-grows") << AudioCase::Overflow
+            << start + streamConfigRecord({}) + prefix + frames + config << live
+            << QList<QByteArray>{QByteArray(), large, kOpusSilence, second, kOpusHead, last} << audio;
+        const QByteArray full(1024 * 1024, 'x');
+        QTest::newRow("replace-full-configuration") << AudioCase::Normal
+            << start + streamConfigRecord(full) + config + frames << live
+            << QList<QByteArray>{full, kOpusHead, kOpusSilence, second, last} << audio;
+        const QByteArray oversized(1024 * 1024 + 1, 'x');
+        QTest::newRow("oversized-configuration") << AudioCase::Overflow
+            << early + streamConfigRecord(oversized) << live
+            << QList<QByteArray>{kOpusHead, kOpusSilence, second, oversized, last} << audio;
+        QTest::newRow("oversized-frame") << AudioCase::Overflow
+            << early + streamFrameRecord(1030000, false, oversized) << live
+            << QList<QByteArray>{kOpusHead, kOpusSilence, second, oversized, last} << audio;
+    }
+
+    void recordingAudioBeforeVideoStart() {
+        QFETCH(AudioCase, mode);
+        QFETCH(QByteArray, before);
+        QFETCH(QByteArray, after);
+        QFETCH(QList<QByteArray>, played);
+        QFETCH(QList<QByteArray>, saved);
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("^mirror:")));
+        if (mode == AudioCase::PlayerFailed)
+            QTest::ignoreMessage(QtWarningMsg, "mirror: audio playback disabled: no output");
+        if (mode == AudioCase::Ended)
+            QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral(" — audio off$")));
+        if (mode == AudioCase::Overflow)
+            QTest::ignoreMessage(QtWarningMsg, "mirror: early audio buffer full — dropping audio from recording");
+
+        detail::AudioStream stream;
+        QList<quint8> starts;
+        QList<QByteArray> received;
+        const bool requested = mode != AudioCase::Off;
+        const auto feed = [&](const QByteArray &bytes, Recorder *recorder) {
+            stream.demux.feed(bytes);
+            stream.drain(requested, recorder, [&](quint8 codec, QString *error) {
+                starts << codec;
+                if (mode == AudioCase::PlayerFailed) *error = QStringLiteral("no output");
+                return mode != AudioCase::PlayerFailed;
+            }, [&](const MediaPacket &pkt) { received << pkt.payload; });
+        };
+        feed(before, nullptr);
+        QCOMPARE(stream.dead, mode == AudioCase::Ended);
+        if (!requested && stream.early) {
+            QVERIFY(!stream.early->config);
+            QVERIFY(stream.early->packets.isEmpty());
+            QCOMPARE(stream.early->bytes, 0);
+        }
+        if (mode == AudioCase::Stopped) {
+            stream.finishEarlyAudio(nullptr);
+            QVERIFY(!stream.early);
+        }
+
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror-record-XXXXXX")));
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("early.mkv"));
+        Recorder recorder;
+        QString error;
+        QVERIFY2(recorder.open(path, kCodecH264, requested && !stream.dead, &error), qPrintable(error));
+        if (requested) {
+            stream.finishEarlyAudio(&recorder);
+            QVERIFY(!stream.early);
+        }
+        recorder.setSize({64, 32});
+        QVERIFY(recorder.push({std::nullopt, true, false, hex(kH264ConfigHex)}, &error));
+        const MediaPacket picture{1020000, false, true, hex(kH264PictureHex)};
+        if (before.isEmpty()) QVERIFY2(recorder.push(picture, &error), qPrintable(error));
+        if (mode == AudioCase::Stopped || mode == AudioCase::Twice) {
+            // Even if the recorder disappears, later packets must never start a second backlog.
+            feed(after, nullptr);
+            QVERIFY(!stream.early);
+            stream.finishEarlyAudio(&recorder);
+        } else if (!after.isEmpty()) {
+            feed(after, requested ? &recorder : nullptr);
+        }
+        if (!before.isEmpty()) QVERIFY2(recorder.push(picture, &error), qPrintable(error));
+        QCOMPARE(starts, QList<quint8>{kCodecOpus});
+        QCOMPARE(received, played);
+        recorder.finalize();
+        checkRecording(path, 1, !saved.isEmpty(), saved);
+    }
+
+    void recordingAudioReplayWriteError() {
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("^mirror:")));
+        detail::AudioStream stream;
+        QList<QByteArray> played;
+        const auto feed = [&](const QByteArray &bytes, Recorder *recorder) {
+            stream.demux.feed(bytes);
+            stream.drain(true, recorder, [](quint8, QString *) { return true; },
+                         [&](const MediaPacket &pkt) { played << pkt.payload; });
+        };
+        const QByteArray lost = hex("f8fffd"), later = hex("fcfffe");
+        feed(streamStartRecord(kCodecOpus) + streamConfigRecord(kOpusHead)
+             + streamFrameRecord(1010000, false, lost), nullptr);
+
+        // Prime the header so pushAudio has to write during replay instead of queuing the packet.
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror-record-XXXXXX")));
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("replay.mkv"));
+        Recorder recorder;
+        QString error;
+        QVERIFY2(recorder.open(path, kCodecH264, true, &error), qPrintable(error));
+        recorder.setSize({64, 32});
+        recorder.setAudioCodec(kCodecOpus);
+        QVERIFY(recorder.pushAudio({std::nullopt, true, false, kOpusHead}, &error));
+        QVERIFY(recorder.pushAudio({1000000, false, false, kOpusSilence}, &error));
+        QVERIFY(recorder.push({std::nullopt, true, false, hex(kH264ConfigHex)}, &error));
+        QVERIFY2(recorder.push({1020000, false, true, hex(kH264PictureHex)}, &error), qPrintable(error));
+        QTest::ignoreMessage(QtWarningMsg, "mirror: record packet allocation failed — audio write skipped");
+        {
+            const auto restore = qScopeGuard([] { av_max_alloc(INT_MAX); });
+            av_max_alloc(1);
+            stream.finishEarlyAudio(&recorder);
+        }
+        QVERIFY(!stream.early);
+        QVERIFY(!stream.dead);
+        feed(streamFrameRecord(1020000, false, later), &recorder);
+        QCOMPARE(played, (QList<QByteArray>{kOpusHead, lost, later}));
+        QVERIFY2(recorder.push({1060000, false, true, hex(kH264PictureHex)}, &error), qPrintable(error));
+        recorder.finalize();
+        checkRecording(path, 2, true, {kOpusSilence, later});
+    }
+
+    void recordingSurvivesPlayerInitFailure_data() {
+        QTest::addColumn<bool>("recordRequested");
+        QTest::addColumn<bool>("earlyStart");
+        QTest::addColumn<QByteArray>("terminal");
+        QTest::newRow("buffered-and-later") << true << false << QByteArray();
+        QTest::newRow("start-before-recorder") << true << true << QByteArray();
+        QTest::newRow("no-recording") << false << false << QByteArray();
+        QTest::newRow("unavailable") << true << false << streamEndRecord(kEndUnavailable, {});
+        QTest::newRow("failed") << true << false
+                                << streamEndRecord(kEndFailed, QStringLiteral("input lost\nretry failed"));
+        QTest::newRow("framing-error") << true << false << hex("00000000");
+    }
+
+    void recordingSurvivesPlayerInitFailure() {
+        QFETCH(bool, recordRequested);
+        QFETCH(bool, earlyStart);
+        QFETCH(QByteArray, terminal);
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("^mirror:")));
+        detail::AudioStream stream;
+        QList<quint8> starts;
+        const auto startPlayer = [&](quint8 codec, QString *error) {
+            starts << codec;
+            *error = QStringLiteral("no audio output device");
+            return false;
+        };
+        const auto feed = [&](const QByteArray &bytes, Recorder *recorder) {
+            stream.demux.feed(bytes);
+            stream.drain(recordRequested, recorder, startPlayer,
+                         [](const MediaPacket &) { QFAIL("packet sent to a failed player"); });
+        };
+        const QByteArray start = streamStartRecord(kCodecOpus);
+        const QByteArray first = streamConfigRecord(kOpusHead)
+                                 + streamFrameRecord(1000000, false, kOpusSilence);
+        if (!recordRequested) {
+            QTest::ignoreMessage(QtWarningMsg, "mirror: audio disabled: no audio output device");
+            feed(start + first, nullptr);
+            QVERIFY(stream.dead);
+            QCOMPARE(starts, QList<quint8>{kCodecOpus});
+            QCOMPARE(stream.demux.next(), E::Packet);  // stopped at START
+            return;
+        }
+        if (terminal.isEmpty())
+            QTest::ignoreMessage(QtWarningMsg, "mirror: audio playback disabled: no audio output device");
+        if (earlyStart) {
+            feed(start.chopped(1), nullptr);
+            QVERIFY(starts.isEmpty());
+            QVERIFY(!stream.dead);
+            feed(start.right(1), nullptr);
+            QVERIFY(!stream.dead);
+            QVERIFY(stream.codecSeen);
+        }
+
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror-record-XXXXXX")));
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("audio.mkv"));
+        Recorder recorder;
+        QString error;
+        QVERIFY2(recorder.open(path, kCodecH264, !stream.dead, &error), qPrintable(error));
+        if (stream.codecSeen) recorder.setAudioCodec(stream.demux.codec());
+        recorder.setSize({64, 32});
+        QVERIFY(recorder.push({std::nullopt, true, false, hex(kH264ConfigHex)}, &error));
+        const MediaPacket picture{1020000, false, true, hex(kH264PictureHex)};
+        if (!terminal.isEmpty()) {
+            QVERIFY(recorder.push(picture, &error));
+            QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral(" — audio off$")));
+            feed(terminal, &recorder);
+            QVERIFY(stream.dead);
+            QVERIFY(starts.isEmpty());
+            QVERIFY(recorder.push({1060000, false, true, picture.payload}, &error));
+            // The second picture must have fixed the header at 64x32. If still waiting
+            // for audio, finalize() would write it with this later size instead.
+            recorder.setSize({32, 64});
+            recorder.finalize();
+            checkRecording(path, 2, false, {});
+            return;
+        }
+
+        feed(earlyStart ? first : start + first, &recorder);
+        QVERIFY(!stream.dead);
+        QCOMPARE(stream.demux.next(), E::NeedMoreData);
+        QVERIFY2(recorder.push(picture, &error), qPrintable(error));
+        const QByteArray second = hex("fcfffe");
+        feed(streamFrameRecord(1020000, false, second), &recorder);
+        QVERIFY(!stream.dead);
+        QCOMPARE(starts, QList<quint8>{kCodecOpus});
+        recorder.finalize();
+        checkRecording(path, 1, true, {kOpusSilence, second});
+    }
+
+    void audioWriteFailureKeepsPlayback() {
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("^mirror:")));
+        QTemporaryDir dir(QDir::current().filePath(QStringLiteral("mirror-record-XXXXXX")));
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("playback.mkv"));
+        Recorder recorder;
+        QString error;
+        QVERIFY2(recorder.open(path, kCodecH264, true, &error), qPrintable(error));
+        recorder.setSize({64, 32});
+        QVERIFY(recorder.push({std::nullopt, true, false, hex(kH264ConfigHex)}, &error));
+
+        detail::AudioStream stream;
+        QList<QByteArray> played;
+        const auto submit = [&](const MediaPacket &pkt) {
+            played << pkt.payload;
+            // At first playback the recorder must already have the earlier audio timestamp.
+            if (played.size() == 2)
+                QVERIFY(recorder.push({1020000, false, true, hex(kH264PictureHex)}, &error));
+        };
+        const auto feed = [&](const QByteArray &bytes) {
+            stream.demux.feed(bytes);
+            stream.drain(true, &recorder, [](quint8, QString *) { return true; }, submit);
+        };
+        feed(streamStartRecord(kCodecOpus) + streamConfigRecord(kOpusHead)
+             + streamFrameRecord(1000000, false, kOpusSilence));
+        QTest::ignoreMessage(QtWarningMsg, "mirror: record packet allocation failed — audio write skipped");
+        {
+            const auto restore = qScopeGuard([] { av_max_alloc(INT_MAX); });
+            av_max_alloc(1);
+            feed(streamFrameRecord(1020000, false, hex("fcfffe")));
+        }
+        QVERIFY(!stream.dead);
+        QCOMPARE(played, (QList<QByteArray>{kOpusHead, kOpusSilence, hex("fcfffe")}));
+        recorder.finalize();
+        checkRecording(path, 1, true, {kOpusSilence});
     }
 
     void recorderFinalizationErrors_data() {

@@ -1,4 +1,6 @@
 #pragma once
+#include <variant>
+
 #include "Engine.h"
 
 namespace remora {
@@ -13,9 +15,20 @@ namespace remora {
 // the uid the target actually assigned and restorecon -RF recomputes the per-app SELinux
 // categories (they encode the uid, which is why copying contexts can never work).
 //
-// Everything here takes an already-asserted adb target: profile-name resolution stays with the
+// App operations take an already-asserted adb target: profile-name resolution stays with the
 // callers (the CLI validates names via requireInstance, the GUI picks from its profile combos)
 // so this layer is testable offline against a fake Spawner (bd remora-4ei.75).
+
+struct AppTransferRequest {
+    QString first, second;  // from/to, from/dir or to/dir, in command-line order
+    bool dryRun = false;
+    bool withData = false;
+    std::optional<QStringList> packages;  // only omission selects every third-party app
+};
+
+// Parse the words after transfer-apps, export-apks or import-apks, before resolving either name.
+std::variant<AppTransferRequest, QString> parseAppTransferArgs(const QString &command,
+                                                              const QStringList &args);
 
 // How to reach uid 0 on one side of a data carry (bd remora-4ei.73). NOT `adb shell su`, which
 // is what this used to do and which could never have worked here: adb shell runs as uid

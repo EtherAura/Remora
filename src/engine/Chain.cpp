@@ -2009,6 +2009,100 @@ static bool adbDeviceReady(const ProcResult &state) {
     return state.rc == 0 && state.out.trimmed() == QLatin1String("device");
 }
 
+// The Venus render server is host-side state the container DEPENDS ON but does not own, so it has
+// to be checked on connecting and not only in the deploy chain's host-prereqs step. Connecting to
+// an already-running container — reconnect, a GUI runner, waking a paused device — skips that
+// chain entirely; a container whose server has since died then boot-loops SurfaceFlinger against a
+// dead socket and never leaves the boot animation, which is exactly what happened once the server
+// was killed out from under a running container. So it also comes before a paused container is let
+// run again. Non-fatal on failure: the deploy chain reports the same condition properly, and a
+// connect should still try. Bare only, like every host helper (see doConnect).
+static void checkVenusServer(Spawner &sp, const RunContext &ctx, const LineSink &log) {
+    if (ctx.backend != Backend::Bare || !ctx.rc.venus) return;
+    const StepResult v = ensureVenusServer(sp, ctx.rc, log);
+    if (!v.ok)
+        log(QStringLiteral("stderr"), QStringLiteral("venus: %1").arg(v.detail));
+    else if (!v.detail.isEmpty())
+        log(QStringLiteral("stdout"), v.detail);
+}
+
+namespace {
+
+enum class Wake { Awake, Woken, NotRunning, Unreadable, Failed };
+
+struct WakeResult {
+    Wake outcome;
+    StepResult step;  // for the last three: the failure, in the words connect reports it with
+};
+
+// Ask docker for the container's state and unpause it when it is asleep. `beforeUnpause` runs only
+// then, for what the container needs in place before it runs again.
+WakeResult wakeIfPaused(Spawner &sp, const RunContext &ctx, const LineSink &log,
+                        const std::function<void()> &beforeUnpause = {}) {
+    const QString &name = ctx.rc.containerName;
+    const QString inspect =
+        QStringLiteral("docker inspect -f '{{.State.Running}} {{.State.Paused}}' %1").arg(name);
+    const ProcResult st =
+        ctx.backend == Backend::Bare
+            ? sp.run({"docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name}, {},
+                     log)
+            : sp.run(Spawner::sshArgv(ctx.guest, inspect), {}, log);
+    const auto state = parseContainerState(st, name);
+    if (!state)
+        return {Wake::Unreadable,
+                StepResult::fail(
+                    QStringLiteral("Could not read the device's state (docker inspect failed)."),
+                    st.stderrTail)};
+    if (!state->running)
+        return {Wake::NotRunning,
+                StepResult::fail(
+                    QStringLiteral("container %1 is not running%2 — it exited or was removed; "
+                                   "Connect again to redeploy it")
+                        .arg(name, ctx.backend == Backend::Bare
+                                       ? QString()
+                                       : QStringLiteral(" on %1").arg(ctx.guest)),
+                    st.stderrTail)};
+    if (!state->paused) return {Wake::Awake, StepResult::good()};
+
+    log(QStringLiteral("stdout"), QStringLiteral("device is asleep (paused) — waking it"));
+    if (beforeUnpause) beforeUnpause();
+    const ProcResult up =
+        ctx.backend == Backend::Bare
+            ? sp.run({"docker", "unpause", name}, {}, log)
+            : sp.run(Spawner::sshArgv(ctx.guest, QStringLiteral("docker unpause %1").arg(name)), {},
+                     log);
+    if (up.rc != 0)
+        return {Wake::Failed,
+                StepResult::fail(
+                    QStringLiteral("could not wake %1 (docker unpause failed)").arg(name),
+                    up.stderrTail)};
+    return {Wake::Woken, StepResult::good()};
+}
+
+}  // namespace
+
+StepResult wakeDevice(Spawner &sp, const RunContext &ctx, LogSink &sink) {
+    const LineSink log = [&](const QString &stream, const QString &text) {
+        sink.line(QStringLiteral("wake"), stream, text);
+    };
+    const WakeResult w = wakeIfPaused(sp, ctx, log, [&] { checkVenusServer(sp, ctx, log); });
+    // Only a device that is asleep and stays so ends the run here. The detail says when nothing
+    // was woken and why, so this step's ok is never read as "the device is up".
+    switch (w.outcome) {
+        case Wake::Awake: return StepResult::good(QStringLiteral("already awake"));
+        case Wake::Woken:
+            return StepResult::good(QStringLiteral("woke %1").arg(ctx.rc.containerName));
+        case Wake::NotRunning:
+            return StepResult::good(
+                QStringLiteral("%1 is not running, nothing to wake").arg(ctx.rc.containerName));
+        case Wake::Unreadable:
+            return StepResult::good(QStringLiteral(
+                "could not read the device's state, so nothing was woken; connect asks again"));
+        case Wake::Failed: break;
+    }
+    return w.step;
+}
+
 StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retries,
                      int retryDelayMs, int livenessDelayMs, int mirrorRetries, int bootWaitMs,
                      bool waitLit, int bootStableMs, int mirrorHoldMs) {
@@ -2028,20 +2122,7 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
     // No server-jar preflight since the v1 purge (bd remora-28ix.5): the device half is the
     // agent the image bakes, so there is no host-side file whose absence could fail a session —
     // an image that predates the bake gets the client's own plain refusal in the tail.
-    // The Venus render server is host-side state the container DEPENDS ON but does not own, so it
-    // has to be checked here and not only in the deploy chain's host-prereqs step. Connecting to an
-    // already-running container — reconnect, a GUI runner, waking a paused device — skips that
-    // chain entirely; a container whose server has since died then boot-loops SurfaceFlinger
-    // against a dead socket and never leaves the boot animation, which is exactly what happened
-    // once the server was killed out from under a running container. Non-fatal on failure: the
-    // deploy chain reports the same condition properly, and a connect should still try.
-    if (bareHelpers && ctx.rc.venus) {
-        const StepResult v = ensureVenusServer(sp, ctx.rc, log);
-        if (!v.ok)
-            log(QStringLiteral("stderr"), QStringLiteral("venus: %1").arg(v.detail));
-        else if (!v.detail.isEmpty())
-            log(QStringLiteral("stdout"), v.detail);
-    }
+    checkVenusServer(sp, ctx, log);
     // Non-fatal on failure, like the render server above: a mirror that cannot host-encode should
     // still connect and mirror the ordinary way rather than refuse to start.
     bool encoderReboundStarved = false;
@@ -2066,45 +2147,9 @@ StepResult doConnect(Spawner &sp, const RunContext &ctx, LogSink &sink, int retr
     // stopped/removed container burns every adb retry on "No route to host" and the honest cause
     // (nothing is running; a Deploy is needed) never appears. A PAUSED container (remora sleep)
     // reports Running=true but every adb packet stalls — wake it here, transparently: Connect on
-    // a sleeping device just resumes it (~1s) and attaches.
-    {
-        const QString inspect =
-            QStringLiteral("docker inspect -f '{{.State.Running}} {{.State.Paused}}' %1")
-                .arg(ctx.rc.containerName);
-        const ProcResult st =
-            ctx.backend == Backend::Bare
-                ? sp.run({"docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}",
-                          ctx.rc.containerName}, {}, log)
-                : sp.run(Spawner::sshArgv(ctx.guest, inspect), {}, log);
-        const auto state = parseContainerState(st, ctx.rc.containerName);
-        if (!state)
-            return StepResult::fail(
-                QStringLiteral("Could not read the device's state (docker inspect failed)."),
-                st.stderrTail);
-        if (!state->running)
-            return StepResult::fail(
-                QStringLiteral("container %1 is not running%2 — it exited or was removed; "
-                               "Connect again to redeploy it")
-                    .arg(ctx.rc.containerName,
-                         ctx.backend == Backend::Bare ? QString()
-                                                      : QStringLiteral(" on %1").arg(ctx.guest)),
-                st.stderrTail);
-        if (state->paused) {
-            log(QStringLiteral("stdout"),
-                QStringLiteral("device is asleep (paused) — waking it"));
-            const QString unpause =
-                QStringLiteral("docker unpause %1").arg(ctx.rc.containerName);
-            const ProcResult up =
-                ctx.backend == Backend::Bare
-                    ? sp.run({"docker", "unpause", ctx.rc.containerName}, {}, log)
-                    : sp.run(Spawner::sshArgv(ctx.guest, unpause), {}, log);
-            if (up.rc != 0)
-                return StepResult::fail(
-                    QStringLiteral("could not wake %1 (docker unpause failed)")
-                        .arg(ctx.rc.containerName),
-                    up.stderrTail);
-        }
-    }
+    // a sleeping device just resumes it (~1s) and attaches. A reconnect has done so already, in its
+    // first step, and finds it awake here.
+    if (const WakeResult w = wakeIfPaused(sp, ctx, log); !w.step.ok) return w.step;
     // Share dirs get their media perms before anything writes through them.
     fixupSharedFolders(sp, ctx, log);
     QStringList mirrorArgv = ctx.mirrorArgv;

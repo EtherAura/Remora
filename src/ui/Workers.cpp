@@ -286,11 +286,16 @@ void TransferAppsWorker::run() {
         // Both sides are profiles in the GUI, so the window-mode preferences ride along for the
         // packages that landed (bd remora-4ei.73); the target's own answers win. MainWindow
         // reloads the active profile's modes on sigDone so a later autosave cannot clobber this.
-        if (!c.transferred.isEmpty()) {
-            RemoraConfig merged = dstCfg_;
+        //
+        // dstCfg_ is as old as the transfer, and saveInstance writes every key: merge into the
+        // profile as the file has it now, or settings saved meanwhile go back to their old values.
+        // A target renamed or deleted meanwhile has nothing to merge into, and must stay gone.
+        const QString path = defaultRemorarcPath();
+        if (!c.transferred.isEmpty() && listInstances(path).contains(dstName_)) {
+            RemoraConfig merged = loadInstance(path, dstName_);
             const int carried = carryAppModes(srcCfg_, merged, c.transferred);
             if (carried > 0) {
-                saveInstance(defaultRemorarcPath(), dstName_, merged);
+                saveInstance(path, dstName_, merged);
                 emit sigLine(QStringLiteral("%1 window-mode preference(s) carried over to '%2'")
                                  .arg(carried)
                                  .arg(dstName_));

@@ -78,6 +78,22 @@ class HttpsOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def remove_partial_downloads(cache):
+    """Under the cache lock no download is active. Cleanup is best effort."""
+    with contextlib.suppress(OSError):
+        directory = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.name.startswith('download-'):
+                        continue
+                    with contextlib.suppress(OSError):
+                        if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                            os.unlink(entry.name, dir_fd=directory)
+        finally:
+            os.close(directory)
+
+
 def download(m, cache):
     path = cache / (m['archive_sha256'] + '.zip')
     if path.exists():
@@ -85,6 +101,7 @@ def download(m, cache):
         return path
     require(m['source_url'].startswith('https://'), 'Provider URL must use HTTPS')
     print('Downloading pinned package directly from ' + m['source_url'], flush=True)
+    remove_partial_downloads(cache)
     fd, tmp = tempfile.mkstemp(prefix='download-', dir=cache)
     try:
         with os.fdopen(fd, 'wb') as dst, urllib.request.build_opener(HttpsOnly()).open(

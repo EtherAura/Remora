@@ -136,6 +136,17 @@ host, or reboot it:
 sudo sysctl vm.watermark_scale_factor=10
 ```
 
+The value can also be above 100 and higher than what a sysctl configuration file on the docker host
+sets. `remora doctor` then names the file's value, or the highest one if several lines set it. To
+get the configured value back, run this on the docker host, or reboot it:
+
+```sh
+sudo sysctl --system
+```
+
+`remora doctor` gives no advice when it could not read every configuration file, or when a file sets
+something other than a plain number. Compare the value with your files yourself then.
+
 A later container start can raise it again.
 
 ## GPU and video

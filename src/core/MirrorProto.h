@@ -211,6 +211,12 @@ struct ServerOptions {
                               // know, so this is forward-compatible)
 };
 
+// A video bit rate as remorarc and --video-bit-rate spell it, in bits per second: "30M", "2.5M",
+// "800k" or a plain "2500000", with surrounding spaces allowed. nullopt for text that is no such
+// number and for a rate no encoder can be given: below 1, not finite, or above the int range. The
+// resolver and the client both read it here, so they agree on which rates can be used.
+std::optional<int> parseVideoBitRate(const QString &text);
+
 // The forward-tunnel sweep (bd remora-6f92): forwards leak on the killed-client paths, and they
 // are WORSE — the adb server keeps listening on a leaked port, so tryAgentPort's bind test
 // skips it forever and every leak permanently shrinks the tunnel-port pool. Because that same

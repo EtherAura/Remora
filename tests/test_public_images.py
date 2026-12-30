@@ -11,9 +11,14 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
+import select
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -97,6 +102,40 @@ def index(images, sequence=1, published=None, days=90):
                        'images': images}).encode()
 
 
+def stalled_fetch():
+    """Run the real entry point in a child, with only Docker and HTTPS replaced."""
+    run = subprocess.run
+
+    def command(args, **kwargs):
+        if args[0] == 'openssl':
+            return run(args, timeout=10, **kwargs)
+        if tuple(args[:3]) == ('docker', 'context', 'inspect'):
+            context = [{'Endpoints': {'docker': {'Host': 'unix:///test'}}}]
+            return subprocess.CompletedProcess(args, 0, json.dumps(context), '')
+        if tuple(args[:3]) == ('docker', 'image', 'inspect'):
+            return subprocess.CompletedProcess(args, 1, '', 'No such image')
+        raise AssertionError(args)
+
+    class Stalled(io.BytesIO):
+        def read(self, n):
+            if not self.tell():
+                return super().read(n)
+            # The first chunk has reached the downloader. Block inside the second read.
+            os.write(2, b'reading')
+            threading.Event().wait(30)
+            raise TimeoutError('stalled read timed out')
+
+    def open_url(url, timeout):
+        name = url.rsplit('/', 1)[-1]
+        if name == 'a.tar.xz':
+            return Stalled(b'x' * 65536)
+        return (Path.home() / name).open('rb')
+
+    with patch.object(subprocess, 'run', command), patch.object(catalog.urllib.request, 'build_opener') as opener:
+        opener.return_value.open.side_effect = open_url
+        runpy.run_path(catalog.__file__, run_name='__main__')
+
+
 class Catalog(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
@@ -114,6 +153,38 @@ class Catalog(unittest.TestCase):
         m, state = self.verify(index([self.entry]))
         self.assertEqual(m['images'][0]['tag'], TAG)
         self.assertEqual(state['sequence'], 1)
+
+    def test_import_does_not_install_a_signal_handler(self):
+        with patch.object(signal, 'signal') as register:
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        register.assert_not_called()
+
+    def test_sigterm_interrupts_a_stalled_fetch_and_removes_the_partial_download(self):
+        home = Path(self.d.name)
+        cache = home / 'cache' / 'remora' / 'images'
+        data = index([self.entry | {'archive': ref('a.tar.xz', b'x' * 65537)}])
+        (home / 'index.json').write_bytes(data)
+        (home / 'index.json.sig').write_bytes(sign(self.priv, data, home))
+        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / 'cache'), DOCKER_HOST='')
+        cmd = [sys.executable, '-B', '-c', 'from test_public_images import stalled_fetch\nstalled_fetch()',
+               'fetch', '--key', str(self.pub), '--tag', TAG]
+        child = subprocess.Popen(cmd, cwd=Path(__file__).parent, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(select.select([child.stderr], [], [], 10)[0], 'read never started')
+            self.assertEqual(os.read(child.stderr.fileno(), 7), b'reading')
+            partials = list(cache.glob('download-*'))
+            self.assertEqual(len(partials), 1)
+            self.assertTrue(partials[0].is_file())
+            child.send_signal(signal.SIGTERM)
+            child.wait(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            out, err = child.communicate(timeout=5)
+        self.assertEqual((child.returncode, list(cache.glob('download-*'))), (1, []), err)
+        self.assertIn(b'Interrupted', err)
+        self.assertNotIn(b'REMORA_IMAGES_RESULT=', out)
 
     def test_tampered_or_foreign_signature_fails(self):
         data = index([self.entry])
@@ -283,6 +354,7 @@ class Download(unittest.TestCase):
         self.cache = Path(self.d.name)
         self.body = b'archive-bytes' * 1000
         self.item = ref('a.tar.xz', self.body)
+        self.archive = self.cache / self.item['sha256']
 
     def tearDown(self):
         self.d.cleanup()
@@ -298,6 +370,95 @@ class Download(unittest.TestCase):
             p = catalog.download('https://h/x', self.item, self.cache)
         self.assertEqual(p.read_bytes(), self.body)
         self.assertEqual(p.name, self.item['sha256'])
+
+    def download(self):
+        with self.serve(self.body):
+            self.assertEqual(catalog.download('https://h/x', self.item, self.cache), self.archive)
+        self.assertEqual(self.archive.read_bytes(), self.body)
+
+    def test_new_download_removes_only_top_level_partial_files(self):
+        keep = ['import.lock', 'remora24_x86_64-public.receipt.json', 'catalog-' + 'e' * 64 + '.json',
+                'f' * 64, 'download', 'old-download-x']
+        for name in keep:
+            (self.cache / name).write_bytes(b'keep')
+        folder = self.cache / 'download-dir'
+        folder.mkdir()
+        nested = folder / 'download-nested'
+        nested.write_bytes(b'nested')
+        pipe = self.cache / 'download-pipe'
+        os.mkfifo(pipe)
+        for name in ('download-old', 'download-', 'download-with\nnewline'):
+            (self.cache / name).write_bytes(b'partial')
+
+        self.download()
+        self.assertEqual({p.name for p in self.cache.iterdir()},
+                         {*keep, folder.name, pipe.name, self.archive.name})
+        for name in keep:
+            self.assertEqual((self.cache / name).read_bytes(), b'keep')
+        self.assertEqual(nested.read_bytes(), b'nested')
+        self.assertTrue(pipe.is_fifo())
+
+    def test_new_download_unlinks_links_without_touching_their_targets(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / 'download-target'
+            target.write_bytes(b'keep')
+            (self.cache / 'download-x').symlink_to(target)
+            (self.cache / 'download-dir').symlink_to(d)
+            (self.cache / 'download-dangling').symlink_to(Path(d) / 'missing')
+            (self.cache / 'download-loop').symlink_to('download-loop')
+            self.download()
+            self.assertEqual(list(self.cache.iterdir()), [self.archive])
+            self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_unremovable_partial_does_not_prevent_a_new_download(self):
+        stuck = self.cache / 'download-stuck'
+        stuck.write_bytes(b'partial')
+        (self.cache / 'download-other').touch()
+        real_unlink, refused = os.unlink, []
+
+        def unlink(path, **kwargs):
+            if Path(path).name == stuck.name:
+                refused.append(path)
+                raise PermissionError('cannot remove partial')
+            return real_unlink(path, **kwargs)
+
+        with patch.object(os, 'unlink', unlink):
+            self.download()
+        self.assertTrue(refused)
+        self.assertEqual(stuck.read_bytes(), b'partial')
+        self.assertEqual(set(self.cache.iterdir()), {stuck, self.archive})
+
+    def test_old_partials_are_cleared_before_allocating_the_new_file(self):
+        (self.cache / 'download-old').touch()
+        with patch.object(tempfile, 'mkstemp', side_effect=OSError('no space')), \
+                self.assertRaisesRegex(OSError, 'no space'):
+            self.download()
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_cleanup_skips_a_file_or_link_in_place_of_the_cache(self):
+        partial = self.cache / 'download-old'
+        partial.write_bytes(b'keep')
+        link = self.cache / 'linked-cache'
+        link.symlink_to(self.cache)
+        for path in (partial, link):
+            with self.subTest(path=path):
+                catalog.remove_partial_downloads(path)
+                self.assertEqual(partial.read_bytes(), b'keep')
+
+    def test_unreadable_directory_listing_does_not_prevent_a_new_download(self):
+        with patch.object(os, 'scandir', side_effect=PermissionError) as listing:
+            self.download()
+        listing.assert_called_once()
+        self.assertEqual(list(self.cache.iterdir()), [self.archive])
+
+    def test_cached_archive_leaves_partial_files_alone(self):
+        self.archive.write_bytes(self.body)
+        partial = self.cache / 'download-old'
+        partial.write_bytes(b'partial')
+        with patch.object(catalog.urllib.request, 'build_opener') as opener:
+            self.assertEqual(catalog.download('https://h/x', self.item, self.cache), self.archive)
+        opener.assert_not_called()
+        self.assertEqual(partial.read_bytes(), b'partial')
 
     def test_truncated_corrupt_and_oversize_downloads_leave_nothing(self):
         for body in (self.body[:-1], self.body[:-1] + b'?', self.body + b'extra'):
@@ -455,6 +616,35 @@ class ImportCache(unittest.TestCase):
                 self.assertEqual(docker.tags[TAG], self.iid)
                 self.assertFalse(self.archive.exists())
         self.assertOthersKept()
+
+    def test_interrupted_load_or_promotion_keeps_the_previous_tag_and_archive(self):
+        previous = 'sha256:' + '9' * 64
+        for step in ('load', 'tag'):
+            with self.subTest(step=step):
+                docker = FakeDocker(self.iid)
+                docker.tags[TAG] = previous
+                run = docker.run
+
+                def interrupt(*args):
+                    result = run(*args)
+                    # The daemon may already have made the change when the client is stopped.
+                    if args[1] == step and (step == 'load' or args[2:] == (self.iid, TAG)):
+                        raise KeyboardInterrupt
+                    return result
+
+                with patch.object(docker, 'run', interrupt), self.assertRaises(KeyboardInterrupt):
+                    self.fetch(docker)
+                self.assertEqual(docker.tags[TAG], previous)
+                self.assertEqual(self.archive.read_bytes(), self.body)
+
+    def test_interruption_during_cleanup_propagates_after_promotion(self):
+        docker = FakeDocker(self.iid)
+        with patch.object(catalog, 'release_cleanup', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.fetch(docker)
+        self.assertEqual(docker.tags[TAG], self.iid)
+        self.assertTrue((self.cache / 'remora24_x86_64-public.receipt.json').is_file())
+        self.assertFalse(self.archive.exists())
 
     def test_a_repeated_fetch_succeeds_and_keeps_the_first_rollback_boundary(self):
         replaced = 'sha256:' + '9' * 64

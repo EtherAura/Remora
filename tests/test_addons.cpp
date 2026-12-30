@@ -19,6 +19,8 @@ public:
     ProcResult build{0, {}, {}};
     QString dockerfile;  // what docker build was given, read while the context still exists
     QString fetchInto;   // set: a fetch-payloads.sh call creates the Magisk payload there
+    QStringList written;
+    ProcResult afterWrite;  // local fetch or the copy back from the host
     ProcResult run(const QStringList &argv, const QMap<QString, QString> &env = {},
                    const LineSink & = {}) override {
         calls << argv;
@@ -36,13 +38,18 @@ public:
                 QFile f(from);
                 if (f.open(QIODevice::ReadOnly)) dockerfile = QString::fromUtf8(f.readAll());
             }
-            if (from.contains(QLatin1String("/fetched/magisk")) && !fetchInto.isEmpty())
-                writeMagisk(to);
+            if (from.endsWith(QLatin1String("/fetched/magisk")) && !fetchInto.isEmpty()) {
+                written = writeMagisk(to);
+                return afterWrite;
+            }
             return {0, {}, {}};
         }
         if (j.contains(QLatin1String("fetch-payloads.sh"))) {
             const QString into = env.value("REMORA_PAYLOAD_DIR");
-            if (!fetchInto.isEmpty() && !into.isEmpty()) writeMagisk(into);
+            if (!fetchInto.isEmpty() && !into.isEmpty()) {
+                written = writeMagisk(into);
+                return afterWrite;
+            }
             return {fetchInto.isEmpty() ? 1 : 0, {}, {}};
         }
         if (j.contains(QLatin1String("docker build"))) {
@@ -67,14 +74,22 @@ public:
         QFile f(path);
         return f.open(QIODevice::WriteOnly) && f.write("x\n") == 2;
     }
-    static void writeMagisk(const QString &root) {
+    static QStringList writeMagisk(const QString &root) {
+        QStringList files;
         for (const char *f : {"magisk", "magiskboot", "magiskinit", "magiskpolicy", "busybox",
-                              "magisk.apk", "stub.apk", "util_functions.sh", "boot_patch.sh"})
-            put(root + QStringLiteral("/magisk/magisk/") + QLatin1String(f));
+                              "magisk.apk", "stub.apk", "util_functions.sh", "boot_patch.sh"}) {
+            const QString path = root + QStringLiteral("/magisk/magisk/") + QLatin1String(f);
+            if (put(path)) files << path;
+        }
+        return files;
     }
     bool built() const {
-        for (const QStringList &c : calls)
+        for (const QStringList &c : calls) {
             if (c.join(QLatin1Char(' ')).contains(QLatin1String("docker build"))) return true;
+            // Host staging quotes each word separately.
+            if (c.value(0) == QLatin1String("ssh") && c.last().contains("docker") &&
+                c.last().contains("build") && c.last().contains("/ctx")) return true;
+        }
         return false;
     }
     bool ran(const QString &sub) const {
@@ -87,10 +102,21 @@ public:
 class AddonsTest : public QObject {
     Q_OBJECT
     QTemporaryDir tmp_;
-    AddonPaths paths() const {
-        return {{tmp_.path() + QStringLiteral("/payloads"), tmp_.path() + QStringLiteral("/none")},
-                sourcePath(QStringLiteral("vendor")),
-                tmp_.path() + QStringLiteral("/cache")};
+    static AddonPaths paths(const QTemporaryDir &tmp) {
+        return {{tmp.filePath(QStringLiteral("payloads")), tmp.filePath(QStringLiteral("none"))},
+                sourcePath(QStringLiteral("vendor")), tmp.filePath(QStringLiteral("cache"))};
+    }
+    AddonPaths paths() const { return paths(tmp_); }
+    static void checkRemoved(const QStringList &files) {
+        for (const QString &path : files)
+            QVERIFY2(!QFileInfo::exists(path), qPrintable(path));
+    }
+    static void checkUnchanged(const QStringList &files) {
+        for (const QString &path : files) {
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(path));
+            QCOMPARE(f.readAll(), QByteArray("x\n"));
+        }
     }
     static RemoraConfig profile(const QStringList &addons) {
         RemoraConfig c;
@@ -233,6 +259,146 @@ private slots:
         QVERIFY(changed.built());
         QVERIFY(c3.image.addonOverlay != c.image.addonOverlay);
     }
+
+    void failedMagiskFetchIsRetried_data() {
+        QTest::addColumn<bool>("stageOnHost");
+        QTest::newRow("local") << false;
+        QTest::newRow("copy-back") << true;
+    }
+    void failedMagiskFetchIsRetried() {
+        QFETCH(bool, stageOnHost);
+        QTemporaryDir own;
+        QVERIFY(own.isValid());
+        AddonPaths p = paths(own);
+        p.stageOnHost = stageOnHost;
+        p.payloadRoots.first() = own.filePath(QStringLiteral("my payloads"));
+        const QString root = p.payloadRoots.first();
+        const QStringList keep{
+            root + QStringLiteral("/magisk/magisk/magisk.apk.backup"),
+            root + QStringLiteral("/widevine/vendor/lib64/libwvaidl.so"),
+            root + QStringLiteral("/widevine/vendor/bin/hw/android.hardware.drm-service-lazy.widevine"),
+            p.payloadRoots.last() + QStringLiteral("/magisk/magisk/magisk.apk")};
+        for (const QString &path : keep) QVERIFY(AddonSpawner::put(path));
+
+        RemoraConfig c = profile({"magisk_root"});
+        c.image.addonOverlay = QStringLiteral("remora-local:addons-old");
+        if (stageOnHost) c.backend.sshHost = guestAlias();
+        const Backend backend = stageOnHost ? Backend::Remote : Backend::Bare;
+        const QString fetch = stageOnHost ? QStringLiteral("REMORA_PAYLOAD_DIR=")
+                                          : QStringLiteral("fetch-payloads.sh magisk");
+        AddonSpawner first;
+        first.fetchInto = root;
+        first.afterWrite = {1, {}, stageOnHost ? QStringLiteral("connection lost")
+                                              : QStringLiteral("no space left")};
+        const StepResult failed = ensureAddonOverlay(first, c, backend, {}, p);
+        QVERIFY(!failed.ok);
+        QString detail = QStringLiteral("could not fetch the magisk payload for magisk_root");
+        if (stageOnHost) detail += QStringLiteral(" on ") + guestAlias();
+        QCOMPARE(failed.detail, detail);
+        QCOMPARE(failed.stderrTail, first.afterWrite.stderrTail);
+        QVERIFY(!c.image.addonOverlay);
+        QVERIFY(!first.built());
+        QVERIFY(first.ran(fetch));
+        QCOMPARE(first.written.size(), 9);
+        checkRemoved(first.written);
+        checkUnchanged(keep);
+
+        AddonSpawner retry;
+        retry.fetchInto = root;
+        const StepResult built = ensureAddonOverlay(retry, c, backend, {}, p);
+        QVERIFY2(built.ok, qPrintable(built.detail + built.stderrTail));
+        QVERIFY(retry.built());
+        QVERIFY(c.image.addonOverlay);
+        QVERIFY(retry.ran(fetch));
+        QCOMPARE(retry.written, first.written);
+        checkUnchanged(retry.written);
+        checkUnchanged(keep);
+    }
+
+    void suppliedMagiskIsUsedUnchanged() {
+        QTemporaryDir own;
+        QVERIFY(own.isValid());
+        const AddonPaths p = paths(own);
+        const QStringList files = AddonSpawner::writeMagisk(p.payloadRoots.first());
+        QCOMPARE(files.size(), 9);
+        RemoraConfig c = profile({"magisk_root"});
+        AddonSpawner sp;
+        const StepResult r = ensureAddonOverlay(sp, c, Backend::Bare, {}, p);
+        QVERIFY2(r.ok, qPrintable(r.detail + r.stderrTail));
+        QVERIFY(!sp.ran(QStringLiteral("fetch-payloads.sh")));
+        QVERIFY(sp.built());
+        QVERIFY(c.image.addonOverlay);
+        checkUnchanged(files);
+    }
+
+    void failedMagiskFetchReportsUnremovableFile() {
+        QTemporaryDir own;
+        QVERIFY(own.isValid());
+        const AddonPaths p = paths(own);
+        AddonSpawner sp;
+        sp.fetchInto = p.payloadRoots.first();
+        const QString blocked = sp.fetchInto + QStringLiteral("/magisk/magisk/magisk.apk");
+        const QString keep = blocked + QStringLiteral("/keep");
+        QVERIFY(AddonSpawner::put(keep));
+        sp.afterWrite = {1, {}, QStringLiteral("copy failed")};
+        RemoraConfig c = profile({"magisk_root"});
+        const StepResult r = ensureAddonOverlay(sp, c, Backend::Bare, {}, p);
+        QVERIFY(!r.ok);
+        QVERIFY(r.detail.startsWith(QLatin1String("could not fetch the magisk payload for magisk_root")));
+        QVERIFY2(r.detail.contains(QStringLiteral("could not remove ") + blocked), qPrintable(r.detail));
+        QCOMPARE(r.stderrTail, sp.afterWrite.stderrTail);
+        QCOMPARE(sp.written.size(), 8);
+        checkRemoved(sp.written);
+        checkUnchanged({keep});
+    }
+
+    void failedMagiskFetchBeforeWriting_data() {
+        QTest::addColumn<QString>("existing");
+        QTest::addColumn<bool>("remove");
+        QTest::newRow("missing") << QString() << false;
+        QTest::newRow("file-instead-of-directory") << QStringLiteral("/magisk/magisk") << false;
+        QTest::newRow("partial") << QStringLiteral("/magisk/magisk/stub.apk") << true;
+    }
+    void failedMagiskFetchBeforeWriting() {
+        QFETCH(QString, existing);
+        QFETCH(bool, remove);
+        QTemporaryDir own;
+        QVERIFY(own.isValid());
+        const AddonPaths p = paths(own);
+        const QString path = p.payloadRoots.first() + existing;
+        if (!existing.isEmpty()) QVERIFY(AddonSpawner::put(path));
+        AddonSpawner sp;
+        RemoraConfig c = profile({"magisk_root"});
+        const StepResult r = ensureAddonOverlay(sp, c, Backend::Bare, {}, p);
+        QVERIFY(!r.ok);
+        QCOMPARE(r.detail, QStringLiteral("could not fetch the magisk payload for magisk_root"));
+        QVERIFY(r.stderrTail.isEmpty());
+        if (remove) checkRemoved({path});
+        else if (!existing.isEmpty()) checkUnchanged({path});
+    }
+
+#ifndef Q_OS_WIN  // QFile::link creates a shortcut there.
+    void failedMagiskFetchDoesNotCleanThroughDirectoryLink() {
+        QTemporaryDir own;
+        QVERIFY(own.isValid());
+        AddonPaths p = paths(own);
+        p.payloadRoots.first() = own.filePath(QStringLiteral("payloads\nelsewhere"));
+        const QString dir = p.payloadRoots.first() + QStringLiteral("/magisk");
+        const QString other = p.payloadRoots.last() + QStringLiteral("/magisk/magisk");
+        const QString apk = QStringLiteral("/magisk.apk");
+        QVERIFY(AddonSpawner::put(other + apk));
+        QVERIFY(QDir().mkpath(dir));
+        const QString link = dir + QStringLiteral("/magisk");
+        QVERIFY(QFile::link(other, link));
+        AddonSpawner sp;
+        RemoraConfig c = profile({"magisk_root"});
+        const StepResult r = ensureAddonOverlay(sp, c, Backend::Bare, {}, p);
+        QVERIFY(!r.ok);
+        QVERIFY2(r.detail.contains(link + apk), qPrintable(r.detail));
+        QVERIFY(QFileInfo(link).isSymLink());
+        checkUnchanged({other + apk});
+    }
+#endif
 
     // Over Google Play: the layer goes over the Play layer, and its root label is the Play
     // layer's base, which is what an image update replaces.

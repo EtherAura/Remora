@@ -37,7 +37,7 @@ the command line is also the way to drive Remora over ssh.
 | `remora reconnect [<profile>] [--backend …]` | Attach to an already-running instance: adb and mirror only, no bring-up |
 | `remora sleep [<profile>]` | Freeze the device with `docker pause`. `remora up` wakes it in about a second |
 | `remora auto-sleep [<profile>]` | Idle watcher: freezes the device after `auto_sleep_minutes` with no mirror window. Runs until stopped |
-| `remora service [<profile>] [--remove]` | Install and enable systemd user units: up at login, sleep at logout, plus the update and auto-sleep watchers. `--remove` stops, disables and deletes them and their `.service.d` drop-in directories; it works for a profile that no longer exists, and exits non-zero, keeping that unit's files, when a unit cannot be stopped or disabled. Linux only: on Windows it writes nothing and exits 2 |
+| `remora service [<profile>] [--remove]` | Install and enable systemd user units: up at login, sleep at logout, plus the update and auto-sleep watchers. Exits 1 when a unit could not be written or enabled, and lists only the units it installed. Exits 2 and writes nothing when another profile has one of the same unit names. `--remove` stops, disables and deletes them and their `.service.d` drop-in directories; it works for a profile that no longer exists, and exits non-zero, keeping that unit's files, when a unit cannot be stopped or disabled. Linux only: on Windows it writes nothing and exits 2 |
 | `remora watch-boot [<profile>]` | Restart the device and attach the mirror during boot, to see the boot animation |
 | `remora update-watch [<profile>]` | Serve the in-Android updater: show the device whether a newer image is on the host or, for the official image, in Remora's signed catalog, and on *Apply* download it if needed and redeploy onto it. Runs until stopped |
 | `remora reset-data [<profile>] --yes` | Factory reset: delete the profile's `/data`, and its application-menu folder with it. `bare` only. Without `--yes` it explains what would be deleted and does nothing |
@@ -191,6 +191,13 @@ the image this installer is meant for. The overlay it creates is private and is 
 | `remora import-apks <to> <dir> [--dry-run]` | Install APKs from a local directory |
 
 `<from>` and `<to>` are a profile name or a raw adb target written as `host:port`.
+
+For `transfer-apps` and `export-apks`, omit `--packages` to select every third-party app.
+To select specific apps, use a comma-separated list such as `--packages "a, b"`.
+Remora trims each name and ignores blank entries.
+
+All three commands exit with code 2 before moving anything if you give an unknown or
+repeated option, an extra name, or `--packages` without at least one package name.
 
 ## The workspace and the version
 

@@ -583,47 +583,54 @@ bool deleteInstance(const QString &path, const QString &name) {
     return s.status() == QSettings::NoError;
 }
 
-ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
-                                  const QString &newName,
-                                  const std::function<void(const QString &)> &beforeRename) {
+static QStringList groupKeys(QSettings &s, const QString &group) {
+    s.beginGroup(group);
+    const QStringList keys = s.allKeys();
+    s.endGroup();
+    return keys;
+}
+
+// Why a rename must be refused, or empty when it may go ahead. It only reads, so
+// renameProfileAndServices can ask before it touches a unit.
+static QString renameRefusal(const QString &path, const QString &oldName, const QString &newName) {
     const QFileInfo file(path);
     const auto sharedWrite = QFile::WriteGroup | QFile::WriteOther;
     if (file.isSymLink() && (QFileInfo(file.absolutePath()).permissions() & sharedWrite))
-        return {false, QStringLiteral("Cannot rename profiles through a settings link "
-                                      "in a shared directory.")};
-    if (!file.isFile())
-        return {false, QStringLiteral("Could not find the profile settings file.")};
+        return QStringLiteral("Cannot rename profiles through a settings link "
+                              "in a shared directory.");
+    if (!file.isFile()) return QStringLiteral("Could not find the profile settings file.");
 
     QSettings s(path, QSettings::IniFormat);
     const QStringList saved = listInstances(s);
     if (s.status() != QSettings::NoError)
-        return {false, QStringLiteral("Could not read the saved profiles.")};
+        return QStringLiteral("Could not read the saved profiles.");
     if (!saved.contains(oldName))
-        return {false, QStringLiteral("Profile '%1' does not exist.").arg(oldName)};
+        return QStringLiteral("Profile '%1' does not exist.").arg(oldName);
     // QSettings treats '/' as a group separator, so even "b/" would write into profile "b".
     if (newName.trimmed().isEmpty() || newName.contains(QLatin1Char('/')))
-        return {false, QStringLiteral("Enter a non-empty profile name without '/'.")};
-
-    const QString oldGroup = QStringLiteral("Instance-") + oldName;
-    const QString newGroup = QStringLiteral("Instance-") + newName;
-    const auto groupKeys = [&](const QString &group) {
-        s.beginGroup(group);
-        const QStringList keys = s.allKeys();
-        s.endGroup();
-        return keys;
-    };
+        return QStringLiteral("Enter a non-empty profile name without '/'.");
     // On Windows a differently cased name can still address the same INI group.
-    if (saved.contains(newName) || !groupKeys(newGroup).isEmpty())
-        return {false, QStringLiteral("Profile '%1' already exists.").arg(newName)};
+    if (saved.contains(newName) || !groupKeys(s, QStringLiteral("Instance-") + newName).isEmpty())
+        return QStringLiteral("Profile '%1' already exists.").arg(newName);
+    if (!s.isWritable()) return QStringLiteral("Could not write the saved profiles.");
+    return {};
+}
+
+ProfileRenameResult renameProfile(const QString &path, const QString &oldName,
+                                  const QString &newName,
+                                  const std::function<void(const QString &)> &beforeRename) {
+    const QString refusal = renameRefusal(path, oldName, newName);
+    if (!refusal.isEmpty()) return {false, refusal};
+
+    QSettings s(path, QSettings::IniFormat);
+    const QString oldGroup = QStringLiteral("Instance-") + oldName;
     const QString oldPrefix = oldGroup + QLatin1Char('/');
-    const QString newPrefix = newGroup + QLatin1Char('/');
-    const QStringList keys = groupKeys(oldGroup);
+    const QString newPrefix = QStringLiteral("Instance-") + newName + QLatin1Char('/');
+    const QStringList keys = groupKeys(s, oldGroup);
     // A hand-written profile may have no pin. Keep it attached to the same running container.
     const bool pinContainer = !s.contains(oldPrefix + QStringLiteral("container_name")) &&
                               !s.contains("Defaults/container_name");
     const bool active = activeInstance(path) == oldName;
-    if (!s.isWritable())
-        return {false, QStringLiteral("Could not write the saved profiles.")};
 
     if (beforeRename) beforeRename(oldName);
     // Move the stored keys directly. A load/save round trip would discard unknown keys and
@@ -698,25 +705,158 @@ QStringList serviceUnitNames(const QString &profile) {
             QStringLiteral("remora-autosleep-%1.service").arg(n)};
 }
 
-QString serviceRemovalRefusal(const QString &name, const QStringList &knownProfiles) {
+// Why no unit can be named after `name` at all, or empty.
+static QString unitNameRefusal(const QString &name) {
     if (name.isEmpty()) return QStringLiteral("a profile name is required");
     // The longest name removal touches is the watcher's drop-in directory; a file name is 255 bytes.
     if (QStringLiteral("remora-autosleep-%1.service.d").arg(serviceUnitInstance(name)).size() > 255)
         return QStringLiteral("'%1' is too long to name a unit").arg(name);
+    return {};
+}
+
+// The first unit of `name` that a different known profile has too, and that profile.
+struct SharedUnit {
+    QString unit, profile;
+};
+static SharedUnit sharedUnit(const QString &name, const QStringList &knownProfiles) {
     const QStringList mine = serviceUnitNames(name);
     for (const QString &other : knownProfiles) {
         if (other == name) continue;
-        for (const QString &u : serviceUnitNames(other)) {
-            if (mine.contains(u))
-                return QStringLiteral("the units of '%1' include %2, which belongs to profile '%3' "
-                                      "— nothing was removed")
-                    .arg(name, u, other);
-        }
+        for (const QString &u : serviceUnitNames(other))
+            if (mine.contains(u)) return {u, other};
     }
     return {};
 }
 
+QString serviceRemovalRefusal(const QString &name, const QStringList &knownProfiles) {
+    const QString unusable = unitNameRefusal(name);
+    if (!unusable.isEmpty()) return unusable;
+    const SharedUnit shared = sharedUnit(name, knownProfiles);
+    if (shared.unit.isEmpty()) return {};
+    return QStringLiteral("the units of '%1' include %2, which belongs to profile '%3' "
+                          "— nothing was removed")
+        .arg(name, shared.unit, shared.profile);
+}
+
 namespace {
+
+// One double-quoted word of an ExecStart= or ExecStop= line. systemd undoes C escapes inside the
+// quotes and then expands % specifiers.
+QString unitWord(QString s) {
+    s.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));  // first: the lines below add backslashes
+    s.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    s.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+    s.replace(QLatin1Char('\r'), QStringLiteral("\\r"));
+    s.replace(QLatin1Char('%'), QStringLiteral("%%"));
+    return QLatin1Char('"') + s + QLatin1Char('"');
+}
+
+// The texts of serviceUnitNames(profile), in the same order.
+QStringList serviceUnitTexts(const QString &profile, const QString &program) {
+    // systemd expands variables in the arguments, but not in the program path.
+    const QString exe = unitWord(program);
+    QString arg = unitWord(profile);
+    arg.replace(QLatin1Char('$'), QStringLiteral("$$"));
+    // A comment is not interpreted, but a line break would end it.
+    QString plain = profile;
+    plain.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+    // Description= expands % and nothing else, so a backslash or quote stands for itself. A
+    // backslash that ends the line would join the next line to it: quote such a name, so that the
+    // line ends in the quote. systemd may drop trailing blanks before it looks, hence trimmed().
+    QString desc = plain;
+    desc.replace(QLatin1Char('%'), QStringLiteral("%%"));
+    if (desc.trimmed().endsWith(QLatin1Char('\\')))
+        desc = QLatin1Char('"') + desc + QLatin1Char('"');
+    // PATH: systemd user units don't include ~/.local/bin by default. The unit's own commands run
+    // by absolute path (and so does the mirror, which is this binary), but the host tools a
+    // deploy shells out to are found through PATH, and a user-local install of them lives there.
+    const QString up =
+        QStringLiteral(
+            "# Generated by `remora service` — bring the '%4' device up at login.\n"
+            "[Unit]\n"
+            "Description=Remora Android device — %1\n"
+            "After=graphical-session.target\n"
+            "PartOf=graphical-session.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin\n"
+            "# up = attach-or-deploy with the one-window boot splash; a sleeping device\n"
+            "# wakes in ~1s. The mirror detaches and outlives this oneshot.\n"
+            "ExecStart=%2 up %3\n"
+            "# logout/stop: freeze the device in place — zero CPU, session preserved\n"
+            "ExecStop=%2 sleep %3\n"
+            "TimeoutStartSec=600\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=graphical-session.target\n")
+            .arg(desc, exe, arg, plain);
+    // Companion long-running watcher: serves the in-Android updater (Settings -> System ->
+    // Remora Updater) — when the user taps Apply on the device, this recreates the container
+    // onto the new image. Its own unit: the main unit is a oneshot and must not block on a loop.
+    const QString updater =
+        QStringLiteral(
+            "# Generated by `remora service` — host half of the in-Android updater.\n"
+            "[Unit]\n"
+            "Description=Remora update watcher — %1\n"
+            "After=graphical-session.target\n"
+            "PartOf=graphical-session.target\n"
+            "# Give up after 3 failures in 10 minutes. RestartSec=30 is wider than the\n"
+            "# DEFAULT start limit's 10s window, so without this the rate limiter never\n"
+            "# trips and a profile the watcher cannot serve restarts every 30s forever\n"
+            "# rather than failing where someone would see it (bd remora-veo).\n"
+            "StartLimitIntervalSec=600\n"
+            "StartLimitBurst=3\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin\n"
+            "ExecStart=%2 update-watch %3\n"
+            "Restart=on-failure\n"
+            "RestartSec=30\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=graphical-session.target\n")
+            .arg(desc, exe, arg);
+    // Idle watcher: freezes the device after auto_sleep_minutes with no mirror client attached.
+    // Installed unconditionally and cheap when the knob is unset — it re-reads the config every
+    // tick, so the GUI toggle takes effect without touching systemd again.
+    const QString autoSleep =
+        QStringLiteral(
+            "# Generated by `remora service` — auto-sleep idle watcher.\n"
+            "[Unit]\n"
+            "Description=Remora auto-sleep watcher — %1\n"
+            "After=graphical-session.target\n"
+            "PartOf=graphical-session.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin\n"
+            "ExecStart=%2 auto-sleep %3\n"
+            "Restart=on-failure\n"
+            "RestartSec=30\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=graphical-session.target\n")
+            .arg(desc, exe, arg);
+    return {up, updater, autoSleep};
+}
+
+// Write a unit file in full. Buffered data can still fail at flush or close, so both count.
+bool writeUnit(const QString &path, const QByteArray &text, QString &err) {
+    QFile f(path);
+    bool ok = f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text) == text.size() &&
+              f.flush();
+    QString why = f.errorString();
+    f.close();
+    if (ok && f.error() != QFileDevice::NoError) {
+        ok = false;
+        why = f.errorString();
+    }
+    if (!ok) err = QStringLiteral("could not write %1 (%2)").arg(path, why);
+    return ok;
+}
 
 // The last non-empty line of a systemctl message, bounded, for a one-line diagnostic.
 QString lastLine(const QString &s) {
@@ -778,6 +918,32 @@ bool unlinkTree(const QString &path, QString &err) {
     return false;
 }
 
+// What removal deletes for one unit: its file and its drop-in directory.
+QStringList unitPaths(const QString &unitDir, const QString &unit) {
+    const QString file = unitDir + QLatin1Char('/') + unit;
+    return {file, file + QStringLiteral(".d")};
+}
+
+// A symlink counts even when it is broken.
+bool entryExists(const QString &path) {
+    const QFileInfo fi(path);
+    return fi.isSymLink() || fi.exists();
+}
+
+bool hasServiceFiles(const QString &unitDir, const QString &profile) {
+    for (const QString &unit : serviceUnitNames(profile))
+        for (const QString &p : unitPaths(unitDir, unit))
+            if (entryExists(p)) return true;
+    return false;
+}
+
+// The end of an error that comes after some units already went; empty when none did.
+QString alreadyRemovedNote(const UnitRemovalResult &units) {
+    if (units.removed.isEmpty()) return {};
+    return QStringLiteral("\nAlready removed (not restored):\n%1")
+        .arg(units.removed.join(QLatin1Char('\n')));
+}
+
 }  // namespace
 
 UnitRemovalResult removeServiceUnits(const QString &unitDir, const QString &profile,
@@ -810,10 +976,8 @@ UnitRemovalResult removeServiceUnits(const QString &unitDir, const QString &prof
                 continue;
             }
         }
-        const QString file = unitDir + QLatin1Char('/') + unit;
-        for (const QString &p : QStringList{file, file + QStringLiteral(".d")}) {
-            const QFileInfo fi(p);
-            const bool present = fi.isSymLink() || fi.exists();
+        for (const QString &p : unitPaths(unitDir, unit)) {
+            const bool present = entryExists(p);
             QString err;
             if (!unlinkTree(p, err)) {
                 res.ok = false;
@@ -829,6 +993,56 @@ UnitRemovalResult removeServiceUnits(const QString &unitDir, const QString &prof
         res.ok = false;
         res.errors << QStringLiteral("daemon-reload failed (%1)").arg(lastLine(reload.err));
     }
+    return res;
+}
+
+UnitInstallResult installServiceUnits(const QString &unitDir, const QString &profile,
+                                      const QStringList &knownProfiles, const QString &program,
+                                      const UnitCommandRunner &run) {
+    UnitInstallResult res;
+    res.refusal = unitNameRefusal(profile);
+    if (!res.refusal.isEmpty()) return res;
+    const SharedUnit shared = sharedUnit(profile, knownProfiles);
+    if (!shared.unit.isEmpty()) {
+        res.refusal = QStringLiteral("'%1' and profile '%2' would share the unit %3 "
+                                     "— nothing was installed")
+                          .arg(profile, shared.profile, shared.unit);
+        return res;
+    }
+    if (!QDir().mkpath(unitDir)) {
+        res.errors << QStringLiteral("could not create the directory %1").arg(unitDir);
+        return res;
+    }
+    const QStringList units = serviceUnitNames(profile);
+    const QStringList texts = serviceUnitTexts(profile, program);
+    QStringList written;
+    for (qsizetype i = 0; i < units.size(); ++i) {
+        QString err;
+        if (writeUnit(unitDir + QLatin1Char('/') + units[i], texts[i].toUtf8(), err))
+            written << units[i];
+        else
+            res.errors << QStringLiteral("%1: %2").arg(units[i], err);
+    }
+    if (written.isEmpty()) return res;
+    const QString sc = QStringLiteral("systemctl"), user = QStringLiteral("--user");
+    const UnitCommandResult reload = run({sc, user, QStringLiteral("daemon-reload")});
+    if (reload.rc == kNoServiceManagerRc) {
+        res.errors << QStringLiteral("systemctl could not be started — no unit was enabled");
+        return res;
+    }
+    if (reload.rc != 0) {
+        res.errors << QStringLiteral("daemon-reload failed (%1) — no unit was enabled")
+                          .arg(lastLine(reload.err));
+        return res;
+    }
+    for (const QString &unit : written) {
+        const UnitCommandResult en = run({sc, user, QStringLiteral("enable"), unit});
+        if (en.rc == 0)
+            res.installed << unit;
+        else
+            res.errors << QStringLiteral("%1: enable failed (%2)").arg(unit, lastLine(en.err));
+    }
+    res.ok = res.errors.isEmpty();
     return res;
 }
 
@@ -853,9 +1067,34 @@ ProfileDeletionResult deleteProfileAndServices(
             res.error = QStringLiteral("Could not remove the settings for profile '%1'.")
                             .arg(profile);
     }
-    if (!res.deleted && !res.units.removed.isEmpty())
-        res.error += QStringLiteral("\nAlready removed (not restored):\n%1")
-                         .arg(res.units.removed.join(QLatin1Char('\n')));
+    if (!res.deleted) res.error += alreadyRemovedNote(res.units);
+    return res;
+}
+
+ProfileServicesRenameResult renameProfileAndServices(
+    const QString &path, const QString &unitDir, const QString &oldName, const QString &newName,
+    const UnitCommandRunner &run, const std::function<void(const QString &)> &beforeRename) {
+    ProfileServicesRenameResult res;
+    if (hasServiceFiles(unitDir, oldName)) {
+        res.error = renameRefusal(path, oldName, newName);
+        if (!res.error.isEmpty()) return res;
+        const QString refusal = serviceRemovalRefusal(oldName, listInstances(path));
+        if (!refusal.isEmpty()) {
+            res.error = QStringLiteral("Profile '%1' was not renamed: %2").arg(oldName, refusal);
+            return res;
+        }
+        res.units = removeServiceUnits(unitDir, oldName, run);
+    }
+    if (!res.units.ok) {
+        res.error = QStringLiteral("Profile '%1' was not renamed because removing its services "
+                                   "failed:\n%2")
+                        .arg(oldName, res.units.errors.join(QLatin1Char('\n')));
+    } else {
+        const ProfileRenameResult renamed = renameProfile(path, oldName, newName, beforeRename);
+        res.renamed = renamed.ok;
+        res.error = renamed.error;
+    }
+    if (!res.renamed) res.error += alreadyRemovedNote(res.units);
     return res;
 }
 

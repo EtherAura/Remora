@@ -113,6 +113,10 @@ starts, or 15 minutes with `guest_accel=tcg`. Each command that makes the guest'
 gets 60 seconds. When a limit passes, the start fails at the step it was on: **SSH reachable** or
 **Docker reachable** for the first, **guest disks and keys ready** for the second.
 
+A second start waits for one that is under way, and gives up after five minutes with the reason
+"another start of Remora's Linux guest is still running". `remora.exe guest reset-system` waits in
+the same way, and changes nothing if it gives up.
+
 When a start fails and you report it, run `remora.exe guest diagnose` and attach the file it
 writes. It writes `diagnose.txt` in `%LOCALAPPDATA%\remora\guest` and prints its path. The file
 lists the Remora version, the Windows version and build, and each check a guest start makes. It
@@ -339,7 +343,8 @@ again takes that window back rather than starting another.
   window that has focus, and the phone's pointer mode moves the PC's own pointer. A locked PC shows
   nothing until it is unlocked.
 - **The sound stays on the PC too.** Windows has no way to move one app's sound off its speakers
-  that is not the app's own volume.
+  that is not the app's own volume. If Windows cannot capture the app's sound, the phone says so and
+  the session goes on without it.
 - **Shapes, not sizes.** The driver can only switch among the screen sizes it lists, so the phone
   gets the closest of 48 phone and tablet shapes. Windows also limits a small screen's scale (a
   1080-pixel-wide phone gets at most 175%), so a Windows app may look smaller than an Android one.

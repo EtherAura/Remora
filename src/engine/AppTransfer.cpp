@@ -4,12 +4,59 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTemporaryDir>
 
 #include "core/Parsers.h"
 #include "core/Resolver.h"
 
 namespace remora {
+
+std::variant<AppTransferRequest, QString> parseAppTransferArgs(const QString &command,
+                                                              const QStringList &args) {
+    const bool transfer = command == QLatin1String("transfer-apps");
+    const bool exporting = command == QLatin1String("export-apks");
+    const bool importing = command == QLatin1String("import-apks");
+    if (!transfer && !exporting && !importing)
+        return QStringLiteral("unknown command '%1'").arg(command);
+
+    AppTransferRequest request;
+    QSet<QString> seen;
+    for (qsizetype i = 0; i < args.size(); ++i) {
+        const QString &word = args.at(i);
+        if (!word.startsWith(QLatin1Char('-'))) {
+            if (word.isEmpty()) return QStringLiteral("empty name");
+            if (request.first.isEmpty()) request.first = word;
+            else if (request.second.isEmpty()) request.second = word;
+            else return QStringLiteral("unexpected argument '%1'").arg(word);
+            continue;
+        }
+        if (seen.contains(word)) return QStringLiteral("repeated option '%1'").arg(word);
+        seen.insert(word);
+        if (word == QLatin1String("--dry-run") && (transfer || importing)) {
+            request.dryRun = true;
+        } else if (word == QLatin1String("--with-data") && transfer) {
+            request.withData = true;
+        } else if (word == QLatin1String("--packages") && (transfer || exporting)) {
+            if (++i == args.size()) return QStringLiteral("missing value for --packages");
+            QStringList packages;
+            for (const QString &entry : args.at(i).split(QLatin1Char(','))) {
+                const QString name = entry.trimmed();
+                if (name.startsWith(QLatin1Char('-')))
+                    return QStringLiteral("expected a package name after --packages, got '%1'")
+                        .arg(name);
+                if (!name.isEmpty()) packages << name;
+            }
+            if (packages.isEmpty())
+                return QStringLiteral("--packages needs at least one package name");
+            request.packages = packages;
+        } else {
+            return QStringLiteral("unknown option '%1'").arg(word);
+        }
+    }
+    if (request.second.isEmpty()) return QStringLiteral("expected two names");
+    return request;
+}
 
 static void say(const LineSink &log, const QString &text) {
     if (log) log(QStringLiteral("stdout"), text);
