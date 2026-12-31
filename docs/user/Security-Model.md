@@ -53,6 +53,12 @@ A changed `adb_bind` applies when the container is next recreated. See
 `remora doctor` writes your profile's settings and the device's logcat into one file. Read it and
 redact it before you attach it to a public issue.
 
+## Privacy policy
+
+See [PRIVACY.md](../../PRIVACY.md) for a full account of what Remora stores locally, what network
+traffic it generates, how display/input/clipboard and diagnostics behave, and how to delete your
+data.
+
 ## Reporting a vulnerability
 
 Do not open a regular issue for a suspected vulnerability: issues are world-readable the moment

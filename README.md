@@ -83,7 +83,7 @@ attach it.
 - **Custom builds:** build LineageOS from source with the features you pick, in about 450 GB of
   disk and 32 GB of RAM ([Building the image](docs/user/Building-the-Image.md)).
 
-[Requirements](docs/user/Requirements.md) · [Feature overview](docs/Overview.md) · [Troubleshooting](docs/user/Troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Discussions](https://github.com/EtherAura/Remora/discussions)
+[Requirements](docs/user/Requirements.md) · [Feature overview](docs/Overview.md) · [Troubleshooting](docs/user/Troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](PRIVACY.md) · [Discussions](https://github.com/EtherAura/Remora/discussions)
 
 Remora is free and open source. Support it on [Patreon](https://www.patreon.com/EtherAura);
 patrons vote on what gets built next at [requests.agartha.digital](https://requests.agartha.digital/).
