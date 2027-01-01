@@ -2051,6 +2051,32 @@ private slots:
             QStringLiteral("/v/remora.props.rc:/vendor/etc/init/remora.props.rc:ro")));
     }
 
+    // Android init strips the last byte before checking for "0" in initstate. The
+    // unquoted escape in the rc is significant. Check the action as well as the
+    // path: a zram module loaded after boot needs the shutdown guard too.
+    void containerKeepsHostZramOutOfAndroidShutdown() {
+        QFile rc(sourcePath(QStringLiteral("vendor/container-scripts/remora.props.rc")));
+        QVERIFY(rc.open(QIODevice::ReadOnly));
+        QMap<QString, QStringList> commands;
+        QString action;
+        for (const auto &raw : QString::fromUtf8(rc.readAll()).split('\n')) {
+            const auto line = raw.trimmed();
+            if (line.startsWith('#') || line.isEmpty()) continue;
+            if (!raw.startsWith(' ')) action = line;
+            if (line.contains("zram")) commands[action] << line;
+        }
+        const QStringList setup{"mkdir /dev/.remora-zram 0700 root root",
+                                "write /dev/.remora-zram/initstate 0\\n",
+                                "write /dev/.remora-zram-device 0",
+                                "mount none /dev/.remora-zram /sys/block/zram0 bind"};
+        const QStringList nodes{"mount none /dev/.remora-zram-device /dev/block/zram0 bind",
+                                "mount none /dev/.remora-zram-device /dev/zram0 bind"};
+        QCOMPARE(commands.value("on early-init"), setup);
+        QCOMPARE(commands.value("on init"), nodes);
+        // Even the setup must be repeated if an early shutdown cleared the action queue.
+        QCOMPARE(commands.value("on shutdown"), setup + nodes);
+    }
+
     // Remora is its own project and does not describe itself relative to another one: no source,
     // test, fixture or build file — the device agent's included — may carry forbiddenNames(), in
     // code, data or comments alike.

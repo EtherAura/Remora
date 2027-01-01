@@ -17,6 +17,8 @@ calendar versions, `YYYY.MM.PATCH`: the year and month of the release, then a pa
 
 ### Fixed
 
+- Shutting down Android no longer disables compressed swap (zram) on the Docker
+  host. This could slow down the host by forcing it to swap to disk.
 - With wider fonts, the Apps table now shows the full account heading and the
   Image page fits the default window. Missing add-on paths wrap below the
   checkboxes, and build priority and job count sit above the two memory limits.

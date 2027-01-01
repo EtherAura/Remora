@@ -61,6 +61,33 @@ on early-init
     write /dev/.remora-sysrq 0
     mount none /dev/.remora-sysrq /proc/sysrq-trigger bind
 
+# Android's KillZramBackingDevice() would swap off and reset the Docker host's zram0
+# (remora-i190). Hide the whole sysfs directory, including reset and backing_dev.
+# Keep the newline unquoted: init decodes the escape and reboot.cpp strips the last
+# byte before comparing initstate with "0". Neither write may target a device node.
+on early-init
+    mkdir /dev/.remora-zram 0700 root root
+    write /dev/.remora-zram/initstate 0\n
+    write /dev/.remora-zram-device 0
+    mount none /dev/.remora-zram /sys/block/zram0 bind
+
+# After ueventd coldboot, cover Android's block node and Docker's device with a
+# private regular file. An absent target simply means there is no device to mask.
+on init
+    mount none /dev/.remora-zram-device /dev/block/zram0 bind
+    mount none /dev/.remora-zram-device /dev/zram0 bind
+
+# init clears pending actions on shutdown. Set up the private files here too in
+# case shutdown interrupted early-init. Rebind before shutdown_done in case the
+# host loaded zram after boot.
+on shutdown
+    mkdir /dev/.remora-zram 0700 root root
+    write /dev/.remora-zram/initstate 0\n
+    write /dev/.remora-zram-device 0
+    mount none /dev/.remora-zram /sys/block/zram0 bind
+    mount none /dev/.remora-zram-device /dev/block/zram0 bind
+    mount none /dev/.remora-zram-device /dev/zram0 bind
+
 # Host-wide memory stalls can make lmkd kill the foreground launcher (remora-8ixk).
 # Android creates its apps subtree before early-init. Bind its pressure signal before
 # init starts lmkd and it opens its monitors. With nsdelegate the namespace root
